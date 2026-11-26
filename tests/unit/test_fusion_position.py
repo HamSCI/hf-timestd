@@ -125,3 +125,12 @@ def test_no_start_log_line_carries_a_coordinate(tmp_path, caplog):
         resolve_fusion_position(cfg)
     for text in _coordinate_texts():
         assert text not in caplog.text
+
+
+def test_differential_solver_logs_the_grid_not_the_coordinates(caplog):
+    from hf_timestd.core.differential_time_solver import GlobalDifferentialSolver
+    with caplog.at_level(logging.INFO):
+        GlobalDifferentialSolver(receiver_lat=TEST_LAT, receiver_lon=TEST_LON)
+    assert TEST_GRID in caplog.text
+    for text in _coordinate_texts():
+        assert text not in caplog.text

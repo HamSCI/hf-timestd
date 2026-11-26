@@ -68,7 +68,7 @@ from typing import Optional, List, Dict, Tuple
 from dataclasses import dataclass, field
 from enum import Enum
 
-from hamsci_dsp.geometry import great_circle_km
+from hamsci_dsp.geometry import great_circle_km, latlon_to_grid
 
 # Issue 4.1 Fix (2025-12-07): Import coordinates from single source of truth
 from .wwv_constants import STATION_LOCATIONS
@@ -999,7 +999,10 @@ class GlobalDifferentialSolver:
         for station in STATIONS:
             self.mode_delays[station] = self._compute_modes(station)
         
-        logger.info(f"GlobalDifferentialSolver initialized for ({receiver_lat:.2f}, {receiver_lon:.2f})")
+        # The grid, never the coordinates: since v3.96 fusion passes the
+        # station's precise position here (Plan D, Task 6).
+        logger.info("GlobalDifferentialSolver initialized for grid "
+                    f"{latlon_to_grid(receiver_lat, receiver_lon, 6)}")
         for station, dist in self.distances.items():
             modes = list(self.mode_delays[station].keys())
             logger.info(f"  {station}: {dist:.0f} km, modes: {[m.value for m in modes]}")
