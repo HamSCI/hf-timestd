@@ -472,3 +472,21 @@ def test_authority_other_failure_is_restarted(env, monkeypatch):
     monkeypatch.setenv("EXEC_MAIN_STATUS", "1")
     _run(env, [REC, AUTH], dry=False, active_units=[REC])
     assert f"restart {AUTH}" in _log(env)
+
+
+# --- v3.96 Stage 2: fusion refuses without a station position (exit 78) ------
+
+def test_fusion_exit_78_is_not_restarted(env, monkeypatch):
+    # Mutation check: drop the refused_for_config test from check_fusion.
+    monkeypatch.setenv("EXEC_MAIN_STATUS", "78")
+    out = _run(env, [REC, FUS], dry=False, active_units=[REC])
+    log = _log(env)
+    assert f"restart {FUS}" not in log, log
+    assert f"reset-failed {FUS}" not in log, log
+    assert "timestd-fusion refused for configuration (exit 78)" in out
+
+
+def test_fusion_other_failure_is_restarted(env, monkeypatch):
+    monkeypatch.setenv("EXEC_MAIN_STATUS", "1")
+    _run(env, [REC, FUS], dry=False, active_units=[REC])
+    assert f"restart {FUS}" in _log(env)

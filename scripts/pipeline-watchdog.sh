@@ -427,6 +427,19 @@ check_metrology() {
     done
 }
 
+# Exit 78 (EX_CONFIG): the unit refused for configuration, and sets
+# RestartPreventExitStatus=78 on purpose.  Reviving it would undo that on
+# every pass, so a check leaves it failed and says why.  True when the
+# unit's last exit was 78.
+refused_for_config() {
+    local unit="$1" name="${1%.service}" main_status
+    main_status=$(systemctl show -p ExecMainStatus --value "$unit" 2>/dev/null)
+    [[ "$main_status" == "78" ]] || return 1
+    log_warn "$name refused for configuration (exit 78); not restarting — fix the config, then restart it"
+    echo "$name refused for configuration (exit 78); not restarting — fix the config, then restart it"
+    return 0
+}
+
 # ==========================================================================
 # Check 3: Fusion
 # ==========================================================================
@@ -436,6 +449,8 @@ check_fusion() {
     recorder_up "$unit" || return
 
     if ! is_active "$unit"; then
+        # v3.96: fusion exits 78 when the config places the station nowhere.
+        refused_for_config "$unit" && return
         do_restart "$unit" "not running but enabled"
         RESTARTS=$((RESTARTS + 1))
         return
@@ -445,8 +460,8 @@ check_fusion() {
     # it has L1/L2 input; with none it is idle, not dead, and a restart
     # throws away its convergence state ("Fusion not converged, skipping
     # calibration save").  It publishes $RUN_DIR/fusion_status.json every
-    # cycle (~8 s) whatever the input, and systemd's WatchdogSec=120 on the
-    # unit already catches a hung main loop.  Judge by the status file; fall
+    # cycle (once a minute since v3.96) whatever the input, and systemd's
+    # WatchdogSec=180 on the unit already catches a hung main loop.  Judge by the status file; fall
     # back to the L3 rule only where no status file has ever been written.
     local status_file="$RUN_DIR/fusion_status.json"
     local age
@@ -483,16 +498,8 @@ check_authority_manager() {
     local unit="timestd-authority-manager.service"
     if ! is_enabled "$unit"; then return; fi
     if ! is_active "$unit"; then
-        # Exit 78 (EX_CONFIG) means the authority cannot build its manager
-        # from config; the unit sets RestartPreventExitStatus=78 on purpose.
-        # Reviving it would undo that every pass, so leave it failed.
-        local main_status
-        main_status=$(systemctl show -p ExecMainStatus --value "$unit" 2>/dev/null)
-        if [[ "$main_status" == "78" ]]; then
-            log_warn "timestd-authority-manager refused for configuration (exit 78); not restarting — fix the config, then restart it"
-            echo "timestd-authority-manager refused for configuration (exit 78); not restarting — fix the config, then restart it"
-            return
-        fi
+        # Exit 78: the authority cannot build its manager from config.
+        refused_for_config "$unit" && return
         do_restart "$unit" "not running but enabled"
         RESTARTS=$((RESTARTS + 1))
     fi
