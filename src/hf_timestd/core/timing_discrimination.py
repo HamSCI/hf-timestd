@@ -61,6 +61,7 @@ Date: 2026-01-12
 """
 
 import logging
+from hf_timestd.core.station_position import grid_for_log
 import numpy as np
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple, Set
@@ -262,7 +263,7 @@ class TimingDiscriminator:
         if state_file and state_file.exists():
             self._load_state()
         
-        logger.info(f"TimingDiscriminator initialized at ({receiver_lat:.4f}, {receiver_lon:.4f})")
+        logger.info(f"TimingDiscriminator initialized at {grid_for_log(receiver_lat, receiver_lon)}")
     
     def validate_detection(
         self,

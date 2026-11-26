@@ -72,7 +72,7 @@ start)
     COORD_ARGS=""
     if [ -n "$LATITUDE" ] && [ -n "$LONGITUDE" ]; then
         COORD_ARGS="--latitude $LATITUDE --longitude $LONGITUDE"
-        echo "   📍 Using precise coordinates: ${LATITUDE}°N, ${LONGITUDE}°W"
+        echo "   📍 Using the precise position from the config"
     fi
     
     # Check if tiered storage is enabled in config

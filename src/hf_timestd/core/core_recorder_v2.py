@@ -25,6 +25,7 @@ ka9q-python handles:
 
 import hashlib
 import logging
+from hf_timestd.core.station_position import grid_for_log
 import signal
 import sys
 import os
@@ -2093,7 +2094,7 @@ class CoreRecorderV2:
         self._wwvb_learned_sigma_ms = self._wwvb_config.get('learned_sigma_ms')
         logger.info(
             f"WWVB feed_fusion ENABLED: writer={writer_output_dir} "
-            f"rx=({self._wwvb_rx_lat:.4f},{self._wwvb_rx_lon:.4f}) "
+            f"rx={grid_for_log(self._wwvb_rx_lat, self._wwvb_rx_lon)} "
             f"learned_delay_ms={self._wwvb_learned_delay_ms}"
         )
 

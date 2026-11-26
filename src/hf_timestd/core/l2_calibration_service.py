@@ -16,6 +16,7 @@ Architecture:
 """
 
 import logging
+from hf_timestd.core.station_position import grid_for_log
 import math
 import os
 import time
@@ -238,7 +239,7 @@ class L2CalibrationService:
         self.max_data_age_seconds = 300.0  # 5 minutes - warn if L1 data older than this
         
         logger.info(f"L2CalibrationService initialized for {len(channels)} channels")
-        logger.info(f"Receiver: {receiver_grid} ({receiver_lat:.4f}, {receiver_lon:.4f})")
+        logger.info(f"Receiver: {grid_for_log(receiver_lat, receiver_lon)}")
     
     def start(self):
         """Start the calibration service."""

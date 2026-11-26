@@ -45,6 +45,22 @@ _HOW_TO_FIX = (
 )
 
 
+def grid_for_log(lat: float, lon: float) -> str:
+    """The 6-character grid of (lat, lon), for a log line.
+
+    Logs name the grid, never the precise latitude and longitude.  A value
+    the grid cannot hold (None, NaN, out of range) gives "<no position>"
+    rather than an exception, so a log line never stops a constructor."""
+    try:
+        lat, lon = float(lat), float(lon)
+    except (TypeError, ValueError):
+        return "<no position>"
+    # latlon_to_grid wraps a value out of range instead of refusing it.
+    if not (-90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0):
+        return "<no position>"
+    return latlon_to_grid(lat, lon, 6)
+
+
 class StationPositionError(ValueError):
     """The config places the station nowhere.  The message names the config
     keys to set and never a coordinate."""

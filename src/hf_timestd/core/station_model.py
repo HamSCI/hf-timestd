@@ -52,6 +52,7 @@ Date: 2025-12-17
 """
 
 import logging
+from hf_timestd.core.station_position import grid_for_log
 import numpy as np
 from dataclasses import dataclass, field
 from typing import Optional, Dict, List, Set, Tuple
@@ -365,7 +366,7 @@ class StationModelFactory:
             StationID.BPM: self._haversine(receiver_lat, receiver_lon, BPM_LAT, BPM_LON),
         }
         
-        logger.info(f"StationModelFactory initialized at ({receiver_lat:.4f}, {receiver_lon:.4f})")
+        logger.info(f"StationModelFactory initialized at {grid_for_log(receiver_lat, receiver_lon)}")
         for station, dist in self.distances.items():
             logger.info(f"  {station.value}: {dist:.0f} km")
     

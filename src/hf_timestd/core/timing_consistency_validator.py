@@ -75,6 +75,7 @@ from collections import defaultdict
 from datetime import datetime, timezone
 from typing import Callable
 import logging
+from hf_timestd.core.station_position import grid_for_log
 
 from hamsci_dsp.geometry import great_circle_km
 
@@ -218,7 +219,7 @@ class TimingConsistencyValidator:
         self.sample_interval_tolerance = 10  # samples
         
         logger.info(f"TimingConsistencyValidator initialized")
-        logger.info(f"  Receiver: ({receiver_lat:.4f}, {receiver_lon:.4f})")
+        logger.info(f"  Receiver: {grid_for_log(receiver_lat, receiver_lon)}")
         logger.info(f"  Station distances: {self.station_distances_km}")
         logger.info(f"  Expected order: {self.stations_by_distance}")
     

@@ -146,6 +146,7 @@ REVISION HISTORY
 
 import math
 import logging
+from hf_timestd.core.station_position import grid_for_log
 from typing import Optional, Tuple, Dict, List
 from datetime import datetime, timedelta
 from collections import deque
@@ -206,8 +207,8 @@ class WWVGeographicPredictor:
         if history_file and history_file.exists():
             self._load_history()
         
-        logger.info(f"Geographic predictor initialized: {receiver_grid} "
-                   f"({self.receiver_lat:.4f}°N, {self.receiver_lon:.4f}°E)")
+        logger.info(f"Geographic predictor initialized: "
+                    f"{grid_for_log(self.receiver_lat, self.receiver_lon)}")
         
         # Calculate and log baseline distances
         wwv_dist = self._haversine_distance(

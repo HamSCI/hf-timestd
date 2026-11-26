@@ -51,6 +51,7 @@ Author: HF Time Standard Team
 """
 
 import logging
+from hf_timestd.core.station_position import grid_for_log
 import numpy as np
 import os
 import json
@@ -264,7 +265,7 @@ class MultiStationDetector:
             'cross_validations_failed': 0,
         }
         
-        logger.info(f"MultiStationDetector initialized at ({self.receiver_lat:.4f}, {self.receiver_lon:.4f})")
+        logger.info(f"MultiStationDetector initialized at {grid_for_log(self.receiver_lat, self.receiver_lon)}")
         for station, dist in self.station_distances.items():
             logger.info(f"  {station}: {dist:.0f} km, base delay ~{self.station_expected_delays[station]:.1f} ms")
     
