@@ -76,6 +76,7 @@ from hf_timestd.core.offset_judge import (
     FusionBench,
     LabelPlaneAnchorSample,
 )
+from tests.station_fixture import TEST_LAT, TEST_LON
 
 # The station under test.  HOST_AHEAD_MS is host minus UTC.
 HOST_AHEAD_MS = 5.000
@@ -131,7 +132,7 @@ def _run_fusion(auto_calibrate, bias_ms=None):
     logging.disable(logging.WARNING)
     try:
         with tempfile.TemporaryDirectory() as td:
-            fu = MultiBroadcastFusion(data_root=Path(td),
+            fu = MultiBroadcastFusion(receiver_lat=TEST_LAT, receiver_lon=TEST_LON, data_root=Path(td),
                                       auto_calibrate=auto_calibrate)
             fu.physics_model = None
             fu.arrival_matrix = None

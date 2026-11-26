@@ -2661,37 +2661,35 @@ Per-service overrides in [services] take precedence over the profile.
         if rc:
             sys.exit(rc)
     elif args.command == 'calibrate':
-        import toml
+        from .core.multi_broadcast_fusion import (
+            load_fusion_config,
+            resolve_fusion_position,
+        )
+        from .core.station_position import EX_CONFIG, StationPositionError
 
-        # Load configuration (for receiver coordinates, timing authority, etc.)
+        # The station position comes from the config, or the command refuses
+        # (v3.96 Plan D, Task 6): fusion has no default place any more.
         config_path = Path(args.config)
-        receiver_lat = None
-        receiver_lon = None
+        try:
+            position = resolve_fusion_position(config_path)
+        except StationPositionError as e:
+            logging.critical(str(e))
+            sys.exit(EX_CONFIG)
+
         timing_level = args.timing_level
+        config = load_fusion_config(config_path)
+        cfg_level = (config.get('fusion', {}) or {}).get('timing_authority_level')
+        if cfg_level and timing_level == 'L5':
+            timing_level = cfg_level
+        logging.info(f"Calibrate: loaded config from {config_path}")
 
-        if config_path.exists():
-            try:
-                with open(config_path, 'r') as f:
-                    config = toml.load(f)
-                receiver_lat = config.get('station', {}).get('latitude')
-                receiver_lon = config.get('station', {}).get('longitude')
-                cfg_level = config.get('fusion', {}).get('timing_authority_level')
-                if cfg_level and timing_level == 'L5':
-                    timing_level = cfg_level
-                logging.info(f"Calibrate: loaded config from {config_path}")
-            except Exception as e:
-                logging.warning(f"Calibrate: could not read config: {e}")
-        else:
-            logging.info(f"Calibrate: no config at {config_path}, using defaults")
-
-        from .core.multi_broadcast_fusion import run_fusion_service
-        run_fusion_service(
+        from .core import multi_broadcast_fusion
+        multi_broadcast_fusion.run_fusion_service(
             data_root=Path(args.data_root),
             interval_sec=args.interval,
             enable_chrony=args.enable_chrony,
             lookback_minutes=30,
-            receiver_lat=receiver_lat,
-            receiver_lon=receiver_lon,
+            position=position,
             timing_authority_level=timing_level,
             calib_file=args.calib_file,
             config_path=config_path,

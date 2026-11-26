@@ -34,6 +34,7 @@ from hf_timestd.core.multi_broadcast_fusion import (
     MultiBroadcastFusion,
     broadcast_key,
 )
+from tests.station_fixture import TEST_LAT, TEST_LON
 
 
 # ---------------------------------------------------------------------
@@ -60,7 +61,7 @@ class TestBroadcastKey(unittest.TestCase):
         """The dataclass property and the fusion service's helper must
         produce byte-identical keys — that was the core M-M9 bug."""
         with tempfile.TemporaryDirectory() as td:
-            fusion = MultiBroadcastFusion(data_root=Path(td))
+            fusion = MultiBroadcastFusion(receiver_lat=TEST_LAT, receiver_lon=TEST_LON, data_root=Path(td))
 
             cal = BroadcastCalibration(
                 station="WWVH",
@@ -107,7 +108,7 @@ class TestGpsdoLocked(unittest.TestCase):
         (``hasattr(m, 'gpsdo_locked')`` was always False).  Now that
         the dataclass carries the field, the guard actually fires."""
         with tempfile.TemporaryDirectory() as td:
-            fusion = MultiBroadcastFusion(data_root=Path(td))
+            fusion = MultiBroadcastFusion(receiver_lat=TEST_LAT, receiver_lon=TEST_LON, data_root=Path(td))
             fusion.auto_calibrate = True
 
             locked = BroadcastMeasurement(
@@ -139,7 +140,7 @@ class TestGpsdoLocked(unittest.TestCase):
 class TestLeapSecondHoldWindow(unittest.TestCase):
     def test_hold_inactive_by_default(self):
         with tempfile.TemporaryDirectory() as td:
-            fusion = MultiBroadcastFusion(data_root=Path(td))
+            fusion = MultiBroadcastFusion(receiver_lat=TEST_LAT, receiver_lon=TEST_LON, data_root=Path(td))
             self.assertFalse(fusion._leap_second_hold_active())
 
     def test_arm_window_holds_for_configured_duration(self):
@@ -147,7 +148,7 @@ class TestLeapSecondHoldWindow(unittest.TestCase):
         — a single per-cycle observation of `tai_utc unchanged` no
         longer clears it.  This is the M-M11 invariant."""
         with tempfile.TemporaryDirectory() as td:
-            fusion = MultiBroadcastFusion(data_root=Path(td))
+            fusion = MultiBroadcastFusion(receiver_lat=TEST_LAT, receiver_lon=TEST_LON, data_root=Path(td))
             now = time.time()
             fusion._leap_second_hold_until = now + 600.0
 
@@ -167,7 +168,7 @@ class TestLeapSecondHoldWindow(unittest.TestCase):
         The CHU-FSK arming path retired 2026-09-04; we arm the window
         directly, as a future TAI-UTC witness would."""
         with tempfile.TemporaryDirectory() as td:
-            fusion = MultiBroadcastFusion(data_root=Path(td))
+            fusion = MultiBroadcastFusion(receiver_lat=TEST_LAT, receiver_lon=TEST_LON, data_root=Path(td))
             now = time.time()
 
             # A TAI-UTC change observed → arm.

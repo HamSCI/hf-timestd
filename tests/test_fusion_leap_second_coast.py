@@ -24,6 +24,7 @@ from hf_timestd.core.multi_broadcast_fusion import (
     BroadcastMeasurement,
     MultiBroadcastFusion,
 )
+from tests.station_fixture import TEST_LAT, TEST_LON
 
 
 def _measurement(station: str, freq_mhz: float,
@@ -49,7 +50,7 @@ class TestLeapSecondCoast(unittest.TestCase):
     def test_hold_coasts_a_converged_kalman(self) -> None:
         """A leap-second-stepped measurement must not pull the filter."""
         with tempfile.TemporaryDirectory() as td:
-            fusion = MultiBroadcastFusion(data_root=Path(td))
+            fusion = MultiBroadcastFusion(receiver_lat=TEST_LAT, receiver_lon=TEST_LON, data_root=Path(td))
             # Converge the WWV 10 MHz Kalman on a steady d_clock ≈ 2.0 ms.
             for _ in range(20):
                 fusion._apply_broadcast_kalmans(
@@ -70,7 +71,7 @@ class TestLeapSecondCoast(unittest.TestCase):
     def test_filter_resumes_cleanly_after_hold(self) -> None:
         """Once the hold clears, the (uncorrupted) filter tracks normally."""
         with tempfile.TemporaryDirectory() as td:
-            fusion = MultiBroadcastFusion(data_root=Path(td))
+            fusion = MultiBroadcastFusion(receiver_lat=TEST_LAT, receiver_lon=TEST_LON, data_root=Path(td))
             for _ in range(20):
                 fusion._apply_broadcast_kalmans(
                     [_measurement('WWV', 10.0, 2.0)], feed='l2')
@@ -87,7 +88,7 @@ class TestLeapSecondCoast(unittest.TestCase):
     def test_hold_on_uninitialised_kalman_yields_high_uncertainty(self) -> None:
         """Coasting a never-seen broadcast gives a huge σ ⇒ ~zero fusion weight."""
         with tempfile.TemporaryDirectory() as td:
-            fusion = MultiBroadcastFusion(data_root=Path(td))
+            fusion = MultiBroadcastFusion(receiver_lat=TEST_LAT, receiver_lon=TEST_LON, data_root=Path(td))
             fusion._leap_second_hold_until = time.time() + 600  # arm 10-min window
             out = fusion._apply_broadcast_kalmans(
                 [_measurement('CHU', 7.85, 5.0)], feed='l2')

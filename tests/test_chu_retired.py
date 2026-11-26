@@ -9,6 +9,7 @@ import importlib
 import unittest
 
 from hf_timestd.cli import retired_key_issues
+from tests.station_fixture import TEST_LAT, TEST_LON
 
 
 class ChuChainIsGone(unittest.TestCase):
@@ -90,6 +91,6 @@ class ChuIsNotAStation(unittest.TestCase):
                 "frequency_mhz": 10.0, "offset_ms": 0.1, "uncertainty_ms": 0.5,
                 "n_samples": 100, "last_updated": time.time(),
                 "reference_station": "CHU"}}))
-            fusion = MultiBroadcastFusion(data_root=Path(td), calibration_file=cal)
+            fusion = MultiBroadcastFusion(receiver_lat=TEST_LAT, receiver_lon=TEST_LON, data_root=Path(td), calibration_file=cal)
             self.assertIn("WWV_10.00", fusion.calibration)
             self.assertFalse(hasattr(fusion.calibration["WWV_10.00"], "reference_station"))

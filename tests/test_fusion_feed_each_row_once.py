@@ -36,6 +36,7 @@ from hf_timestd.core.multi_broadcast_fusion import (
     BroadcastMeasurement,
     MultiBroadcastFusion,
 )
+from tests.station_fixture import TEST_LAT, TEST_LON
 
 KALMAN_LOGGER = "hf_timestd.core.broadcast_kalman_filter"
 FUSION_LOGGER = "hf_timestd.core.multi_broadcast_fusion"
@@ -72,7 +73,7 @@ class SlidingWindowRun:
             for k in range(minutes + 1)
         }
         self.now_min = 0.0
-        fu = MultiBroadcastFusion(data_root=Path(td))
+        fu = MultiBroadcastFusion(receiver_lat=TEST_LAT, receiver_lon=TEST_LON, data_root=Path(td))
         fu.physics_model = None
         fu.arrival_matrix = None
         fu._run_global_differential_solve = lambda lookback_minutes=30: (None, 0)
@@ -497,7 +498,7 @@ class TestFusionFeedsEachRowOnce:
             before = {k: kf.n_updates for k, kf in run.fusion.broadcast_kalmans.items()}
             window = run.read()
 
-            fu2 = MultiBroadcastFusion(data_root=Path(td))
+            fu2 = MultiBroadcastFusion(receiver_lat=TEST_LAT, receiver_lon=TEST_LON, data_root=Path(td))
             fu2.physics_model = None
             out = fu2._apply_broadcast_kalmans(window, feed="l2")
             assert len(out) == len(window)
@@ -553,7 +554,7 @@ class TestLongTermStatsTakeEachRowOnce:
         t_base = 1.8e9
         times = [t_base + 60.0 * k for k in range(minutes)]
         with tempfile.TemporaryDirectory() as td:
-            fu = MultiBroadcastFusion(data_root=Path(td))
+            fu = MultiBroadcastFusion(receiver_lat=TEST_LAT, receiver_lon=TEST_LON, data_root=Path(td))
             for window in _windows(t_base, minutes):
                 fu._update_long_term_stats(window)
             assert len(fu.long_term_stats) == len(BCASTS)
@@ -583,14 +584,14 @@ class TestLongTermStatsTakeEachRowOnce:
         minutes = 40
         t_base = 1.8e9
         with tempfile.TemporaryDirectory() as td:
-            fu = MultiBroadcastFusion(data_root=Path(td))
+            fu = MultiBroadcastFusion(receiver_lat=TEST_LAT, receiver_lon=TEST_LON, data_root=Path(td))
             windows = list(_windows(t_base, minutes))
             for window in windows:
                 fu._update_long_term_stats(window)
             fu._save_long_term_stats()
             saved = {k: dict(v) for k, v in fu.long_term_stats.items()}
 
-            fu2 = MultiBroadcastFusion(data_root=Path(td))
+            fu2 = MultiBroadcastFusion(receiver_lat=TEST_LAT, receiver_lon=TEST_LON, data_root=Path(td))
             assert fu2.long_term_stats == saved
             fu2._update_long_term_stats(windows[-1])      # same lookback again
             for key, stats in fu2.long_term_stats.items():
@@ -607,7 +608,7 @@ class TestLongTermStatsTakeEachRowOnce:
                                  "total_samples": 40000}}
             path.write_text(__import__("json").dumps(old))
             caplog.set_level(logging.INFO, logger=FUSION_LOGGER)
-            fu = MultiBroadcastFusion(data_root=Path(td))
+            fu = MultiBroadcastFusion(receiver_lat=TEST_LAT, receiver_lon=TEST_LON, data_root=Path(td))
             assert fu.long_term_stats == {}
             assert any("predate feeding each row once" in r.getMessage()
                        for r in caplog.records)
@@ -617,7 +618,7 @@ class TestLongTermStatsTakeEachRowOnce:
         each enters the statistics once."""
         t_base = 1.8e9
         with tempfile.TemporaryDirectory() as td:
-            fu = MultiBroadcastFusion(data_root=Path(td))
+            fu = MultiBroadcastFusion(receiver_lat=TEST_LAT, receiver_lon=TEST_LON, data_root=Path(td))
             for k in range(10):
                 t = t_base + 60.0 * k
                 tick = _row(t, "WWV", 10.0, -2.0)
@@ -634,7 +635,7 @@ class TestLongTermStatsTakeEachRowOnce:
         rows = [_row(1.8e9 + 60.0 * k, "WWV", 10.0, rng.normal(0.0, 1.5))
                 for k in range(75)]
         with tempfile.TemporaryDirectory() as td:
-            fu = MultiBroadcastFusion(data_root=Path(td))
+            fu = MultiBroadcastFusion(receiver_lat=TEST_LAT, receiver_lon=TEST_LON, data_root=Path(td))
             fu._update_long_term_stats(rows)
             assert fu.get_long_term_drift_estimate()["n_samples"] == 75
             caplog.set_level(logging.INFO, logger=FUSION_LOGGER)

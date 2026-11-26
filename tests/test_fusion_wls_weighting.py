@@ -22,6 +22,7 @@ from hf_timestd.core.multi_broadcast_fusion import (
     BroadcastMeasurement,
     MultiBroadcastFusion,
 )
+from tests.station_fixture import TEST_LAT, TEST_LON
 
 
 def _measurement(station: str, freq_mhz: float, d_clock_ms: float,
@@ -53,7 +54,7 @@ class TestInverseVarianceWeighting(unittest.TestCase):
         self.addCleanup(self._td.cleanup)
 
     def _fusion(self) -> MultiBroadcastFusion:
-        fusion = MultiBroadcastFusion(data_root=Path(self._td.name))
+        fusion = MultiBroadcastFusion(receiver_lat=TEST_LAT, receiver_lon=TEST_LON, data_root=Path(self._td.name))
         fusion.calibration_update_count = 200  # disable bootstrap boost
         fusion.physics_model = None            # disable mode-ambiguity probe
         return fusion
@@ -127,7 +128,7 @@ class TestWlsUncertaintyWiredIntoFuse(unittest.TestCase):
 
     def test_locked_cycle_sets_finite_uncertainty(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            fusion = MultiBroadcastFusion(data_root=Path(td))
+            fusion = MultiBroadcastFusion(receiver_lat=TEST_LAT, receiver_lon=TEST_LON, data_root=Path(td))
             fusion._read_latest_measurements = lambda *a, **k: [
                 _measurement('WWV', 10.0, 2.0),
                 _measurement('WWV', 15.0, 2.2),
@@ -152,7 +153,7 @@ class TestConvergenceTiming(unittest.TestCase):
 
     def test_cold_start_acquires_then_locks(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            fusion = MultiBroadcastFusion(data_root=Path(td))
+            fusion = MultiBroadcastFusion(receiver_lat=TEST_LAT, receiver_lon=TEST_LON, data_root=Path(td))
             fusion._read_latest_measurements = lambda *a, **k: [
                 _measurement('WWV', 10.0, 2.0),
                 _measurement('WWV', 15.0, 2.2),

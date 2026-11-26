@@ -13,6 +13,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from hf_timestd.core.multi_broadcast_fusion import MultiBroadcastFusion
+from tests.station_fixture import TEST_LAT, TEST_LON
 
 HOLD = 600.0
 JUNE30_2300 = datetime(2026, 6, 30, 23, 0, tzinfo=timezone.utc).timestamp()
@@ -55,7 +56,7 @@ class TestWindowArithmetic(unittest.TestCase):
 class TestWiring(unittest.TestCase):
     def test_arming_sets_the_hold_and_the_hold_reads_active(self):
         with tempfile.TemporaryDirectory() as td:
-            fusion = MultiBroadcastFusion(data_root=Path(td))
+            fusion = MultiBroadcastFusion(receiver_lat=TEST_LAT, receiver_lon=TEST_LON, data_root=Path(td))
             fusion._leap_second_hold_seconds = HOLD
             fusion._read_l1_metrology = lambda lookback_minutes=0: {
                 "k": {"minute_boundary_utc": JUNE30_2300, "leap_second_notice": "positive"}}
@@ -66,7 +67,7 @@ class TestWiring(unittest.TestCase):
 
     def test_far_from_a_month_end_the_l1_rows_are_not_read(self):
         with tempfile.TemporaryDirectory() as td:
-            fusion = MultiBroadcastFusion(data_root=Path(td))
+            fusion = MultiBroadcastFusion(receiver_lat=TEST_LAT, receiver_lon=TEST_LON, data_root=Path(td))
             calls = []
             fusion._read_l1_metrology = lambda lookback_minutes=0: calls.append(1) or {}
             mid_month = datetime(2026, 6, 15, 12, 0, tzinfo=timezone.utc).timestamp()
@@ -76,5 +77,5 @@ class TestWiring(unittest.TestCase):
 
     def test_default_hold_is_inactive(self):
         with tempfile.TemporaryDirectory() as td:
-            fusion = MultiBroadcastFusion(data_root=Path(td))
+            fusion = MultiBroadcastFusion(receiver_lat=TEST_LAT, receiver_lon=TEST_LON, data_root=Path(td))
             self.assertFalse(fusion._leap_second_hold_active(time.time()))

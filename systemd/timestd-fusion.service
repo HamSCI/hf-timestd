@@ -51,6 +51,7 @@ Environment=LD_PRELOAD=/usr/lib/x86_64-linux-gnu/libjemalloc.so.2
 # Run as the installed module from the venv
 ExecStart=/opt/git/sigmond/hf-timestd/venv/bin/python -m hf_timestd.core.multi_broadcast_fusion \
     --data-root /var/lib/timestd \
+    --config /etc/hf-timestd/timestd-config.toml \
     --interval 8.0 \
     --enable-chrony \
     --log-level INFO
@@ -83,6 +84,10 @@ MemorySwapMax=0
 # Always restart - critical for time discipline
 Restart=always
 RestartSec=10
+# Exit 78 (EX_CONFIG): the config places the station nowhere (no precise
+# latitude/longitude and no grid_square).  Stay failed rather than loop;
+# fix [station] in the config, then start the unit (v3.96 Plan D, Task 6).
+RestartPreventExitStatus=78
 
 # Unified journal sink — see docs/DEBUGGING.md §2 for access patterns.
 StandardOutput=journal

@@ -145,11 +145,14 @@ Continuous service mode (typical):
 
     python -m hf_timestd.core.multi_broadcast_fusion \\
         --data-root /data \\
+        --config /etc/hf-timestd/timestd-config.toml \\
         --interval 60
 
 Programmatic usage:
 
-    fusion = MultiBroadcastFusion(data_root=Path('/data'))
+    pos = resolve_fusion_position(Path('/etc/hf-timestd/timestd-config.toml'))
+    fusion = MultiBroadcastFusion(data_root=Path('/data'),
+                                  receiver_lat=pos.lat, receiver_lon=pos.lon)
     result = fusion.fuse(lookback_minutes=10)
     print(f"Fused D_clock: {result.d_clock_fused_ms:+.3f} ms")
 
@@ -648,8 +651,18 @@ class MultiBroadcastFusion:
         from .wwv_constants import SAMPLE_RATE_FULL
         self.sample_rate = int(sample_rate if sample_rate is not None else SAMPLE_RATE_FULL)
 
-        self.receiver_lat = receiver_lat if receiver_lat is not None else 39.0
-        self.receiver_lon = receiver_lon if receiver_lon is not None else -98.0
+        # No default place (v3.96 Plan D, Task 6).  Fusion used to build at
+        # 39.0 N, 98.0 W when no position reached it, so every station ran
+        # its geometry, IRI and propagation models in Kansas (audit C1, C4,
+        # C5).  Callers resolve the position with resolve_fusion_position().
+        if receiver_lat is None or receiver_lon is None:
+            raise ValueError(
+                "MultiBroadcastFusion needs the station position: pass "
+                "receiver_lat and receiver_lon (see station_position."
+                "resolve_station_position)"
+            )
+        self.receiver_lat = float(receiver_lat)
+        self.receiver_lon = float(receiver_lon)
 
         # Arrival Pattern Matrix (2026-01-29): Physics-based validation
         # Validates L1/L2 measurements against expected arrivals from IRI-2020
@@ -4867,14 +4880,33 @@ from hf_timestd.core.authority_config import (  # noqa: E402
     DEFAULT_CONFIG_PATH,
     load_station_config as load_fusion_config,
 )
+from hf_timestd.core.station_position import (  # noqa: E402
+    EX_CONFIG,
+    StationPosition,
+    StationPositionError,
+    resolve_station_position,
+)
+
+
+def resolve_fusion_position(config_path: Path) -> StationPosition:
+    """The station position from the config at ``config_path``.
+
+    Logs ``Fusion station position: <describe()>`` at INFO, which names the
+    grid and never a coordinate.  A missing or unreadable config reads as
+    empty, so it refuses like a config without a position:
+    ``StationPositionError`` propagates, and the caller exits EX_CONFIG."""
+    position = resolve_station_position(load_fusion_config(config_path))
+    logger.info(f"Fusion station position: {position.describe()}")
+    return position
+
 
 def run_fusion_service(
     data_root: Path,
     interval_sec: float = 60.0,
     enable_chrony: bool = True,
     lookback_minutes: int = 30,
-    receiver_lat: Optional[float] = None,
-    receiver_lon: Optional[float] = None,
+    *,
+    position: StationPosition,
     timing_authority_level: str = 'L5',
     calib_file: Optional[str] = None,
     config_path: Optional[Path] = None,
@@ -4894,8 +4926,8 @@ def run_fusion_service(
         interval_sec: Fusion interval in seconds (default: 60s)
         enable_chrony: If True, write fused time to Chrony SHM refclock
         lookback_minutes: Number of minutes to look back for measurements
-        receiver_lat: Receiver latitude (from config)
-        receiver_lon: Receiver longitude (from config)
+        position: where the station stands, from resolve_fusion_position()
+            (precise position, else grid centre; there is no default place)
         timing_authority_level: Hardware timing level (L1-L6)
         calib_file: Path to JSON calibration file for wsprdaemon integration.
             When set, an atomic JSON file is written after each fusion cycle
@@ -4920,8 +4952,8 @@ def run_fusion_service(
 
     fusion = MultiBroadcastFusion(
         data_root,
-        receiver_lat=receiver_lat,
-        receiver_lon=receiver_lon,
+        receiver_lat=position.lat,
+        receiver_lon=position.lon,
         timing_authority_level=timing_authority_level,
         storage_config=_storage_config
     )
@@ -5401,6 +5433,7 @@ def run_fusion_service(
 
 if __name__ == '__main__':
     import argparse
+    import sys
     
     parser = argparse.ArgumentParser(description='Multi-Broadcast D_clock Fusion')
     parser.add_argument('--data-root', type=Path, default=Path('data'), required=False) # Configured default for simpler running
@@ -5425,33 +5458,22 @@ if __name__ == '__main__':
         force=True
     )
     
-    # Read receiver coordinates from config if provided
-    receiver_lat = None
-    receiver_lon = None
-    config = None  # ensure defined even if --config isn't passed (used below)
-    if args.config and args.config.exists():
-        try:
-            import toml
-            with open(args.config, 'r') as f:
-                config = toml.load(f)
-            receiver_lat = config.get('station', {}).get('latitude')
-            receiver_lon = config.get('station', {}).get('longitude')
-            if receiver_lat and receiver_lon:
-                logger.info(f"Using receiver coordinates from config: {receiver_lat:.6f}°N, {receiver_lon:.6f}°W")
-        except Exception as e:
-            logger.warning(f"Failed to read config file: {e}")
-    
+    # The config: --config, else the production path, so a unit that
+    # forgets the flag still finds the station (v3.96 Plan D, Task 6).
+    config_path = args.config if args.config else DEFAULT_CONFIG_PATH
+    try:
+        position = resolve_fusion_position(config_path)
+    except StationPositionError as e:
+        logger.critical(str(e))
+        sys.exit(EX_CONFIG)
+    config = load_fusion_config(config_path)
+
     # Read timing level from config if not overridden on CLI
     timing_level = args.timing_level
-    if args.config and args.config.exists():
-        try:
-            cfg_level = config.get('fusion', {}).get('timing_authority_level')
-            if cfg_level and args.timing_level == 'L5':  # Only use config if CLI is default
-                timing_level = cfg_level
-                logger.info(f"Using timing authority level from config: {timing_level}")
-        except Exception as e:
-            logger.debug(f"Ignored exception: {e}")
-            pass
+    cfg_level = (config.get('fusion', {}) or {}).get('timing_authority_level')
+    if cfg_level and args.timing_level == 'L5':  # Only use config if CLI is default
+        timing_level = cfg_level
+        logger.info(f"Using timing authority level from config: {timing_level}")
     
     enable_chrony = args.enable_chrony and not args.disable_chrony
     # `[fusion] enable_chrony_l1` config key is silently ignored if
@@ -5468,9 +5490,8 @@ if __name__ == '__main__':
         args.interval,
         enable_chrony=enable_chrony,
         lookback_minutes=args.lookback,
-        receiver_lat=receiver_lat,
-        receiver_lon=receiver_lon,
+        position=position,
         timing_authority_level=timing_level,
         calib_file=args.calib_file,
-        config_path=args.config,
+        config_path=config_path,
     )

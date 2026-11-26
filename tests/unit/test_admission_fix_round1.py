@@ -11,6 +11,8 @@ import pytest
 
 from hf_timestd.core.buffer_timing import unix_ns_to_gps_time_ns
 from hf_timestd.core.offset_judge import BenchReading, OffsetJudge
+from hf_timestd.core.station_position import StationPosition
+from tests.station_fixture import TEST_GRID, TEST_LAT, TEST_LON
 
 SR = 24000
 WALL0 = 1_800_000_000.0
@@ -156,7 +158,8 @@ def test_fusion_reads_the_switch_from_its_own_config_path(tmp_path, monkeypatch)
     monkeypatch.setattr(mbf, "load_fusion_config", _load)
     p = _cfg_file(tmp_path, True)
     with pytest.raises(_Stop):
-        mbf.run_fusion_service(tmp_path / "data", config_path=p)
+        mbf.run_fusion_service(tmp_path / "data", config_path=p, position=StationPosition(
+            lat=TEST_LAT, lon=TEST_LON, source="grid", grid=TEST_GRID))
     assert paths == [p]
 
 

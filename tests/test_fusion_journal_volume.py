@@ -20,6 +20,10 @@ from hf_timestd.core.multi_broadcast_fusion import (
     BroadcastMeasurement,
     MultiBroadcastFusion,
 )
+from tests.station_fixture import TEST_GRID, TEST_LAT, TEST_LON
+from hf_timestd.core.station_position import StationPosition
+
+_POSITION = StationPosition(lat=TEST_LAT, lon=TEST_LON, source="grid", grid=TEST_GRID)
 
 FUSION_LOGGER = "hf_timestd.core.multi_broadcast_fusion"
 KALMAN_LOGGER = "hf_timestd.core.broadcast_kalman_filter"
@@ -55,7 +59,7 @@ def _m(station, freq_mhz, d_clock_ms, mode="1F"):
 def fusion_and_clock():
     clock = FakeClock()
     with tempfile.TemporaryDirectory() as td:
-        fusion = MultiBroadcastFusion(data_root=Path(td))
+        fusion = MultiBroadcastFusion(receiver_lat=TEST_LAT, receiver_lon=TEST_LON, data_root=Path(td))
         fusion._conditions = ConditionLog(
             logging.getLogger(FUSION_LOGGER), clock=clock
         )
@@ -485,7 +489,7 @@ def test_run_fusion_service_installs_the_iri2020_filter(monkeypatch):
     monkeypatch.setattr(mbf, "MultiBroadcastFusion", stop)
     with pytest.raises(Stop):
         mbf.run_fusion_service(data_root=Path("/nonexistent"),
-                               enable_chrony=False)
+                               enable_chrony=False, position=_POSITION)
     assert demote_iri2020_command_line in root.filters
 
 

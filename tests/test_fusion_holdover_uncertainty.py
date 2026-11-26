@@ -23,6 +23,7 @@ from hf_timestd.core.multi_broadcast_fusion import (
     BroadcastMeasurement,
     MultiBroadcastFusion,
 )
+from tests.station_fixture import TEST_LAT, TEST_LON
 
 
 def _measurement(station: str, freq_mhz: float,
@@ -49,7 +50,7 @@ def _holdover_uncertainty(dropout_minutes: float,
     """Reported `uncertainty_ms` of a single-station holdover cycle following
     a simulated dropout of the given duration."""
     with tempfile.TemporaryDirectory() as td:
-        fusion = MultiBroadcastFusion(data_root=Path(td))
+        fusion = MultiBroadcastFusion(receiver_lat=TEST_LAT, receiver_lon=TEST_LON, data_root=Path(td))
         # Simulate a prior multi-station LOCK that ended `dropout` ago.
         fusion.last_locked_d_clock = 2.0
         fusion.last_valid_fusion_time = time.time() - dropout_minutes * 60.0

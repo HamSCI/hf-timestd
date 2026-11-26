@@ -19,6 +19,7 @@ from hf_timestd.core.multi_broadcast_fusion import (
     BroadcastMeasurement,
     MultiBroadcastFusion,
 )
+from tests.station_fixture import TEST_LAT, TEST_LON
 
 
 def _measurement(station: str, freq_mhz: float, d_clock_ms: float,
@@ -60,7 +61,7 @@ class TestL3KalmanRemoved(unittest.TestCase):
 
     def test_l3_kalman_state_attributes_removed(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            fusion = MultiBroadcastFusion(data_root=Path(td))
+            fusion = MultiBroadcastFusion(receiver_lat=TEST_LAT, receiver_lon=TEST_LON, data_root=Path(td))
             for attr in ('kalman_state', 'kalman_P', 'kalman_initialized',
                          'kalman_state_l2', 'kalman_P_l2',
                          'kalman_convergence_threshold', 'measurement_window'):
@@ -75,7 +76,7 @@ class TestL3KalmanRemoved(unittest.TestCase):
 
     def test_save_state_omits_l3_kalman_blocks(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            fusion = MultiBroadcastFusion(data_root=Path(td))
+            fusion = MultiBroadcastFusion(receiver_lat=TEST_LAT, receiver_lon=TEST_LON, data_root=Path(td))
             fusion.kalman_converged = True
             fusion._save_calibration()
             data = json.loads(fusion.calibration_file.read_text())
@@ -109,7 +110,7 @@ class TestL3KalmanRemoved(unittest.TestCase):
                     'converged': True, 'n_updates': 200, 'initialized': True,
                 },
             }))
-            fusion = MultiBroadcastFusion(data_root=Path(td),
+            fusion = MultiBroadcastFusion(receiver_lat=TEST_LAT, receiver_lon=TEST_LON, data_root=Path(td),
                                           calibration_file=cal_file)
             # Calibrations load; the legacy Kalman blocks are silently ignored.
             self.assertIn('WWV_10.00', fusion.calibration)
@@ -122,7 +123,7 @@ class TestFusionOutputIsWlsMean(unittest.TestCase):
 
     def test_locked_cycle_outputs_weighted_mean(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            fusion = MultiBroadcastFusion(data_root=Path(td))
+            fusion = MultiBroadcastFusion(receiver_lat=TEST_LAT, receiver_lon=TEST_LON, data_root=Path(td))
             fusion._read_latest_measurements = lambda *a, **k: list(_MULTI_STATION)
             result = fusion.fuse(skip_write=True)
 
@@ -145,7 +146,7 @@ class TestFusionOutputIsWlsMean(unittest.TestCase):
 
     def test_kalman_n_updates_counts_fusion_cycles(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            fusion = MultiBroadcastFusion(data_root=Path(td))
+            fusion = MultiBroadcastFusion(receiver_lat=TEST_LAT, receiver_lon=TEST_LON, data_root=Path(td))
             fusion._read_latest_measurements = lambda *a, **k: list(_MULTI_STATION)
             self.assertEqual(fusion.kalman_n_updates, 0)
             fusion.fuse(skip_write=True)
@@ -158,7 +159,7 @@ class TestHoldoverCoast(unittest.TestCase):
 
     def test_single_station_cycle_coasts_on_last_locked(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            fusion = MultiBroadcastFusion(data_root=Path(td))
+            fusion = MultiBroadcastFusion(receiver_lat=TEST_LAT, receiver_lon=TEST_LON, data_root=Path(td))
 
             # Cycle 1: multi-station LOCK establishes the anchor.
             fusion._read_latest_measurements = lambda *a, **k: list(_MULTI_STATION)

@@ -248,3 +248,12 @@ def test_script_lists_put_the_authority_after_fusion():
         "stop-services.sh SERVICES"][1])
     assert block.index("timestd-authority-manager") < \
         block.index("timestd-fusion")
+
+
+# ── Stage 2 (Task 6): fusion takes the station's position, or refuses ──
+
+def test_fusion_unit_passes_config_and_stops_on_refusal():
+    u = _unit("timestd-fusion.service")
+    assert "--config /etc/hf-timestd/timestd-config.toml" in u
+    assert "RestartPreventExitStatus=78" in u
+
