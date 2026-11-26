@@ -40,7 +40,7 @@ _GRID_RE = re.compile(
 
 _HOW_TO_FIX = (
     "set [station] latitude and longitude (decimal degrees), or "
-    "[station] grid_square (4 to 10 characters, e.g. FN31pr), in the "
+    "[station] grid_square (4, 6, 8 or 10 characters, e.g. FN31pr), in the "
     "hf-timestd config"
 )
 

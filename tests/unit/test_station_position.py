@@ -127,3 +127,9 @@ def test_error_names_the_config_path_when_given():
     with pytest.raises(StationPositionError) as e:
         resolve_station_position({}, config_path="/etc/hf-timestd/timestd-config.toml")
     assert "/etc/hf-timestd/timestd-config.toml" in str(e.value)
+
+
+def test_refusal_names_the_grid_lengths_it_takes():
+    with pytest.raises(StationPositionError) as e:
+        resolve_station_position({})
+    assert "4, 6, 8 or 10 characters" in str(e.value)
