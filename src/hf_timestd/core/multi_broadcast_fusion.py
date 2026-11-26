@@ -222,6 +222,65 @@ def seconds_until_next_cycle(interval_sec: float, loop_start: float, now: float)
     return max(0.0, interval_sec - (now - loop_start))
 
 
+class DataFreshnessAlarm:
+    """Says when fusion has had no measurements for a while.
+
+    It counts seconds since the last cycle with data, not empty cycles, so
+    the alarm keeps its schedule whatever the cycle length: a WARNING after
+    40 s, an ERROR after 120 s, the ERROR again every 240 s, and an INFO
+    line when data returns after a warning.  (These are the elapsed times
+    the old cycle counts 5, 15 and 30 gave at 8 s a cycle.)  ``now`` is a
+    monotonic reading; it schedules log lines only."""
+
+    WARN_AFTER_S = 40.0
+    ERROR_AFTER_S = 120.0
+    REPEAT_S = 240.0
+
+    def __init__(self, now: float):
+        self._last_data = now
+        self._empty_cycles = 0
+        self._warned = False
+        self._errored_at: Optional[float] = None
+
+    def observe(self, has_data: bool, now: float) -> List[Tuple[int, str]]:
+        """The log lines (level, message) this cycle should emit."""
+        if has_data:
+            out: List[Tuple[int, str]] = []
+            if self._warned:
+                out.append((logging.INFO,
+                            f"[DATA FRESHNESS] Data flow restored after "
+                            f"{self._empty_cycles} empty cycles "
+                            f"({now - self._last_data:.0f}s)"))
+            self._last_data = now
+            self._empty_cycles = 0
+            self._warned = False
+            self._errored_at = None
+            return out
+
+        self._empty_cycles += 1
+        stale = now - self._last_data
+        if self._errored_at is None and stale >= self.ERROR_AFTER_S:
+            self._warned = True
+            self._errored_at = now
+            return [(logging.ERROR,
+                     f"[DATA FRESHNESS] CRITICAL: No measurements for "
+                     f"{stale:.0f}s ({self._empty_cycles} cycles). Fusion is "
+                     f"starved - upstream data flow may be broken!")]
+        if self._errored_at is not None and now - self._errored_at >= self.REPEAT_S:
+            self._errored_at = now
+            return [(logging.ERROR,
+                     f"[DATA FRESHNESS] Still no measurements after "
+                     f"{stale / 60:.1f} minutes ({self._empty_cycles} cycles). "
+                     f"Manual intervention required.")]
+        if not self._warned and stale >= self.WARN_AFTER_S:
+            self._warned = True
+            return [(logging.WARNING,
+                     f"[DATA FRESHNESS] No measurements for {stale:.0f}s "
+                     f"({self._empty_cycles} cycles). Check metrology service "
+                     f"and L1/L2 HDF5 files.")]
+        return []
+
+
 def _sleep_while_running(seconds: float, keep_going, sleep=time.sleep,
                          slice_sec: float = 1.0) -> None:
     """Sleep ``seconds`` in slices of at most ``slice_sec``, and stop
@@ -4916,7 +4975,8 @@ def resolve_fusion_position(config_path: Path) -> StationPosition:
     grid and never a coordinate.  A missing or unreadable config reads as
     empty, so it refuses like a config without a position:
     ``StationPositionError`` propagates, and the caller exits EX_CONFIG."""
-    position = resolve_station_position(load_fusion_config(config_path))
+    position = resolve_station_position(load_fusion_config(config_path),
+                                        config_path=config_path)
     logger.info(f"Fusion station position: {position.describe()}")
     return position
 
@@ -4933,19 +4993,25 @@ def run_fusion_service(
     config_path: Optional[Path] = None,
 ):
     """
-    Run continuous fusion service that aggregates Phase 2 timing measurements.
+    Run the fusion service: a witness that cross-checks the channels'
+    timing measurements once a minute.
     
-    This is the main entry point for the fusion service. It:
-    1. Reads Phase 2 HDF5 timing measurements from all channels
+    Each cycle it:
+    1. Reads the channels' L1/L2 timing measurements
     2. Applies cross-station validation and outlier rejection
-    3. Fuses measurements into a single high-confidence UTC estimate
-    4. Writes fused result to Chrony SHM for system clock discipline
-    5. Saves fusion history to HDF5 for analysis
+    3. Fuses them into one estimate of the station's offset (D_clock)
+    4. Writes L3_fusion_timing, /run/hf-timestd/fusion_status.json and log
+       lines.  timestd-authority-manager reads fusion_status.json as its T3
+       input; fusion itself feeds no clock: it writes no chrony SHM (the
+       FUSE refclock retired 2026-10-22) and no authority.json.
     
     Args:
         data_root: Root data directory
         interval_sec: Fusion interval in seconds (default: 60s)
-        enable_chrony: If True, write fused time to Chrony SHM refclock
+        enable_chrony: If True, run the chrony stats collector, which reads
+            ``chronyc`` once a minute and stores the sources in the
+            DIAG_chrony_stats table.  It writes nothing to chrony (the name
+            predates the FUSE refclock's retirement).
         lookback_minutes: Number of minutes to look back for measurements
         position: where the station stands, from resolve_fusion_position()
             (precise position, else grid centre; there is no default place)
@@ -5126,11 +5192,9 @@ def run_fusion_service(
         systemd_daemon.notify('READY=1')
         logger.info("Notified systemd: READY")
     
-    # Data freshness alerting - track consecutive cycles with no measurements
-    consecutive_empty_cycles = 0
-    EMPTY_CYCLE_WARNING_THRESHOLD = 5  # Warn after 5 consecutive empty cycles (~5 min at 60 s)
-    EMPTY_CYCLE_ERROR_THRESHOLD = 15   # Error after 15 consecutive empty cycles (~15 min at 60 s)
-    last_successful_fusion_time = time.time()
+    # Data freshness alerting: seconds without measurements, not cycles, so
+    # the alarm keeps its schedule at one cycle a minute (fix round 1).
+    freshness_alarm = DataFreshnessAlarm(now=time.monotonic())
     
     while running:
         try:
@@ -5188,34 +5252,10 @@ def run_fusion_service(
             # ================================================================
             # DATA FRESHNESS ALERTING (2026-02-06)
             # ================================================================
-            # Track consecutive cycles with no measurements to detect data flow issues
-            if result is None or (result.n_broadcasts == 0):
-                consecutive_empty_cycles += 1
-                stale_duration = time.time() - last_successful_fusion_time
-                
-                if consecutive_empty_cycles == EMPTY_CYCLE_WARNING_THRESHOLD:
-                    logger.warning(
-                        f"[DATA FRESHNESS] No measurements for {consecutive_empty_cycles} consecutive cycles "
-                        f"({stale_duration:.0f}s). Check metrology service and L1/L2 HDF5 files."
-                    )
-                elif consecutive_empty_cycles == EMPTY_CYCLE_ERROR_THRESHOLD:
-                    logger.error(
-                        f"[DATA FRESHNESS] CRITICAL: No measurements for {consecutive_empty_cycles} consecutive cycles "
-                        f"({stale_duration:.0f}s). Fusion is starved - upstream data flow may be broken!"
-                    )
-                elif consecutive_empty_cycles > EMPTY_CYCLE_ERROR_THRESHOLD and consecutive_empty_cycles % 30 == 0:
-                    # Periodic reminder every ~4 minutes
-                    logger.error(
-                        f"[DATA FRESHNESS] Still no measurements after {consecutive_empty_cycles} cycles "
-                        f"({stale_duration/60:.1f} minutes). Manual intervention required."
-                    )
-            else:
-                if consecutive_empty_cycles >= EMPTY_CYCLE_WARNING_THRESHOLD:
-                    logger.info(
-                        f"[DATA FRESHNESS] Data flow restored after {consecutive_empty_cycles} empty cycles"
-                    )
-                consecutive_empty_cycles = 0
-                last_successful_fusion_time = time.time()
+            # Log when measurements stop and when they return.
+            for _level, _msg in freshness_alarm.observe(
+                    result is not None and result.n_broadcasts > 0, time.monotonic()):
+                logger.log(_level, _msg)
             
             # ================================================================
             # METROLOGICAL TRACKING: Populate L1/L2 comparison fields (v6.2)

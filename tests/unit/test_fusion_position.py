@@ -134,3 +134,22 @@ def test_differential_solver_logs_the_grid_not_the_coordinates(caplog):
     assert TEST_GRID in caplog.text
     for text in _coordinate_texts():
         assert text not in caplog.text
+
+
+def test_refusal_names_the_config_path(tmp_path):
+    cfg = tmp_path / "absent.toml"
+    with pytest.raises(StationPositionError) as e:
+        resolve_fusion_position(cfg)
+    assert str(cfg) in str(e.value)
+
+
+# ── Fix round 1: building fusion at the station logs no coordinate ─────
+
+def test_building_fusion_logs_no_coordinate(tmp_path, caplog):
+    # Fusion builds hamsci-dsp's HFPropagationModel and ArrivalPatternMatrix
+    # and hf-timestd's GlobalDifferentialSolver; each logs where it stands.
+    with caplog.at_level(logging.DEBUG):
+        MultiBroadcastFusion(data_root=tmp_path, receiver_lat=TEST_LAT, receiver_lon=TEST_LON)
+    assert TEST_GRID in caplog.text
+    for text in _coordinate_texts():
+        assert text not in caplog.text, text

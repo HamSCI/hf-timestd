@@ -66,3 +66,64 @@ def test_sleep_runs_the_whole_wait_in_slices():
     slept = []
     mbf._sleep_while_running(2.5, lambda: True, sleep=slept.append)
     assert slept == [1.0, 1.0, 0.5]
+
+
+# ── Fix round 1: the no-data alarm keeps its elapsed-time schedule ─────
+# At 8 s a cycle the cycle counts meant: warn after ~40 s, CRITICAL after
+# ~120 s, a reminder every ~240 s.  At 60 s a cycle the same counts would
+# mean 5, 15 and 30 minutes, so the alarm now counts seconds.
+
+from hf_timestd.core.multi_broadcast_fusion import DataFreshnessAlarm  # noqa: E402
+import logging  # noqa: E402
+
+
+def _levels(events):
+    return [lvl for lvl, _ in events]
+
+
+def test_alarm_warns_on_the_first_empty_minute_and_errors_by_two():
+    a = DataFreshnessAlarm(now=0.0)
+    assert _levels(a.observe(False, now=60.0)) == [logging.WARNING]
+    assert _levels(a.observe(False, now=120.0)) == [logging.ERROR]
+    assert a.observe(False, now=180.0) == []
+
+
+def test_alarm_thresholds_are_the_old_elapsed_times():
+    assert DataFreshnessAlarm.WARN_AFTER_S == 40.0
+    assert DataFreshnessAlarm.ERROR_AFTER_S == 120.0
+    assert DataFreshnessAlarm.REPEAT_S == 240.0
+
+
+def test_alarm_counts_time_not_cycles():
+    # Eight-second cycles: nothing until 40 s, then one warning.
+    a = DataFreshnessAlarm(now=0.0)
+    out = [a.observe(False, now=8.0 * k) for k in range(1, 5)]
+    assert all(e == [] for e in out)
+    assert _levels(a.observe(False, now=40.0)) == [logging.WARNING]
+
+
+def test_alarm_reminds_every_four_minutes():
+    a = DataFreshnessAlarm(now=0.0)
+    a.observe(False, now=60.0)
+    a.observe(False, now=120.0)
+    levels = [_levels(a.observe(False, now=120.0 + 60.0 * k)) for k in range(1, 9)]
+    assert levels.count([logging.ERROR]) == 2      # at 360 s and 600 s
+    assert levels[3] == [logging.ERROR] and levels[7] == [logging.ERROR]
+
+
+def test_alarm_says_restored_and_starts_over():
+    a = DataFreshnessAlarm(now=0.0)
+    a.observe(False, now=60.0)
+    assert _levels(a.observe(True, now=120.0)) == [logging.INFO]
+    assert a.observe(False, now=150.0) == []        # 30 s since the data
+    assert _levels(a.observe(False, now=180.0)) == [logging.WARNING]
+
+
+def test_alarm_silent_while_data_flows():
+    a = DataFreshnessAlarm(now=0.0)
+    assert all(a.observe(True, now=60.0 * k) == [] for k in range(1, 10))
+
+
+def test_loop_uses_the_time_based_alarm():
+    src = _loop_source()
+    assert "DataFreshnessAlarm(" in src and "EMPTY_CYCLE_ERROR_THRESHOLD" not in src
