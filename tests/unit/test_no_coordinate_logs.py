@@ -118,7 +118,13 @@ def _exact_km(obj):
     raise AssertionError(f"no distances on {type(obj).__name__}")
 
 
-@pytest.mark.parametrize("build", [_station_model, _detector, _consistency, _predictor],
+def _diff_solver(tmp_path):
+    from hf_timestd.core.differential_time_solver import DifferentialTimeSolver
+    return DifferentialTimeSolver(receiver_lat=TEST_LAT, receiver_lon=TEST_LON)
+
+
+@pytest.mark.parametrize("build", [_station_model, _detector, _consistency, _predictor,
+                                   _diff_solver],
                          ids=lambda f: f.__name__.strip("_"))
 def test_logged_distances_round_to_ten_km(build, tmp_path, caplog):
     with caplog.at_level(logging.DEBUG):
@@ -131,6 +137,7 @@ def test_logged_distances_round_to_ten_km(build, tmp_path, caplog):
     for d in exact:
         if round(d) % 10:
             assert f"{round(d)}" not in caplog.text, d
+        assert f"{d:.1f} km" not in caplog.text, d
     # The calculation keeps the exact distances.
     assert any(round(d) % 10 for d in exact)
 

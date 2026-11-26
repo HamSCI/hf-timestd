@@ -153,3 +153,26 @@ def test_building_fusion_logs_no_coordinate(tmp_path, caplog):
     assert TEST_GRID in caplog.text
     for text in _coordinate_texts():
         assert text not in caplog.text, text
+
+
+# ── Fix round 4: fusion's journal carries no exact transmitter distance ─
+
+def test_building_fusion_logs_distances_to_ten_km(tmp_path, caplog):
+    import re
+    with caplog.at_level(logging.DEBUG):
+        f = MultiBroadcastFusion(data_root=tmp_path, receiver_lat=TEST_LAT, receiver_lon=TEST_LON)
+    exact = list(f.global_solver.distances.values())
+    if getattr(f, "arrival_matrix", None) is not None:
+        exact += list(f.arrival_matrix.great_circle_distances.values())
+    # Every distance logged beside a station name is a multiple of 10 km ...
+    logged = re.findall(r"\b(?:WWVB?|WWVH|CHU|BPM)\b\D{0,20}?(\d+(?:\.\d+)?)\s*km",
+                        caplog.text)
+    assert len(logged) >= 3, caplog.text
+    assert all(re.fullmatch(r"\d*0", v) for v in logged), logged
+    # ... no exact distance appears ...
+    for d in exact:
+        for form in (f"{d:.0f} km", f"{d:.1f} km"):
+            if not re.fullmatch(r"\d*0 km", form):
+                assert form not in caplog.text, form
+    # ... and the solver still computes with the exact distances.
+    assert any(round(d) % 10 for d in exact)

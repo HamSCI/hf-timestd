@@ -69,6 +69,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 
 from hamsci_dsp.geometry import great_circle_km, latlon_to_grid
+from hf_timestd.core.station_position import km_for_log
 
 # Issue 4.1 Fix (2025-12-07): Import coordinates from single source of truth
 from .wwv_constants import STATION_LOCATIONS
@@ -190,7 +191,7 @@ class DifferentialTimeSolver:
             self.distances[station] = self._great_circle_distance(
                 receiver_lat, receiver_lon, loc['lat'], loc['lon']
             )
-            logger.info(f"Distance to {station}: {self.distances[station]:.1f} km")
+            logger.info(f"Distance to {station}: {km_for_log(self.distances[station])} km")
         
         # Pre-calculate mode delays for each station
         self.mode_delays = {}
@@ -1005,7 +1006,7 @@ class GlobalDifferentialSolver:
                     f"{latlon_to_grid(receiver_lat, receiver_lon, 6)}")
         for station, dist in self.distances.items():
             modes = list(self.mode_delays[station].keys())
-            logger.info(f"  {station}: {dist:.0f} km, modes: {[m.value for m in modes]}")
+            logger.info(f"  {station}: {km_for_log(dist)} km, modes: {[m.value for m in modes]}")
     
     def _great_circle_distance(self, lat1: float, lon1: float, lat2: float, lon2: float) -> float:
         """Delegates to hamsci_dsp.geometry.great_circle_km (geodesic WGS-84)."""
