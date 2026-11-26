@@ -230,7 +230,14 @@ class DataFreshnessAlarm:
     40 s, an ERROR after 120 s, the ERROR again every 240 s, and an INFO
     line when data returns after a warning.  (These are the elapsed times
     the old cycle counts 5, 15 and 30 gave at 8 s a cycle.)  ``now`` is a
-    monotonic reading; it schedules log lines only."""
+    monotonic reading; it schedules log lines only.
+
+    Pass ``cycle_start``, the monotonic reading when the cycle began.  The
+    alarm then dates data, and its own ERROR, from the start of a cycle,
+    not from when the cycle finished.  Cycles start on a fixed grid, but an
+    empty cycle finishes sooner than one with data, so ages taken between
+    finish times fall just short of the thresholds and the ERROR would slip
+    a cycle, varying run to run."""
 
     WARN_AFTER_S = 40.0
     ERROR_AFTER_S = 120.0
@@ -242,8 +249,10 @@ class DataFreshnessAlarm:
         self._warned = False
         self._errored_at: Optional[float] = None
 
-    def observe(self, has_data: bool, now: float) -> List[Tuple[int, str]]:
+    def observe(self, has_data: bool, now: float,
+                cycle_start: Optional[float] = None) -> List[Tuple[int, str]]:
         """The log lines (level, message) this cycle should emit."""
+        mark = now if cycle_start is None else cycle_start
         if has_data:
             out: List[Tuple[int, str]] = []
             if self._warned:
@@ -251,7 +260,7 @@ class DataFreshnessAlarm:
                             f"[DATA FRESHNESS] Data flow restored after "
                             f"{self._empty_cycles} empty cycles "
                             f"({now - self._last_data:.0f}s)"))
-            self._last_data = now
+            self._last_data = mark
             self._empty_cycles = 0
             self._warned = False
             self._errored_at = None
@@ -261,13 +270,13 @@ class DataFreshnessAlarm:
         stale = now - self._last_data
         if self._errored_at is None and stale >= self.ERROR_AFTER_S:
             self._warned = True
-            self._errored_at = now
+            self._errored_at = mark
             return [(logging.ERROR,
                      f"[DATA FRESHNESS] CRITICAL: No measurements for "
                      f"{stale:.0f}s ({self._empty_cycles} cycles). Fusion is "
                      f"starved - upstream data flow may be broken!")]
         if self._errored_at is not None and now - self._errored_at >= self.REPEAT_S:
-            self._errored_at = now
+            self._errored_at = mark
             return [(logging.ERROR,
                      f"[DATA FRESHNESS] Still no measurements after "
                      f"{stale / 60:.1f} minutes ({self._empty_cycles} cycles). "
@@ -5254,7 +5263,8 @@ def run_fusion_service(
             # ================================================================
             # Log when measurements stop and when they return.
             for _level, _msg in freshness_alarm.observe(
-                    result is not None and result.n_broadcasts > 0, time.monotonic()):
+                    result is not None and result.n_broadcasts > 0, time.monotonic(),
+                    cycle_start=loop_start_mono):
                 logger.log(_level, _msg)
             
             # ================================================================
