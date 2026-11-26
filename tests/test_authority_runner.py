@@ -18,6 +18,7 @@ from hf_timestd.core.authority_runner import (
     AuthorityRunner,
     build_authority_runner_from_config,
 )
+from hf_timestd.core.fusion_status_probe import FusionStatusProbe
 
 
 @dataclass
@@ -460,6 +461,17 @@ class TestBuildAuthorityRunnerFromConfig(unittest.TestCase):
             a_level_provider=lambda: "A1",
         )
         self.assertEqual(runner.manager.a_level_provider(), "A1")
+
+    def test_fusion_probe_freshness_covers_a_minute_cycle(self):
+        r = build_authority_runner_from_config({})
+        probe = next(p for p in r.manager.probes if isinstance(p, FusionStatusProbe))
+        self.assertEqual(probe.freshness_sec, 180.0)
+
+    def test_fusion_probe_freshness_still_reads_the_config(self):
+        r = build_authority_runner_from_config(
+            {"timing": {"authority_manager": {"t3": {"freshness_sec": 45.0}}}})
+        probe = next(p for p in r.manager.probes if isinstance(p, FusionStatusProbe))
+        self.assertEqual(probe.freshness_sec, 45.0)
 
 
 class TestBuildAuthorityRunnerPhase2BConfig(unittest.TestCase):

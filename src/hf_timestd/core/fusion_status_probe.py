@@ -81,7 +81,7 @@ class FusionStatusProbe:
     def __init__(
         self,
         status_path: Path = Path("/run/hf-timestd/fusion_status.json"),
-        freshness_sec: float = 60.0,
+        freshness_sec: float = 180.0,  # fusion writes once a minute (v3.96)
         min_stations: int = 2,
         now_fn: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
     ):

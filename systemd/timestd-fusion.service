@@ -1,5 +1,5 @@
 [Unit]
-Description=HF-Timestd Multi-Broadcast Fusion (Chrony Feed)
+Description=HF-Timestd multi-broadcast fusion (witness, once a minute)
 Documentation=https://github.com/HamSCI/hf-timestd
 After=timestd-l2-calibration.service
 Requires=timestd-l2-calibration.service
@@ -24,10 +24,11 @@ RuntimeDirectory=hf-timestd
 RuntimeDirectoryMode=0755
 RuntimeDirectoryPreserve=yes
 
-# Systemd Watchdog - service must send WATCHDOG=1 every 120 seconds
-# The fusion service sends watchdog notifications in its main loop
-# Increased from 30s to 120s to allow for HDF5 read operations on first cycle
-WatchdogSec=120
+# Systemd Watchdog.  Fusion pets WATCHDOG=1 at the top of each cycle,
+# between its heavy steps, and just before it sleeps.  One cycle a minute
+# (v3.96 Plan D, Task 7): the longest gap is one sleep (<= 60 s) or one
+# heavy step, well inside 180 s.
+WatchdogSec=180
 
 # Note: Using Type=notify (changed from simple) to support watchdog
 # The fusion service calls systemd_daemon.notify('READY=1') on startup
@@ -52,7 +53,7 @@ Environment=LD_PRELOAD=/usr/lib/x86_64-linux-gnu/libjemalloc.so.2
 ExecStart=/opt/git/sigmond/hf-timestd/venv/bin/python -m hf_timestd.core.multi_broadcast_fusion \
     --data-root /var/lib/timestd \
     --config /etc/hf-timestd/timestd-config.toml \
-    --interval 8.0 \
+    --interval 60.0 \
     --enable-chrony \
     --log-level INFO
 

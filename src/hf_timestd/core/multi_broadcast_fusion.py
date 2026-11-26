@@ -213,6 +213,27 @@ def _malloc_trim() -> int:
         return 0
 
 
+def seconds_until_next_cycle(interval_sec: float, loop_start: float, now: float) -> float:
+    """How long fusion sleeps before its next cycle: what remains of the
+    interval after this cycle's own work, never negative.
+
+    It schedules work only; no timing value comes from it.  Callers pass
+    ``time.monotonic()`` readings (v3.96 Plan D, Task 7)."""
+    return max(0.0, interval_sec - (now - loop_start))
+
+
+def _sleep_while_running(seconds: float, keep_going, sleep=time.sleep,
+                         slice_sec: float = 1.0) -> None:
+    """Sleep ``seconds`` in slices of at most ``slice_sec``, and stop
+    early once ``keep_going()`` turns false.  At one cycle a minute a
+    single sleep would hold a SIGTERM for up to 60 s."""
+    remaining = float(seconds)
+    while remaining > 0.0 and keep_going():
+        step = min(slice_sec, remaining)
+        sleep(step)
+        remaining -= step
+
+
 def _process_rss_kb() -> int:
     """Read VmRSS from /proc/self/status. Returns 0 on any read error."""
     try:
@@ -5107,14 +5128,17 @@ def run_fusion_service(
     
     # Data freshness alerting - track consecutive cycles with no measurements
     consecutive_empty_cycles = 0
-    EMPTY_CYCLE_WARNING_THRESHOLD = 5  # Warn after 5 consecutive empty cycles
-    EMPTY_CYCLE_ERROR_THRESHOLD = 15   # Error after 15 consecutive empty cycles (~2 min at 8s interval)
+    EMPTY_CYCLE_WARNING_THRESHOLD = 5  # Warn after 5 consecutive empty cycles (~5 min at 60 s)
+    EMPTY_CYCLE_ERROR_THRESHOLD = 15   # Error after 15 consecutive empty cycles (~15 min at 60 s)
     last_successful_fusion_time = time.time()
     
     while running:
         try:
             # BREADCRUMB: Loop start
             loop_start_time = time.time()
+            # Scheduling only (the cycle's start on the monotonic clock):
+            # the sleep below subtracts this cycle's work from the interval.
+            loop_start_mono = time.monotonic()
             logger.debug(f"--- FUSION LOOP START (t={loop_start_time:.3f}) ---")
 
             # Reset per-cycle phase accumulator (fusion audit measurement
@@ -5381,9 +5405,10 @@ def run_fusion_service(
             # fragmentation, not Python objects (Python-tracked memory
             # is stable at ~24 MB while RSS climbs to 250+ MB). Trimming
             # returns freed-but-cached pages back to the OS, capping the
-            # natural drift. Called every 60 cycles (≈10 min at the 10 s
-            # cycle pace); per-call cost ~50-200 ms on a fragmented heap,
-            # negligible at this cadence.
+            # natural drift. Called every 60 cycles (≈60 min at the 60 s
+            # cycle pace since v3.96; the growth comes per cycle, so the
+            # heap grows as much between trims as it did at 8 s); per-call
+            # cost ~50-200 ms on a fragmented heap, negligible here.
             cycle_index += 1
             if cycle_index % 60 == 0 and cycle_index > 0:
                 rss_before_kb = _process_rss_kb()
@@ -5398,18 +5423,24 @@ def run_fusion_service(
                     rss_before_kb, rss_after_kb, rss_after_kb - rss_before_kb,
                 )
 
-            # BREADCRUMB: Sleeping
-            loop_duration = time.time() - loop_start_time
-            logger.debug(f"Loop finished in {loop_duration:.3f}s. Sleeping {interval_sec}s...")
+            # BREADCRUMB: Sleeping.  One witness cycle a minute (v3.96 Plan
+            # D, Task 7): pet the watchdog, then sleep what remains of the
+            # interval after this cycle's work.
+            if SYSTEMD_AVAILABLE:
+                systemd_daemon.notify('WATCHDOG=1')
+            now_mono = time.monotonic()
+            sleep_sec = seconds_until_next_cycle(
+                interval_sec, loop_start_mono, now_mono)
+            logger.debug(f"Loop finished in {now_mono - loop_start_mono:.3f}s. Sleeping {sleep_sec:.3f}s...")
 
-            time.sleep(interval_sec)
+            _sleep_while_running(sleep_sec, lambda: running)
             
         except KeyboardInterrupt:
             logger.info("Fusion service stopped by keyboard interrupt")
             break
         except Exception as e:
             logger.error(f"Fusion error: {e}", exc_info=True)
-            time.sleep(interval_sec)
+            _sleep_while_running(interval_sec, lambda: running)
     
     # CRITICAL FIX (2026-01-20): Save calibration on clean shutdown
     # This persists the broadcast calibrations + per-broadcast Kalman state so

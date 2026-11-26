@@ -45,7 +45,8 @@ existing `timestd-fusion.service` ExecStart line:
 ```ini
 ExecStart=/opt/hf-timestd/venv/bin/python -m hf_timestd.core.multi_broadcast_fusion \
     --data-root /var/lib/timestd \
-    --interval 8.0 \
+    --config /etc/hf-timestd/timestd-config.toml \
+    --interval 60.0 \
     --enable-chrony \
     --calib-file /run/wsprdaemon/KA9Q_0/hftime.json \
     --log-level INFO

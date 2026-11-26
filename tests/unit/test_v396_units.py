@@ -257,3 +257,15 @@ def test_fusion_unit_passes_config_and_stops_on_refusal():
     assert "--config /etc/hf-timestd/timestd-config.toml" in u
     assert "RestartPreventExitStatus=78" in u
 
+
+# ── Stage 2 (Task 7): fusion runs once a minute, as a witness ─────────
+
+def test_fusion_unit_runs_once_a_minute():
+    u = _unit("timestd-fusion.service")
+    assert "--interval 60.0" in u and "WatchdogSec=180" in u
+
+
+def test_fusion_unit_names_itself_a_witness():
+    d = _directives(_unit("timestd-fusion.service"))
+    assert _one(d, "Unit.Description") == "HF-Timestd multi-broadcast fusion (witness, once a minute)"
+    assert _one(d, "Service.WatchdogSec") == "180"

@@ -214,7 +214,7 @@ def build_authority_runner_from_config(
 
         [timing.authority_manager.t3]
         min_stations = 2
-        freshness_sec = 60.0
+        freshness_sec = 180.0    # fusion writes once a minute
 
         [timing.authority_manager.gpsdo]
         enabled = true           # read gpsdo-monitor's /run/gpsdo/*.json
@@ -327,9 +327,11 @@ def build_authority_runner_from_config(
     t4_peers: List[str] = list(t4_cfg.get("peers", []) or [])
 
     probes: List[Probe] = [
+        # 180 s: fusion writes its status once a minute since v3.96 (Plan
+        # D, Task 7), so a 60 s limit would read "stale" between cycles.
         FusionStatusProbe(
             status_path=fusion_status_path,
-            freshness_sec=float(t3_cfg.get("freshness_sec", 60.0)),
+            freshness_sec=float(t3_cfg.get("freshness_sec", 180.0)),
             min_stations=int(t3_cfg.get("min_stations", 2)),
         ),
     ]
