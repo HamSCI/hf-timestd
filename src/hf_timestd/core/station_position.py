@@ -61,6 +61,15 @@ def grid_for_log(lat: float, lon: float) -> str:
     return latlon_to_grid(lat, lon, 6)
 
 
+def km_for_log(distance_km: float) -> int:
+    """A transmitter distance rounded to the nearest 10 km, for a log line.
+
+    Distances to WWV, WWVH and BPM to 1 km would place the receiver to a km
+    or two, finer than the grid.  Logs only; calculations keep the exact
+    distance."""
+    return int(round(float(distance_km) / 10.0)) * 10
+
+
 class StationPositionError(ValueError):
     """The config places the station nowhere.  The message names the config
     keys to set and never a coordinate."""

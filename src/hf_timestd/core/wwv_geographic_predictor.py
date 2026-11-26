@@ -146,7 +146,7 @@ REVISION HISTORY
 
 import math
 import logging
-from hf_timestd.core.station_position import grid_for_log
+from hf_timestd.core.station_position import grid_for_log, km_for_log
 from typing import Optional, Tuple, Dict, List
 from datetime import datetime, timedelta
 from collections import deque
@@ -220,7 +220,8 @@ class WWVGeographicPredictor:
         bpm_dist = self._haversine_distance(
             self.receiver_lat, self.receiver_lon, *self.BPM_LOCATION
         )
-        logger.info(f"Great circle distances: WWV={wwv_dist:.0f}km, WWVH={wwvh_dist:.0f}km, BPM={bpm_dist:.0f}km")
+        logger.info(f"Great circle distances: WWV={km_for_log(wwv_dist)}km, "
+                    f"WWVH={km_for_log(wwvh_dist)}km, BPM={km_for_log(bpm_dist)}km")
 
     
     @staticmethod

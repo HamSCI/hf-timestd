@@ -95,3 +95,49 @@ def test_grid_for_log_names_the_grid_and_never_raises():
     assert grid_for_log(None, TEST_LON) == "<no position>"
     assert grid_for_log(float("nan"), TEST_LON) == "<no position>"
     assert grid_for_log(95.0, TEST_LON) == "<no position>"
+
+
+# ── Fix round 3: transmitter distances logged to the nearest 10 km ──────
+# Three distances to 1 km from WWV, WWVH and BPM pin the receiver to a
+# km or two, finer than the grid.  The log rounds them; the calculations
+# keep the exact values.
+
+import re  # noqa: E402
+
+_KM = re.compile(r"(\d+(?:\.\d+)?)\s*km|'(?:WWV|WWVH|BPM)':\s*(\d+(?:\.\d+)?)")
+
+
+def _exact_km(obj):
+    from hf_timestd.core.wwv_geographic_predictor import WWVGeographicPredictor
+    if isinstance(obj, WWVGeographicPredictor):
+        return [obj._haversine_distance(obj.receiver_lat, obj.receiver_lon, *loc)
+                for loc in (obj.WWV_LOCATION, obj.WWVH_LOCATION, obj.BPM_LOCATION)]
+    for name in ("distances", "station_distances", "station_distances_km"):
+        if hasattr(obj, name):
+            return list(getattr(obj, name).values())
+    raise AssertionError(f"no distances on {type(obj).__name__}")
+
+
+@pytest.mark.parametrize("build", [_station_model, _detector, _consistency, _predictor],
+                         ids=lambda f: f.__name__.strip("_"))
+def test_logged_distances_round_to_ten_km(build, tmp_path, caplog):
+    with caplog.at_level(logging.DEBUG):
+        obj = build(tmp_path)
+    logged = [a or b for a, b in _KM.findall(caplog.text)]
+    assert len(logged) >= 3, caplog.text
+    for v in logged:
+        assert re.fullmatch(r"\d*0", v), (v, caplog.text)
+    exact = _exact_km(obj)
+    for d in exact:
+        if round(d) % 10:
+            assert f"{round(d)}" not in caplog.text, d
+    # The calculation keeps the exact distances.
+    assert any(round(d) % 10 for d in exact)
+
+
+def test_km_for_log_rounds_to_ten():
+    from hf_timestd.core.station_position import km_for_log
+    assert km_for_log(2134.6) == 2130
+    assert km_for_log(2135.2) == 2140
+    assert km_for_log(7.0) == 10
+    assert isinstance(km_for_log(11510.4), int)

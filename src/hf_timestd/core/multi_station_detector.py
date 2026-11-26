@@ -51,7 +51,7 @@ Author: HF Time Standard Team
 """
 
 import logging
-from hf_timestd.core.station_position import grid_for_log
+from hf_timestd.core.station_position import grid_for_log, km_for_log
 import numpy as np
 import os
 import json
@@ -267,7 +267,7 @@ class MultiStationDetector:
         
         logger.info(f"MultiStationDetector initialized at {grid_for_log(self.receiver_lat, self.receiver_lon)}")
         for station, dist in self.station_distances.items():
-            logger.info(f"  {station}: {dist:.0f} km, base delay ~{self.station_expected_delays[station]:.1f} ms")
+            logger.info(f"  {station}: {km_for_log(dist)} km, base delay ~{self.station_expected_delays[station]:.1f} ms")
     
     @staticmethod
     def _haversine_distance(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
