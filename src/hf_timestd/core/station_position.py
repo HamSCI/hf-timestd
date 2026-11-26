@@ -22,6 +22,8 @@ from __future__ import annotations
 import math
 import re
 from dataclasses import dataclass
+from pathlib import Path
+from typing import Optional, Union
 
 from hamsci_dsp.geometry import grid_to_latlon, latlon_to_grid
 
@@ -29,13 +31,16 @@ EX_CONFIG = 78
 """sysexits.h EX_CONFIG: "refused for configuration".  Units that can
 refuse carry ``RestartPreventExitStatus=78``."""
 
-# Field (A-R), square (0-9), optional subsquare (a-x), optional extended
-# square (0-9).  Only the first 6 characters set the position.
-_GRID_RE = re.compile(r"^[A-Ra-r]{2}[0-9]{2}(?:[A-Xa-x]{2}(?:[0-9]{2})?)?$")
+# Field (A-R), square (0-9), then optional pairs: subsquare (a-x), extended
+# square (0-9), extended subsquare (a-x) -- 4, 6, 8 or 10 characters, as in
+# the config template's own example "FN31pr42ab".  Only the first 6
+# characters set the position.
+_GRID_RE = re.compile(
+    r"^[A-Ra-r]{2}[0-9]{2}(?:[A-Xa-x]{2}(?:[0-9]{2}(?:[A-Xa-x]{2})?)?)?$")
 
 _HOW_TO_FIX = (
     "set [station] latitude and longitude (decimal degrees), or "
-    "[station] grid_square (4 or 6 characters, e.g. FN31pr), in the "
+    "[station] grid_square (4 to 10 characters, e.g. FN31pr), in the "
     "hf-timestd config"
 )
 
@@ -72,11 +77,16 @@ def _normalise_grid(grid: str) -> str:
     return grid[:2].upper() + grid[2:4] + grid[4:6].lower()
 
 
-def resolve_station_position(config: dict) -> StationPosition:
+def resolve_station_position(
+    config: dict,
+    config_path: Optional[Union[str, Path]] = None,
+) -> StationPosition:
     """The station's position from the config's ``[station]`` table.
 
     Raises ``StationPositionError`` when neither a precise position nor a
-    usable grid square exists."""
+    usable grid square exists.  ``config_path``, when given, goes into the
+    error text (the path only), so a config that could not be read is not
+    mistaken for one without a position."""
     station = config.get("station") if isinstance(config, dict) else None
     if not isinstance(station, dict):
         station = {}
@@ -110,7 +120,11 @@ def resolve_station_position(config: dict) -> StationPosition:
         if glat is not None and glon is not None:
             return StationPosition(lat=glat, lon=glon, source="grid", grid=grid)
 
+    where = (
+        f" in {config_path} (a missing or unreadable file reads as empty)"
+        if config_path is not None else ""
+    )
     raise StationPositionError(
-        "no station position: " + _HOW_TO_FIX
+        f"no station position{where}: " + _HOW_TO_FIX
         + ".  A latitude/longitude of 0.0/0.0 and a <...> grid count as unset."
     )

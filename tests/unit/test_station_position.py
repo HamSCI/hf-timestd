@@ -107,3 +107,23 @@ def test_position_is_frozen():
     p = StationPosition(lat=1.0, lon=2.0, source="grid", grid="JJ00aa")
     with pytest.raises(Exception):
         p.lat = 3.0  # type: ignore[misc]
+
+
+# ── Fix round 1 ───────────────────────────────────────────────────────
+
+def test_ten_character_grid_from_the_template_resolves():
+    # config/timestd-config.toml.template gives "FN31pr42ab" as its example.
+    p = resolve_station_position({"station": {"grid_square": "FN31pr42ab"}})
+    assert (p.source, p.grid, p.lat, p.lon) == ("grid", TEST_GRID, TEST_LAT, TEST_LON)
+
+
+@pytest.mark.parametrize("grid", ["FN31pr42a", "FN31pr42abc", "FN31pr42zz"])
+def test_broken_long_grid_refuses(grid):
+    with pytest.raises(StationPositionError):
+        resolve_station_position({"station": {"grid_square": grid}})
+
+
+def test_error_names_the_config_path_when_given():
+    with pytest.raises(StationPositionError) as e:
+        resolve_station_position({}, config_path="/etc/hf-timestd/timestd-config.toml")
+    assert "/etc/hf-timestd/timestd-config.toml" in str(e.value)
