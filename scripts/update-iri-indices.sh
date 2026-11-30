@@ -28,7 +28,15 @@
 #      from 2026-11-29, while irimodel.org served a months-old copy.  GFZ has no IG12, so
 #      ig_rz.dat skips it.
 #   3. irimodel.org (IRI project — slower update cadence)
-# Every source's file passes the same checks (size, digits, IRI_MAX_AGE_DAYS) before install.
+# Every source's file passes the same checks (size, digits, and an age test per file) before
+# install: IRI_MAX_AGE_DAYS for apf107.dat, IG_MAX_AGE_DAYS (default 60) and the month range
+# for ig_rz.dat.
+#
+# The two files fetch independently: one failing from every source does not stop the other,
+# and the script exits non-zero if either failed.
+#
+# Never copy the current ig_rz.dat into the iri2020 Python package: its Fortran reader holds
+# only 806 months, and the current file carries 854.  The package copy is refused above.
 
 set -euo pipefail
 
@@ -128,6 +136,39 @@ acceptable() {
             return 1
         fi
     fi
+    # ig_rz.dat opens with its creation date "M,D,YYYY," and, a few lines on, its month range
+    # "firstM,firstYYYY,lastM,lastYYYY," (e.g. 1,1958,11,2028: IG12 and Rz12 run years into the
+    # future).  The mirror irimodel.org serves an old copy, and CHAIN overwrites in place.  A
+    # copy whose last month precedes this month cannot cover today; one created more than
+    # IG_MAX_AGE_DAYS ago is stale; a file without that header is not this file.
+    if [ "$fname" = ig_rz.dat ]; then
+        local created range cm cd cy lm ly created_age
+        created=$(head -n 1 "$tmp" | tr -d ' \r')
+        range=$(grep -m1 -E '^ *[0-9]+, *[0-9]+, *[0-9]+, *[0-9]+, *$' "$tmp" | tr -d ' \r' || true)
+        if ! [[ "$created" =~ ^([0-9]{1,2}),([0-9]{1,2}),([0-9]{4}),?$ ]]; then
+            echo "  rejected: $url has no creation date on its first line"
+            return 1
+        fi
+        cm=${BASH_REMATCH[1]}; cd=${BASH_REMATCH[2]}; cy=${BASH_REMATCH[3]}
+        if ! [[ "$range" =~ ^([0-9]+),([0-9]+),([0-9]+),([0-9]+),$ ]]; then
+            echo "  rejected: $url has no month-range line"
+            return 1
+        fi
+        lm=${BASH_REMATCH[3]}; ly=${BASH_REMATCH[4]}
+        if [ $(( 10#$ly * 12 + 10#$lm )) -lt $(( 10#$(date -u +%Y) * 12 + 10#$(date -u +%m) )) ]; then
+            echo "  rejected: $url ends $ly-$lm, before this month"
+            return 1
+        fi
+        created_age=$(( ( $(date -u +%s) - $(date -u -d "$cy-$cm-$cd" +%s 2>/dev/null || echo 0) ) / 86400 ))
+        if [ "$created_age" -gt "${IG_MAX_AGE_DAYS:-60}" ]; then
+            echo "  rejected: $url was created $cy-$cm-$cd ($created_age days old)"
+            return 1
+        fi
+        if [ "$created_age" -lt -1 ]; then
+            echo "  rejected: $url claims creation $cy-$cm-$cd, in the future"
+            return 1
+        fi
+    fi
     echo "  ok: $size bytes, last line: $(tail -1 "$tmp" | tr -s ' ' | head -c 60)"
 }
 
@@ -198,6 +239,8 @@ fetch_file() {
 }
 
 echo "Updating IRI-2020 indices in: ${DAT_DIRS[*]}"
-fetch_file apf107.dat
-fetch_file ig_rz.dat
-echo "Done."
+rc=0
+fetch_file apf107.dat || rc=1
+fetch_file ig_rz.dat || rc=1
+[ "$rc" -eq 0 ] && echo "Done." || echo "Finished with failures."
+exit "$rc"

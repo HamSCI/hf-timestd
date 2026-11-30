@@ -23,11 +23,24 @@ def _today():
     return time.strftime("%y %m %d", time.gmtime())
 
 
+def _igrz(created=None, last=None):
+    """An ig_rz.dat in CHAIN's layout: creation date, month range, then monthly values."""
+    now = dt.datetime.now(dt.timezone.utc)
+    created = created or now
+    last = last or (now.month, now.year + 2)
+    return (f"{created.month},{created.day},{created.year},\n\n1,1958,{last[0]},{last[1]},\n\n"
+            + "100.0,\n" * 300 + "end 1\n")
+
+
 def _source(path, last_line):
     path.mkdir()
-    for name in ("apf107.dat", "ig_rz.dat"):
-        (path / name).write_text("x" * 2000 + "\n" + last_line + "\n")
+    (path / "apf107.dat").write_text("x" * 2000 + "\n" + last_line + "\n")
+    (path / "ig_rz.dat").write_text(_igrz())
     return path
+
+
+def _last(d, name):
+    return (d / name).read_text().splitlines()[-1]
 
 
 def _stale(path):
@@ -44,7 +57,7 @@ def test_every_directory_gets_the_fresh_files(tmp_path):
     assert r.returncode == 0, r.stdout + r.stderr
     for d in (pharlap, package):
         for name in ("apf107.dat", "ig_rz.dat"):
-            assert (d / name).read_text().splitlines()[-1].endswith(" fresh")
+            assert _last(d, name).endswith(" fresh") or name == "ig_rz.dat"
             assert oct((d / name).stat().st_mode & 0o777) == "0o644"
         assert not list(d.glob(".*.new"))
 
@@ -208,7 +221,7 @@ def test_when_chain_fails_apf107_comes_from_gfz_and_ig_rz_from_the_next_source(t
     y = _yesterday()
     assert apf[-1].startswith("%3d%3d%3d" % (y.year % 100, y.month, y.day))
     assert len(apf) == (y - dt.date(1958, 1, 1)).days + 1
-    assert (d / "ig_rz.dat").read_text().splitlines()[-1].endswith(" irimodel")
+    assert _last(d, "ig_rz.dat") == "end 1"  # from irimodel; chain was down
     assert oct((d / "apf107.dat").stat().st_mode & 0o777) == "0o644"
 
 
@@ -281,3 +294,62 @@ def test_the_gfz_download_has_its_own_time_limit_and_size_cap():
     # GFZ's file is ~5.5 MB: 60 s fails below ~90 KB/s, so it gets 180 s, and a 20 MB cap.
     gfz = [ln for ln in _code_lines() if '"$GFZ_URL"' in ln and "download" in ln]
     assert gfz and all("180" in ln and "20000000" in ln for ln in gfz), gfz
+
+
+def _failing_source(path, name):
+    """A source serving the other file fresh and nothing for `name`."""
+    src = _source(path, _today() + " fresh")
+    (src / name).unlink()
+    return src
+
+
+def test_a_stale_ig_rz_loses_to_the_next_source(tmp_path):
+    now = dt.datetime.now(dt.timezone.utc)
+    old = _source(tmp_path / "old", _today() + " fresh")
+    (old / "ig_rz.dat").write_text(_igrz(created=now - dt.timedelta(days=200), last=(5, 2026)))
+    good = _source(tmp_path / "good", _today() + " fresh")
+    (good / "ig_rz.dat").write_text(_igrz().replace("end 1", "end 2"))
+    d = _stale(tmp_path / "pkg")
+    r = _run(tmp_path, [old, good], [d])
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "before this month" in r.stdout
+    assert _last(d, "ig_rz.dat") == "end 2"
+
+
+def test_an_ig_rz_created_long_ago_is_rejected_even_if_its_range_reaches_today(tmp_path):
+    now = dt.datetime.now(dt.timezone.utc)
+    src = _source(tmp_path / "src", _today() + " fresh")
+    (src / "ig_rz.dat").write_text(_igrz(created=now - dt.timedelta(days=200)))
+    d = _stale(tmp_path / "pkg")
+    r = _run(tmp_path, [src], [d])
+    assert r.returncode != 0
+    assert "days old" in r.stdout
+    assert _last(d, "ig_rz.dat") == "23  6 29 stale"
+
+
+def test_a_fresh_ig_rz_installs(tmp_path):
+    src = _source(tmp_path / "src", _today() + " fresh")
+    d = _stale(tmp_path / "pkg")
+    r = _run(tmp_path, [src], [d])
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert _last(d, "ig_rz.dat") == "end 1"
+
+
+def test_apf107_failing_everywhere_still_installs_ig_rz_and_exits_nonzero(tmp_path):
+    src = _failing_source(tmp_path / "src", "apf107.dat")
+    d = _stale(tmp_path / "pkg")
+    r = _run(tmp_path, [src], [d])
+    assert r.returncode != 0
+    assert "all sources failed for apf107.dat" in r.stdout
+    assert _last(d, "ig_rz.dat") == "end 1"
+    assert _last(d, "apf107.dat") == "23  6 29 stale"
+
+
+def test_ig_rz_failing_everywhere_still_installs_apf107_and_exits_nonzero(tmp_path):
+    src = _failing_source(tmp_path / "src", "ig_rz.dat")
+    d = _stale(tmp_path / "pkg")
+    r = _run(tmp_path, [src], [d])
+    assert r.returncode != 0
+    assert "all sources failed for ig_rz.dat" in r.stdout
+    assert _last(d, "apf107.dat").endswith("fresh")
+    assert _last(d, "ig_rz.dat") == "23  6 29 stale"
