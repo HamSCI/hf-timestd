@@ -57,9 +57,9 @@ IR = -11
 COLUMNS = ("#YYY MM DD days days_m Bsr dB Kp1 Kp2 Kp3 Kp4 Kp5 Kp6 Kp7 Kp8 "
            "ap1 ap2 ap3 ap4 ap5 ap6 ap7 ap8 Ap SN F10.7obs F10.7adj D").split()
 
-INT = re.compile(r"-?\d+\Z")
-TENTHS = re.compile(r"(-?\d+)\.(\d)\Z")
-KP = re.compile(r"-?\d+\.\d{3}\Z")
+INT = re.compile(r"-?\d{1,6}\Z")          # bounded: no field of GFZ's needs more
+TENTHS = re.compile(r"(-?\d{1,5})\.(\d)\Z")
+KP = re.compile(r"-?\d{1,2}\.\d{3}\Z")
 
 
 class GfzFormatError(Exception):
@@ -118,7 +118,7 @@ def parse(text):
         _int(f[24], "SN", lineno)
         _tenths(f[25], "F10.7obs", lineno)
         fadj = _tenths(f[26], "F10.7adj", lineno)
-        if fadj != -10 and not 0 <= fadj <= 9999:
+        if fadj != -10 and not 1 <= fadj <= 9999:     # -1.0 is GFZ's missing marker; 0 is no flux
             raise GfzFormatError(f"line {lineno}: F10.7adj {f[26]} out of range")
         if f[27] not in ("0", "1", "2"):
             raise GfzFormatError(f"line {lineno}: definitive flag {f[27]!r} is not 0, 1 or 2")
@@ -203,7 +203,7 @@ def main(argv=None):
         with open(args.gfz_file, encoding="ascii") as fh:
             text = fh.read()
         lines = convert(text, args.start)
-    except (OSError, UnicodeDecodeError, GfzFormatError) as e:
+    except (OSError, ValueError, GfzFormatError) as e:   # ValueError covers UnicodeDecodeError
         print(f"{PROG}: {args.gfz_file}: {e}", file=sys.stderr)
         return 1
     sys.stdout.write("".join(lines))

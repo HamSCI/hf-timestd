@@ -159,3 +159,17 @@ def test_an_html_error_page_is_refused(tmp_path):
     page = tmp_path / "gfz.txt"
     page.write_text("<html><body>500 Internal Server Error</body></html>\n")
     _fails(_convert(page, "--start", "2026-11-18"))
+
+
+def test_an_oversized_number_is_refused_without_a_traceback(tmp_path):
+    r = _convert(_edited(tmp_path, lambda ls: _set(ls, "2026 11 24", 24, "9" * 5000)),
+                 "--start", "2026-11-18")
+    _fails(r)
+    assert "Traceback" not in r.stderr
+
+
+@pytest.mark.parametrize("value", ["0.0", "-0.0"])
+def test_a_zero_f107_is_refused(tmp_path, value):
+    # GFZ marks a missing flux -1.0; a zero is neither that nor a flux.
+    _fails(_convert(_edited(tmp_path, lambda ls: _set(ls, "2026 11 24", 26, value)),
+                    "--start", "2026-11-18"))

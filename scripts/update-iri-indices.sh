@@ -73,10 +73,12 @@ trap 'rm -rf "$WORK"' EXIT
 # It stands in the source list as this token, after the first source and for apf107.dat only.
 GFZ_TOKEN="@gfz"
 
+# download URL DEST [extra curl options]: later options override the default --max-time 60.
 download() {
     local url="$1" dest="$2"
+    shift 2
     echo "Fetching $url"
-    if ! curl -sSf --max-time 60 -A "$UA" -o "$dest" "$url"; then
+    if ! curl -sSf --max-time 60 "$@" -A "$UA" -o "$dest" "$url"; then
         echo "  curl failed for $url"
         return 1
     fi
@@ -86,7 +88,8 @@ download() {
 # (its reason goes to stderr), and then this source has failed like any other.
 from_gfz() {
     local raw="$WORK/gfz-Kp_ap_Ap_SN_F107.txt"
-    download "$GFZ_URL" "$raw" || return 1
+    # ~5.5 MB: 60 s would fail below ~90 KB/s.  The cap keeps a runaway answer off the disk.
+    download "$GFZ_URL" "$raw" --max-time 180 --max-filesize 20000000 || return 1
     if ! python3 -I "$SCRIPT_DIR/gfz_apf107.py" "$raw" >"$1"; then
         echo "  rejected: $GFZ_URL did not convert to apf107.dat"
         return 1
@@ -117,6 +120,11 @@ acceptable() {
         age=$(( ( $(date -u +%s) - $(date -u -d "$ymd" +%s 2>/dev/null || echo 0) ) / 86400 ))
         if [ "$age" -gt "${IRI_MAX_AGE_DAYS:-10}" ]; then
             echo "  rejected: $url ends $ymd ($age days old)"
+            return 1
+        fi
+        # A last day more than a day ahead of the clock is a garbled date, not a forecast.
+        if [ "$age" -lt -1 ]; then
+            echo "  rejected: $url ends $ymd, $(( -age )) days in the future"
             return 1
         fi
     fi

@@ -14,8 +14,8 @@ def test_iri_unit_runs_as_root_and_writes_only_pharlaps_directory():
     u = _unit("timestd-iri-update.service")
     assert "User=root" in u and "ReadWritePaths=-/opt/pharlap_4.7.4/dat/iri2020" in u
     assert "ExecStart=/opt/git/sigmond/hf-timestd/scripts/update-iri-indices.sh" in u
-    # five 60 s curl calls at worst (CHAIN, GFZ, irimodel.org; then CHAIN, irimodel.org)
-    assert "TimeoutStartSec=360" in u
+    # CHAIN 60 + GFZ 180 + irimodel.org 60 s for apf107.dat, CHAIN 60 + irimodel.org 60 s for ig_rz
+    assert "TimeoutStartSec=540" in u
     # exactly PHaRLAP's directory: the venvs (and the iri2020 package copy) live under /opt/git/sigmond
     assert [l for l in u.splitlines() if l.startswith("ReadWritePaths=")] == \
         ["ReadWritePaths=-/opt/pharlap_4.7.4/dat/iri2020"]

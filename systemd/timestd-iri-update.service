@@ -21,8 +21,8 @@ ExecStart=/opt/git/sigmond/hf-timestd/scripts/update-iri-indices.sh
 Restart=on-failure
 RestartSec=600
 
-# Up to five 60 s curl calls: CHAIN, GFZ and irimodel.org for apf107.dat, CHAIN and irimodel.org for ig_rz.dat.
-TimeoutStartSec=360
+# Curl limits: CHAIN 60 + GFZ 180 + irimodel.org 60 s for apf107.dat, CHAIN 60 + irimodel.org 60 s for ig_rz.dat (420 s), plus slack.
+TimeoutStartSec=540
 
 StandardOutput=journal
 StandardError=journal

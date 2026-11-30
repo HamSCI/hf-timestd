@@ -252,3 +252,32 @@ def test_a_stale_gfz_file_is_rejected_by_the_age_check(tmp_path):
     assert r.returncode == 0, r.stdout + r.stderr
     assert "days old" in r.stdout
     assert (d / "apf107.dat").read_text().splitlines()[-1].endswith(" irimodel")
+
+
+def test_a_file_ending_in_the_future_is_rejected(tmp_path):
+    ahead = dt.datetime.now(dt.timezone.utc).date() + dt.timedelta(days=3)
+    future = _source(tmp_path / "future", ahead.strftime("%y %m %d") + " future")
+    fresh = _source(tmp_path / "fresh", _today() + " fresh")
+    d = _stale(tmp_path / "pkg")
+    r = _run(tmp_path, [future, fresh], [d])
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "in the future" in r.stdout
+    assert (d / "apf107.dat").read_text().splitlines()[-1].endswith(" fresh")
+
+
+def test_a_gfz_file_over_the_size_cap_is_not_downloaded(tmp_path):
+    big = tmp_path / "gfz.txt"
+    with open(big, "wb") as fh:
+        fh.truncate(20_000_001)                  # sparse: past curl's --max-filesize 20000000
+    later = _source(tmp_path / "irimodel", _today() + " irimodel")
+    d = _stale(tmp_path / "pkg")
+    r = _run(tmp_path, [tmp_path / "chain-down", later], [d], gfz=big)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert f"curl failed for file://{big}" in r.stdout
+    assert (d / "apf107.dat").read_text().splitlines()[-1].endswith(" irimodel")
+
+
+def test_the_gfz_download_has_its_own_time_limit_and_size_cap():
+    # GFZ's file is ~5.5 MB: 60 s fails below ~90 KB/s, so it gets 180 s, and a 20 MB cap.
+    gfz = [ln for ln in _code_lines() if '"$GFZ_URL"' in ln and "download" in ln]
+    assert gfz and all("180" in ln and "20000000" in ln for ln in gfz), gfz
