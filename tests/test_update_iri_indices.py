@@ -1,6 +1,7 @@
 """update-iri-indices.sh refreshes every IRI data directory it is given, from the first source that
 serves a plausible file, and leaves a directory alone when every source fails.  Sources are local
 file:// directories, so no network is touched."""
+import datetime as dt
 import os
 import subprocess
 from pathlib import Path
@@ -8,9 +9,12 @@ from pathlib import Path
 SCRIPT = Path(__file__).resolve().parent.parent / "scripts" / "update-iri-indices.sh"
 
 
-def _run(tmp_path, sources, dirs):
+def _run(tmp_path, sources, dirs, gfz=None):
+    # GFZ (apf107.dat only) is tried after the first source; point it at a local file so no test
+    # reaches the network, and at a missing one unless the test supplies a GFZ file.
     env = dict(os.environ, IRI_SOURCES=" ".join(f"file://{s}" for s in sources),
-               IRI_DAT_DIRS=" ".join(str(d) for d in dirs))
+               IRI_DAT_DIRS=" ".join(str(d) for d in dirs),
+               IRI_GFZ_URL=f"file://{gfz or tmp_path / 'no-gfz.txt'}")
     return subprocess.run(["bash", str(SCRIPT)], env=env, capture_output=True, text=True)
 
 
@@ -88,7 +92,8 @@ def test_when_every_source_fails_the_old_files_stay(tmp_path):
 
 def test_no_iri_directory_is_not_an_error(tmp_path):
     r = subprocess.run(["bash", "-c", f"IRI_DAT_DIRS='' bash {SCRIPT}"], capture_output=True,
-                       text=True, env=dict(os.environ, IRI_SOURCES="file:///nonexistent"))
+                       text=True, env=dict(os.environ, IRI_SOURCES="file:///nonexistent",
+                                         IRI_GFZ_URL="file:///nonexistent"))
     # Discovery looks only for PHaRLAP; where it is absent there is nothing to update.
     if not Path("/opt/pharlap_4.7.4").exists():
         assert r.returncode == 0, r.stdout + r.stderr
@@ -135,7 +140,8 @@ def test_a_discovery_run_writes_nowhere_under_an_iri2020_package_path(tmp_path):
     # Trace a real discovery run (IRI_DAT_DIRS unset) and require that no path under
     # site-packages or iri2020/data appears in any command it executes.
     r = subprocess.run(["bash", "-x", str(SCRIPT)], capture_output=True, text=True,
-                       env={k: v for k, v in dict(os.environ, IRI_SOURCES="file:///nonexistent").items()
+                       env={k: v for k, v in dict(os.environ, IRI_SOURCES="file:///nonexistent",
+                                                 IRI_GFZ_URL="file:///nonexistent").items()
                             if k != "IRI_DAT_DIRS"})
     trace = r.stdout + r.stderr
     assert "site-packages" not in trace and "iri2020/data" not in trace
@@ -156,3 +162,93 @@ def test_an_override_naming_the_package_copy_is_refused(tmp_path):
     assert (pkg / "apf107.dat").read_text() == "23  6 29 stale\n"
     assert (pkg / "ig_rz.dat").read_text() == "23  6 29 stale\n"
     assert (ok / "apf107.dat").read_text().splitlines()[-1].endswith(" fresh")
+
+
+# --- GFZ Potsdam: the third apf107.dat source --------------------------------------------------
+
+GFZ_HEADER = Path(__file__).resolve().parent / "fixtures" / "gfz_Kp_ap_Ap_SN_F107_excerpt.txt"
+GFZ_EPOCH = dt.date(1932, 1, 1)
+
+
+def gfz_line(day, ap, f_obs, f_adj, kp=None, bsr=(2635, 24), ap_daily=None, sn=50, d=0):
+    """One data line in the fixed layout of GFZ's Kp_ap_Ap_SN_F107_since_1932.txt."""
+    kp = kp or [1.0] * 8
+    n = (day - GFZ_EPOCH).days
+    ap_daily = sum(ap) // 8 if ap_daily is None else ap_daily
+    return ("%4d %02d %02d %5d %7.1f %4d %2d" % (day.year, day.month, day.day, n, n + 0.5, *bsr)
+            + "".join(" %6.3f" % k for k in kp) + "".join(" %4d" % a for a in ap)
+            + "  %4d %3d %8.1f %8.1f %d" % (ap_daily, sn, f_obs, f_adj, d))
+
+
+def _gfz_file(path, last):
+    """GFZ's real header, then synthetic days from 1957-01-01 through `last`: the converter
+    begins its output at 1958-01-01, as CHAIN's apf107.dat does."""
+    header = [ln for ln in GFZ_HEADER.read_text().splitlines() if ln.startswith("#")]
+    day, rows = dt.date(1957, 1, 1), []
+    while day <= last:
+        rows.append(gfz_line(day, [day.day % 9] * 8, 100.0 + day.day, 98.0 + day.day))
+        day += dt.timedelta(days=1)
+    path.write_text("\n".join(header + rows) + "\n")
+    return path
+
+
+def _yesterday():
+    return dt.datetime.now(dt.timezone.utc).date() - dt.timedelta(days=1)
+
+
+def test_when_chain_fails_apf107_comes_from_gfz_and_ig_rz_from_the_next_source(tmp_path):
+    # CHAIN, 2026-11-29: HTTP 500 for over a day, while irimodel.org served a months-old copy.
+    gfz = _gfz_file(tmp_path / "gfz.txt", _yesterday())
+    later = _source(tmp_path / "irimodel", _today() + " irimodel")
+    d = _stale(tmp_path / "pkg")
+    r = _run(tmp_path, [tmp_path / "chain-down", later], [d], gfz=gfz)
+    assert r.returncode == 0, r.stdout + r.stderr
+    apf = (d / "apf107.dat").read_text().splitlines()
+    assert apf[0].startswith(" 58  1  1  1  1  1  1  1  1  1  1  1-11 99.0")
+    y = _yesterday()
+    assert apf[-1].startswith("%3d%3d%3d" % (y.year % 100, y.month, y.day))
+    assert len(apf) == (y - dt.date(1958, 1, 1)).days + 1
+    assert (d / "ig_rz.dat").read_text().splitlines()[-1].endswith(" irimodel")
+    assert oct((d / "apf107.dat").stat().st_mode & 0o777) == "0o644"
+
+
+def test_a_fresh_chain_file_means_gfz_is_never_fetched(tmp_path):
+    chain = _source(tmp_path / "chain", _today() + " chain")
+    gfz = _gfz_file(tmp_path / "gfz.txt", _yesterday())
+    d = _stale(tmp_path / "pkg")
+    r = _run(tmp_path, [chain], [d], gfz=gfz)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert str(gfz) not in r.stdout
+    assert (d / "apf107.dat").read_text().splitlines()[-1].endswith(" chain")
+
+
+def test_a_stale_chain_file_also_falls_to_gfz(tmp_path):
+    stale = _source(tmp_path / "chain", "26  7 28 old mirror")
+    gfz = _gfz_file(tmp_path / "gfz.txt", _yesterday())
+    d = _stale(tmp_path / "pkg")
+    r = _run(tmp_path, [stale], [d], gfz=gfz)
+    assert "days old" in r.stdout
+    y = _yesterday()
+    assert (d / "apf107.dat").read_text().splitlines()[-1].startswith(
+        "%3d%3d%3d" % (y.year % 100, y.month, y.day))
+
+
+def test_a_malformed_gfz_file_falls_through_to_irimodel(tmp_path):
+    gfz = _gfz_file(tmp_path / "gfz.txt", _yesterday())
+    gfz.write_text(gfz.read_text()[:-40])          # cut the last line short
+    later = _source(tmp_path / "irimodel", _today() + " irimodel")
+    d = _stale(tmp_path / "pkg")
+    r = _run(tmp_path, [tmp_path / "chain-down", later], [d], gfz=gfz)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert f"Fetching file://{gfz}" in r.stdout and "gfz_apf107" in r.stdout + r.stderr
+    assert (d / "apf107.dat").read_text().splitlines()[-1].endswith(" irimodel")
+
+
+def test_a_stale_gfz_file_is_rejected_by_the_age_check(tmp_path):
+    gfz = _gfz_file(tmp_path / "gfz.txt", _yesterday() - dt.timedelta(days=30))
+    later = _source(tmp_path / "irimodel", _today() + " irimodel")
+    d = _stale(tmp_path / "pkg")
+    r = _run(tmp_path, [tmp_path / "chain-down", later], [d], gfz=gfz)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "days old" in r.stdout
+    assert (d / "apf107.dat").read_text().splitlines()[-1].endswith(" irimodel")
