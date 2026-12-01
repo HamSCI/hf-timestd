@@ -2083,10 +2083,14 @@ class MetrologyEngine:
 
         # Time-of-arrival gate, logged BESIDE the existing verdict so
         # the two can be compared on identical minutes rather than
-        # across hours with different propagation.  Reports only --
-        # nothing downstream consumes it yet.
-        self._log_arrival_gate(measurements, expected_delays_by_station,
-                               buffer_timing, minute_boundary=minute_boundary)
+        # across hours with different propagation.  Its verdict reports
+        # only.  What it returns is the geometry key: arrivals no station
+        # window admits, by index into measurements (and so into
+        # detections, built 1:1 above).  The physics loop below drops
+        # them exactly as it drops a 5-sigma hard reject.
+        geometry_rejected = self._log_arrival_gate(
+            measurements, expected_delays_by_station,
+            buffer_timing, minute_boundary=minute_boundary) or {}
              
         # === Step 2: Channel Characterization ===
         # We need this for Station ID and Metrics
@@ -2256,7 +2260,7 @@ class MetrologyEngine:
                            f"timing={timing_spread_ms:.2f}ms)")
         
         results = []
-        for det in detections:
+        for det_idx, det in enumerate(detections):
             # Map station name to Enum
             try:
                 station_id_enum = StationID[det.station.value]
@@ -2267,6 +2271,16 @@ class MetrologyEngine:
             geo_delay, dist_km, uncertainty_ms = self._predict_geometric_delay(
                 det.station.value, system_time
             )
+
+            # Geometry key: no station window admits this arrival, so no
+            # station produced it.  Skipped like a hard reject -- no L1
+            # row, no record_detection, and the station's miss counts.
+            geo_arrival = geometry_rejected.get(det_idx)
+            if geo_arrival is not None:
+                logger.info(f"{self.channel_name}: Geometry REJECTED: "
+                           f"{det.station.value} arrival={geo_arrival:+.1f}ms "
+                           f"outside every station window")
+                continue
             
             # Validate detection against physics model
             physics_valid = True
@@ -2490,7 +2504,7 @@ class MetrologyEngine:
         return results
 
     def _log_arrival_gate(self, measurements, expected_delays_by_station,
-                          buffer_timing=None, minute_boundary=None) -> None:
+                          buffer_timing=None, minute_boundary=None) -> Dict[int, float]:
         """Report which stations their ARRIVAL TIMES support.
 
         The deployed discriminator assigns by ORDER -- early peak and
@@ -2500,8 +2514,13 @@ class MetrologyEngine:
 
         A measurement's residual is against its OWN label's predicted
         delay, so adding that delay back recovers the absolute arrival,
-        which is what geometry constrains.  Logged only; no verdict of
-        this function reaches any product.  See
+        which is what geometry constrains.  The gate's verdict is logged
+        only.  ONE answer leaves this function: ``{index into
+        measurements: absolute arrival ms}`` for each arrival that NO
+        station window admits (see ``_geometry_impossible``).  The caller
+        keeps those out of L1.  Empty whenever geometry cannot speak -- no
+        reference sigma, no expected delays, any exception -- but NOT when
+        the gate abstains on overlapping windows.  See
         core/station_arrival_gate.py.
 
         ``minute_boundary``: the same integer-second minute boundary
@@ -2514,14 +2533,19 @@ class MetrologyEngine:
         boundary (review M1/§ "one derivation").  Falls back to the old
         gmtime path only if no caller supplies it.
         """
+        impossible: Dict[int, float] = {}
         try:
             import time as _time
             from .station_arrival_gate import (
-                arrival_windows, eligible_candidates,
+                arrival_windows, build_windows, eligible_candidates,
                 gate_arrivals,
             )
             if not expected_delays_by_station:
-                return
+                return {}
+            # Every station's delay, before the schedule narrows the set:
+            # a residual is against its own label's delay whatever the
+            # schedule says, so the geometry check reconstructs from this.
+            all_delays = dict(expected_delays_by_station)
             # Geometry says WHERE a tick would land; it cannot say WHETHER
             # the station is transmitting.  BPM alternates to UT1 for ten
             # minutes an hour and is off entirely on some frequencies at
@@ -2551,6 +2575,13 @@ class MetrologyEngine:
                 frequency_mhz=self.frequency_mhz,
                 station_frequencies=st_freqs)
             dropped = sorted(set(expected_delays_by_station) - set(candidates))
+            # Who broadcasts on this frequency at all, schedule aside.  The
+            # geometry check asks "could ANY station have made this?", and
+            # BPM off its schedule still owns its window -- an arrival there
+            # is physically possible even when BPM is no candidate.
+            on_frequency = eligible_candidates(
+                all_delays, frequency_mhz=self.frequency_mhz,
+                station_frequencies=st_freqs)
             expected_delays_by_station = candidates
             # How well is the ruler known?  ToA rides the Offset Judge's
             # correction, so when its bench degrades the arrivals stay
@@ -2562,14 +2593,40 @@ class MetrologyEngine:
             # path, which looked like it was working and was not.  The
             # judge publishes this for exactly this purpose.
             sigma_ms, tier = _judge_reference()
+            # Known only from the judge or a sidecar's judge block.  The
+            # 0.0 fallback below keeps the log-only gate as it was; it is
+            # no measurement, so the geometry check will not bind on it.
+            sigma_known = sigma_ms is not None
             if sigma_ms is None:
                 sigma_ms = float(
                     getattr(buffer_timing, "offset_sigma_ns", 0.0) or 0.0) / 1e6
                 tier = getattr(buffer_timing, "judge_tier", None)
+                sigma_known = tier is not None
             # Free-space great-circle floors.  Scatter delays; nothing
             # accelerates -- so an arrival earlier than this is not that
             # station by any mechanism, whatever the tolerances say.
             floors = getattr(self, "_station_freespace_ms", None)
+            # The geometry key's windows, built BEFORE the gate's and
+            # WITHOUT its overlap refusal.  Overlap is a discrimination
+            # failure -- the windows cannot say WHICH station -- not a
+            # geometry failure: they still say where NO station's arrival
+            # can land.  AC1SN (T2, sigma ~12 ms) abstains on SHARED_2500
+            # every minute while its noise sits at -220..-264 ms, far
+            # outside the union.  Built over every on-frequency station,
+            # schedule aside, so BPM off the air still owns its window.
+            # A separate build from the gate's, because the gate's must
+            # refuse and this one must not.
+            if sigma_known:
+                try:
+                    impossible = self._geometry_impossible(
+                        measurements, all_delays,
+                        build_windows(on_frequency,
+                                      reference_sigma_ms=sigma_ms,
+                                      floors_ms=floors))
+                except Exception as _exc:  # noqa: BLE001 — fail open
+                    impossible = {}
+                    logger.debug("%s: geometry check skipped: %s",
+                                 self.channel_name, _exc)
             # ONE computation.  This asked can_discriminate() first and
             # then built the windows, but the check ran WITHOUT the floors
             # while the build ran WITH them -- two partitions that can
@@ -2588,7 +2645,8 @@ class MetrologyEngine:
                     {k: round(v, 2) for k, v in
                      sorted(expected_delays_by_station.items(),
                             key=lambda kv: kv[1])})
-                return
+                # The gate abstains; the geometry key above does not.
+                return impossible
             arrivals = []
             for m in measurements:
                 d = expected_delays_by_station.get(m.get('station'))
@@ -2625,6 +2683,52 @@ class MetrologyEngine:
             )
         except Exception as exc:  # noqa: BLE001 — a diagnostic must not break metrology
             logger.debug("%s: arrival gate skipped: %s", self.channel_name, exc)
+            # The geometry check guards itself; a failure in the log-only
+            # gate after it does not undo its answer, and one before it
+            # left the answer empty -- fail open.
+        return impossible
+
+    @staticmethod
+    def _geometry_impossible(measurements, expected_delays_by_station,
+                             windows) -> Dict[int, float]:
+        """``{index: absolute arrival ms}`` for arrivals no window admits.
+
+        THE GEOMETRY KEY, BINDING -- and only it.  An arrival that no
+        station window admits, scatter tail included, came from no
+        station: on SHARED_2500 such arrivals sat 177-400 ms BEFORE
+        transmission while every admitted WWVH sat at 21.9-24.4 ms.  The
+        5-sigma physics gate let them through because the propagation
+        model's WWVH 2.5 sigma reads 71-130 ms, and they taught the
+        calibrator a +236 ms WWVH_2.50 hardware offset on B4 and AC1SN.
+
+        This is NOT step 5 of the three-keys design
+        (docs/superpowers/specs/2026-09-01-timing-admission-three-keys-design.md
+        §6).  The noise floor (key 1) and history (key 3) stay log-only,
+        and nothing here admits; it only refuses the impossible.  Step 5's
+        precondition -- deployed free-space floors differ from the
+        harness's by up to ~0.17 us -- cannot move a verdict on arrivals
+        hundreds of milliseconds outside every window.
+
+        The windows may overlap: that costs the power to name a station,
+        not the power to rule every station out.
+
+        Fails open: no windows, or a label with no expected delay, rejects
+        nothing.
+        """
+        from .station_arrival_gate import geometrically_impossible
+        if not windows:
+            return {}
+        arrivals = {}
+        for i, m in enumerate(measurements):
+            d = expected_delays_by_station.get(m.get('station'))
+            if d is None:
+                continue
+            try:
+                arrivals[i] = float(d) + float(m['timing_error_ms'])
+            except (KeyError, TypeError, ValueError):
+                continue
+        return {i: arrivals[i]
+                for i in geometrically_impossible(arrivals, windows)}
 
     #: Per-station history tolerances, calibrated 2026-09-01 from 3M archived
     #: arrivals AFTER keys 1 and 2 filtered them: the p95 minute-to-minute

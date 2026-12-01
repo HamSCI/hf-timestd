@@ -40,11 +40,12 @@ path -- long-path WWVH the other way round the world -- arrives about
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Dict, Iterable, Tuple
+import math
+from typing import Dict, Hashable, Iterable, Mapping, Set, Tuple
 
 __all__ = ["StationWindow", "GateVerdict", "arrival_windows",
            "gate_arrivals", "can_discriminate", "eligible_candidates",
-           "classify_arrival"]
+           "classify_arrival", "geometrically_impossible", "build_windows"]
 
 #: How far BEFORE the modelled delay an arrival may still count.  The
 #: model uses an F2 hop; a ground-wave or E-layer path arrives slightly
@@ -134,6 +135,37 @@ def arrival_windows(
     which is the failure this module exists to prevent.  Better to refuse
     at construction than to answer confidently from a broken partition.
     """
+    windows = build_windows(expected_delays_ms, early_ms=early_ms,
+                            late_ms=late_ms,
+                            reference_sigma_ms=reference_sigma_ms, k=k,
+                            floors_ms=floors_ms)
+    ordered = sorted(windows.values(), key=lambda w: w.min_ms)
+    for a, b in zip(ordered, ordered[1:]):
+        if a.max_ms >= b.min_ms:
+            raise ValueError(
+                f"windows for {a.station} ({a.min_ms:.2f}-{a.max_ms:.2f} ms) "
+                f"and {b.station} ({b.min_ms:.2f}-{b.max_ms:.2f} ms) overlap: "
+                f"tolerances of -{early_ms}/+{late_ms} ms are too wide for a "
+                f"separation of {b.min_ms + early_ms - a.max_ms + late_ms:.2f} ms"
+            )
+    return windows
+
+
+def build_windows(
+    expected_delays_ms: Dict[str, float],
+    early_ms: float = DEFAULT_EARLY_MS,
+    late_ms: float = DEFAULT_LATE_MS,
+    reference_sigma_ms: float = 0.0,
+    k: float = DEFAULT_K,
+    floors_ms: Dict[str, float] = None,
+) -> Dict[str, StationWindow]:
+    """The per-station windows, WITHOUT the overlap refusal.
+
+    Overlap is a DISCRIMINATION failure: the windows can no longer say
+    WHICH station made an arrival.  They can still say where NO station's
+    arrival can land, and ``geometrically_impossible`` asks only that.
+    Anything that names a station goes through ``arrival_windows``.
+    """
     # An arrival is only as well known as the clock it was measured on.
     # The Offset Judge publishes that uncertainty; carrying it here is
     # what lets the gate stop cleanly when T6 goes away instead of
@@ -156,17 +188,7 @@ def arrival_windows(
     for a, b in zip(order, order[1:]):
         built[a.station] = StationWindow(
             a.station, a.min_ms, a.max_ms, max(a.max_ms, b.min_ms - 1e-9))
-    windows = built
-    ordered = sorted(windows.values(), key=lambda w: w.min_ms)
-    for a, b in zip(ordered, ordered[1:]):
-        if a.max_ms >= b.min_ms:
-            raise ValueError(
-                f"windows for {a.station} ({a.min_ms:.2f}-{a.max_ms:.2f} ms) "
-                f"and {b.station} ({b.min_ms:.2f}-{b.max_ms:.2f} ms) overlap: "
-                f"tolerances of -{early_ms}/+{late_ms} ms are too wide for a "
-                f"separation of {b.min_ms + early_ms - a.max_ms + late_ms:.2f} ms"
-            )
-    return windows
+    return built
 
 
 def gate_arrivals(
@@ -296,3 +318,36 @@ def classify_arrival(arrival_ms: float, windows: Dict[str, StationWindow]):
         if w.admits(arrival_ms):
             return (w.station, "scattered")
     return None
+
+
+def geometrically_impossible(
+    arrivals: Mapping[Hashable, float],
+    windows: Dict[str, StationWindow],
+) -> Set[Hashable]:
+    """Keys of the arrivals that NO window admits, scatter tail included.
+
+    The one question here that geometry answers without help: could ANY
+    station have produced this arrival?  An arrival before every floor
+    left before transmission; nothing produces it.  Eligibility does not
+    enter -- the caller passes every window it built, so an arrival a
+    station off its schedule could have made still counts as possible.
+
+    The windows may overlap (``build_windows``): overlap costs the power
+    to name a station, not the power to rule every station out.
+
+    Says nothing when it cannot speak: no windows, or an arrival that is
+    not a finite number, yields no key.
+    """
+    if not windows:
+        return set()
+    out = set()
+    for key, a in arrivals.items():
+        try:
+            a = float(a)
+        except (TypeError, ValueError):
+            continue
+        if not math.isfinite(a):
+            continue
+        if not any(w.admits(a) for w in windows.values()):
+            out.add(key)
+    return out

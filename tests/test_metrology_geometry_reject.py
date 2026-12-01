@@ -1,0 +1,226 @@
+#!/usr/bin/env python3
+"""The geometry key binds: an arrival no station could have produced is no L1 row.
+
+On SHARED_2500 noise peaks reached L1 labelled WWVH with residuals of
+-200..-430 ms.  Absolute arrival = the label's expected delay + residual, so
+they sat 180-400 ms BEFORE transmission.  The 5-sigma physics gate admitted
+them because the propagation model's WWVH 2.5 sigma reads 71-130 ms, and they
+drove a false +236 ms WWVH_2.50 hardware-offset calibration on B4 and AC1SN.
+
+These tests pin the ruling: reject only what NO station window admits
+(scatter tail included, ineligible stations included), and fail open whenever
+geometry cannot speak.
+"""
+
+import numpy as np
+import pytest
+
+import hf_timestd.core.metrology_engine as me
+from hf_timestd.core.metrology_engine import MetrologyEngine
+from hf_timestd.core.station_arrival_gate import arrival_windows
+
+# Modelled delays and free-space floors near EM38ww on 2.5 MHz.
+DELAYS = {"WWV": 4.24, "WWVH": 22.96, "BPM": 39.66}
+FLOORS = {"WWV": 3.73, "WWVH": 22.02, "BPM": 38.37}
+
+
+# ---------------------------------------------------------------------
+# The pure helper
+# ---------------------------------------------------------------------
+
+def _windows(stations=("WWV", "WWVH", "BPM")):
+    return arrival_windows({s: DELAYS[s] for s in stations},
+                           reference_sigma_ms=0.5,
+                           floors_ms={s: FLOORS[s] for s in stations})
+
+
+def test_an_arrival_before_every_floor_is_impossible():
+    from hf_timestd.core.station_arrival_gate import geometrically_impossible
+    out = geometrically_impossible({0: -250.0, 1: 22.9}, _windows())
+    assert out == {0}
+
+
+def test_an_arrival_in_a_scatter_tail_is_possible():
+    from hf_timestd.core.station_arrival_gate import geometrically_impossible
+    w = _windows()
+    a = 30.0                     # past WWVH's direct modes, before BPM's floor
+    assert not w["WWVH"].contains(a) and w["WWVH"].admits(a)
+    assert geometrically_impossible({0: a}, w) == set()
+
+
+def test_no_windows_means_nothing_is_impossible():
+    from hf_timestd.core.station_arrival_gate import geometrically_impossible
+    """Geometry that cannot speak rejects nothing."""
+    assert geometrically_impossible({0: -250.0}, {}) == set()
+    assert geometrically_impossible({0: -250.0}, None) == set()
+
+
+def test_overlapping_windows_still_rule_out_the_impossible():
+    """build_windows skips the overlap refusal; the union still speaks."""
+    from hf_timestd.core.station_arrival_gate import (
+        build_windows, geometrically_impossible)
+    kw = dict(reference_sigma_ms=12.0, floors_ms=FLOORS)
+    with pytest.raises(ValueError):
+        arrival_windows(DELAYS, **kw)
+    w = build_windows(DELAYS, **kw)
+    assert geometrically_impossible({0: -250.0, 1: 10.0, 2: 60.0}, w) == {0}
+
+
+def test_arrival_windows_still_refuses_overlap_unchanged():
+    from hf_timestd.core.station_arrival_gate import build_windows
+    w = arrival_windows(DELAYS, reference_sigma_ms=0.5, floors_ms=FLOORS)
+    assert w == build_windows(DELAYS, reference_sigma_ms=0.5, floors_ms=FLOORS)
+
+
+def test_a_non_finite_arrival_is_not_judged():
+    from hf_timestd.core.station_arrival_gate import geometrically_impossible
+    assert geometrically_impossible({0: float("nan")}, _windows()) == set()
+
+
+# ---------------------------------------------------------------------
+# Through process_minute: what reaches L1
+# ---------------------------------------------------------------------
+
+# 2026-12-01 12:00 UTC: BPM is on air on 2.5 MHz (off only 01-07Z).
+T_BPM_ON = 1796126400.0
+# 2026-12-01 03:00 UTC: BPM is off on 2.5 MHz -- ineligible.
+T_BPM_OFF = 1796094000.0
+
+
+@pytest.fixture
+def engine(tmp_path, monkeypatch):
+    raw, out = tmp_path / "raw", tmp_path / "out"
+    raw.mkdir()
+    out.mkdir()
+    eng = MetrologyEngine(
+        raw_buffer_dir=raw, output_dir=out, channel_name="SHARED_2500",
+        frequency_hz=2_500_000, receiver_grid="EM38ww",
+        precise_lat=38.9, precise_lon=-92.1)
+    # Isolate the geometry key: with no arrival matrix the 5-sigma gate
+    # never runs, so whatever is dropped here was dropped by geometry.
+    eng.arrival_matrix = None
+    eng.timing_validator = None
+    eng._station_freespace_ms = dict(FLOORS)
+    monkeypatch.setattr(me, "_live_station_names",
+                        lambda: ["WWV", "WWVH", "BPM"])
+    monkeypatch.setattr(
+        eng, "_predict_geometric_delay",
+        lambda station, system_time=None: (DELAYS.get(station, 0.0), 1000.0, 1.0))
+    monkeypatch.setattr(me, "_judge_reference", lambda: (0.5, "T6"))
+    return eng
+
+
+def _feed(eng, monkeypatch, errors):
+    """Make the legacy detector report ``errors[station]`` residuals."""
+    def fake(audio_signal, expected_delay_ms, tone_freq_hz,
+             tone_duration_sec, station_name, search_window_ms=None):
+        if station_name not in errors:
+            return None
+        err = errors[station_name]
+        return {
+            'station': station_name, 'frequency_hz': tone_freq_hz,
+            'arrival_ms': expected_delay_ms + err,
+            'expected_delay_ms': expected_delay_ms,
+            'timing_error_ms': err, 'snr_db': 5.0, 'corr_snr_db': 5.0,
+            'detected': True,
+        }
+    monkeypatch.setattr(eng, "_measure_tone_at_known_time", fake)
+
+
+def _run(eng, t):
+    rng = np.random.default_rng(0)
+    iq = (rng.standard_normal(24000 * 60) * 0.01).astype(np.complex64)
+    return eng.process_minute(iq, t, rtp_timestamp=1_000_000)
+
+
+def _stations(results):
+    return sorted(getattr(r.station_id, "value", r.station_id) for r in results)
+
+
+def test_wwvh_before_transmission_never_reaches_l1(engine, monkeypatch):
+    # WWVH at -250 ms absolute; WWV at its true path delay.
+    _feed(engine, monkeypatch,
+          {"WWV": 0.1, "WWVH": -250.0 - DELAYS["WWVH"]})
+    assert _stations(_run(engine, T_BPM_ON)) == ["WWV"]
+
+
+def test_wwvh_in_a_scatter_tail_is_kept(engine, monkeypatch):
+    # 30 ms absolute: WWVH's scatter tail, not its direct modes.
+    _feed(engine, monkeypatch, {"WWV": 0.1, "WWVH": 30.0 - DELAYS["WWVH"]})
+    assert _stations(_run(engine, T_BPM_ON)) == ["WWV", "WWVH"]
+
+
+def test_overlapping_windows_still_reject_the_impossible(engine, monkeypatch,
+                                                         caplog):
+    """Overlap is a discrimination failure, not a geometry failure.
+
+    AC1SN (T2, sigma ~12 ms): the WWV and WWVH windows overlap, so the gate
+    abstains every minute, while its noise sits at -220..-264 ms -- outside
+    the union of every window.
+    """
+    import logging
+    monkeypatch.setattr(me, "_judge_reference", lambda: (12.0, "T2"))
+    _feed(engine, monkeypatch,
+          {"WWV": 0.1, "WWVH": -250.0 - DELAYS["WWVH"]})
+    with caplog.at_level(logging.INFO, logger="hf_timestd.core.metrology_engine"):
+        assert _stations(_run(engine, T_BPM_ON)) == ["WWV"]
+    assert "ARRIVAL GATE abstains" in caplog.text     # the gate still refuses
+
+
+def test_overlapping_windows_keep_an_arrival_inside_the_union(engine,
+                                                              monkeypatch):
+    monkeypatch.setattr(me, "_judge_reference", lambda: (12.0, "T2"))
+    # +40 ms on WWVH's label: 63 ms absolute, inside the widened union.
+    _feed(engine, monkeypatch, {"WWV": 0.1, "WWVH": 40.0})
+    assert _stations(_run(engine, T_BPM_ON)) == ["WWV", "WWVH"]
+
+
+def test_a_label_with_no_expected_delay_is_not_judged(engine, monkeypatch):
+    """No delay for the detection's own label: geometry cannot place it."""
+    monkeypatch.setattr(
+        engine, "_predict_geometric_delay",
+        lambda station, system_time=None: (
+            0.0 if station == "WWVH" else DELAYS.get(station, 0.0), 1000.0, 1.0))
+    _feed(engine, monkeypatch, {"WWV": 0.1, "WWVH": -273.0})
+    assert _stations(_run(engine, T_BPM_ON)) == ["WWV", "WWVH"]
+
+
+def test_unknown_reference_sigma_rejects_nothing(engine, monkeypatch):
+    """No judge and no sidecar sigma: the ruler is unknown, so fail open."""
+    monkeypatch.setattr(me, "_judge_reference", lambda: (None, None))
+    _feed(engine, monkeypatch,
+          {"WWV": 0.1, "WWVH": -250.0 - DELAYS["WWVH"]})
+    assert _stations(_run(engine, T_BPM_ON)) == ["WWV", "WWVH"]
+
+
+def test_a_failing_check_rejects_nothing(engine, monkeypatch):
+    def boom(*a, **k):
+        raise RuntimeError("synthetic")
+    monkeypatch.setattr(me, "_judge_reference", boom)
+    _feed(engine, monkeypatch,
+          {"WWV": 0.1, "WWVH": -250.0 - DELAYS["WWVH"]})
+    assert _stations(_run(engine, T_BPM_ON)) == ["WWV", "WWVH"]
+
+
+def test_inside_an_ineligible_stations_window_is_kept(engine, monkeypatch):
+    """BPM off its schedule is no candidate, but its window still says
+    the arrival is physically possible -- so geometry does not reject it."""
+    # 03Z: BPM off on 2.5 MHz.  A WWVH-labelled peak lands at BPM's delay.
+    _feed(engine, monkeypatch,
+          {"WWV": 0.1, "WWVH": DELAYS["BPM"] - DELAYS["WWVH"]})
+    assert _stations(_run(engine, T_BPM_OFF)) == ["WWV", "WWVH"]
+
+
+def test_ineligible_window_does_not_rescue_the_impossible(engine, monkeypatch):
+    _feed(engine, monkeypatch,
+          {"WWV": 0.1, "WWVH": -250.0 - DELAYS["WWVH"]})
+    assert _stations(_run(engine, T_BPM_OFF)) == ["WWV"]
+
+
+def test_the_rejection_is_logged(engine, monkeypatch, caplog):
+    import logging
+    _feed(engine, monkeypatch,
+          {"WWV": 0.1, "WWVH": -250.0 - DELAYS["WWVH"]})
+    with caplog.at_level(logging.INFO, logger="hf_timestd.core.metrology_engine"):
+        _run(engine, T_BPM_ON)
+    assert "SHARED_2500: Geometry REJECTED: WWVH arrival=-250.0ms" in caplog.text
