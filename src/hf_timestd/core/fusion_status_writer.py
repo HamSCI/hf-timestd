@@ -32,6 +32,12 @@ Schema v1:
         "consistency_flag": "OK",
         "calibration_applied": true
       },
+      "calibration_refusals": {
+        "WWVH_2.50": {"candidate_ms": 82.3, "target_ms": 253.6,
+                      "stored_offset_ms": 77.3, "limit_ms": 80.0,
+                      "refusals": 412, "measurements_excluded": 3604,
+                      "duration_s": 3290.4, "votes": false}
+      },
       "chrony_gate": {
         "last_fed": true,
         "skip_reasons": [],
@@ -141,6 +147,7 @@ class FusionStatusWriter:
         skip_reasons: List[str],
         anchor_sample: Optional["LabelPlaneAnchorSample"] = None,
         fuse_retired: bool = False,
+        calibration_refusals: Optional[dict] = None,
     ) -> None:
         """Write the current cycle's fusion status.
 
@@ -161,6 +168,15 @@ class FusionStatusWriter:
         `fuse_retired` names the regime since 2026-10-22: the FUSE
         refclock retired, so fusion fed chrony nothing.  The fusion
         service always passes True.
+
+        `calibration_refusals` names each broadcast whose hardware
+        calibration fusion's sanity guard is refusing
+        (MultiBroadcastFusion.calibration_refusals()).  Such a broadcast
+        does not vote in the fused D_clock; the object says so, with the
+        refused candidate and how many cycles refused it, so the condition
+        stays visible while the journal logs it only on onset, on a
+        material change and on clear.  Published as an empty object when
+        nothing is refused.
         """
         utc_now = datetime.now(timezone.utc)
 
@@ -203,6 +219,8 @@ class FusionStatusWriter:
                 "uncalibrated_uncertainty_ms": _float_or_none(
                     getattr(result, "uncalibrated_uncertainty_ms", None)),
             }
+
+        payload["calibration_refusals"] = dict(calibration_refusals or {})
 
         payload["chrony_gate"] = {
             "last_fed": bool(chrony_fed),
