@@ -2849,8 +2849,9 @@ class MultiBroadcastFusion:
         -236 ms, fused -157.6 ms.  This refuses such a broadcast from its
         own rows in this cycle, on the guard's limit.  It uses the median,
         so it refuses only when most of the rows imply a target past the
-        limit; the guard then repairs it from clean rows as usual.  Under
-        five rows it does not judge, as the guard does not.
+        limit, and only when their mean (the guard's statistic) does too, so the
+        two never disagree; the guard then repairs it from clean rows as usual.
+        Under five rows it does not judge, as the guard does not.
         """
         if not self.auto_calibrate:
             return
@@ -2869,7 +2870,10 @@ class MultiBroadcastFusion:
                 continue
             recent = d_clocks[-CALIBRATION_HISTORY_ROWS:]
             target = -float(np.median(recent))
-            if abs(target) <= limit:
+            # Refuse only when the guard's own statistic (-mean) agrees: rows whose
+            # median sits past the limit but whose mean the guard would accept would
+            # cycle refused -> repairing -> voting -> refused, an ERROR each turn.
+            if abs(target) <= limit or abs(float(np.mean(recent))) <= limit:
                 continue
             cal = self.calibration.get(key)
             stored = (float(cal.hardware_offset_ms)

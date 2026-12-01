@@ -487,3 +487,13 @@ def test_a_noise_minority_is_not_refused_before_the_vote(fusion):
     rows = _rows("WWVH", 2.5, 2.2, 5) + _rows("WWVH", 2.5, -236.0, 3)
     fusion._refuse_far_targets_before_vote(rows)
     assert KEY not in fusion.calibration_refusals()
+
+
+def test_pre_vote_and_guard_never_disagree(fusion):
+    """Median past the limit but mean inside it: the guard would accept the
+    target, so the pre-vote judgment must not refuse, or the broadcast would
+    cycle refused -> repairing -> voting -> refused (review finding 4)."""
+    _store(fusion, 0.0)
+    rows = _rows("WWVH", 2.5, -90.0, 3) + _rows("WWVH", 2.5, -10.0, 2)
+    fusion._refuse_far_targets_before_vote(rows)
+    assert KEY not in fusion.calibration_refusals()
