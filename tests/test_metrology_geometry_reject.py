@@ -12,6 +12,8 @@ These tests pin the ruling: reject only what NO station window admits
 geometry cannot speak.
 """
 
+import logging
+
 import numpy as np
 import pytest
 
@@ -304,3 +306,89 @@ def test_a_ruler_fault_inside_the_guard_reaches_fusion(engine, monkeypatch):
 def test_beyond_the_guard_is_rejected(engine, monkeypatch):
     _feed(engine, monkeypatch, {"WWV": EARLIEST - 85.0 - DELAYS["WWV"]})
     assert _stations(_run(engine, T_BPM_ON)) == []
+
+
+# ---------------------------------------------------------------------
+# Review fixes: expose a sustained rejection; the check's own guard; NaN
+# ---------------------------------------------------------------------
+
+def _warnings(caplog):
+    return [r for r in caplog.records
+            if r.levelno == logging.WARNING and "geometry" in r.getMessage()]
+
+
+def test_a_minute_of_only_rejections_raises_the_condition_once(engine,
+                                                               monkeypatch,
+                                                               caplog):
+    """A ruler running early past the bound rejects EVERY row.  Missing rows
+    hide that; a condition with onset exposes it -- once, not per minute."""
+    # Both labels land past the bound, as a large early ruler shift would.
+    _feed(engine, monkeypatch, {"WWV": -300.0 - DELAYS["WWV"],
+                                "WWVH": -300.0 - DELAYS["WWVH"]})
+    with caplog.at_level(logging.INFO, logger="hf_timestd.core.metrology_engine"):
+        assert _stations(_run(engine, T_BPM_ON)) == []
+        assert _stations(_run(engine, T_BPM_ON + 60)) == []
+    warns = _warnings(caplog)
+    assert len(warns) == 1
+    msg = warns[0].getMessage()
+    assert "SHARED_2500" in msg and "2/2" in msg and "-300.0" in msg
+    st = engine.geometry_rejection_status()
+    assert st["total"] == 4 and st["last_minute"] == 2
+    assert st["condition_active"] is True
+
+
+def test_one_noise_rejection_among_real_rows_raises_nothing(engine,
+                                                            monkeypatch,
+                                                            caplog):
+    _feed(engine, monkeypatch,
+          {"WWV": 0.1, "WWVH": -250.0 - DELAYS["WWVH"]})
+    with caplog.at_level(logging.INFO, logger="hf_timestd.core.metrology_engine"):
+        assert _stations(_run(engine, T_BPM_ON)) == ["WWV"]
+    assert _warnings(caplog) == []
+    st = engine.geometry_rejection_status()
+    assert st["total"] == 1 and st["last_minute"] == 1
+    assert st["condition_active"] is False
+
+
+def test_status_json_publishes_the_geometry_count(tmp_path):
+    """The per-channel status.json carries the running count."""
+    import json
+    from types import SimpleNamespace
+    from hf_timestd.core.metrology_service import MetrologyService
+    stub = SimpleNamespace(
+        channel_name="SHARED_2500", minutes_processed=3,
+        status_file=tmp_path / "status.json",
+        engine=SimpleNamespace(geometry_rejection_status=lambda: {
+            "total": 7, "last_minute": 2, "last_minute_detections": 2,
+            "condition_active": True}))
+    MetrologyService._write_status(stub, 1796126400, [])
+    st = json.loads((tmp_path / "status.json").read_text())
+    assert st["geometry_rejections"]["total"] == 7
+    assert st["geometry_rejections"]["condition_active"] is True
+
+
+def test_a_failing_geometry_check_keeps_the_row_and_the_gate(engine,
+                                                             monkeypatch,
+                                                             caplog):
+    """The check's OWN guard: the geometry helper raising fails open, and
+    the log-only gate after it still runs.  (Patching build_windows would
+    also break arrival_windows, which calls it, and so the gate.)"""
+    import hf_timestd.core.station_arrival_gate as sag
+
+    def boom(*a, **k):
+        raise RuntimeError("synthetic")
+    monkeypatch.setattr(sag, "geometrically_impossible", boom)
+    _feed(engine, monkeypatch,
+          {"WWV": 0.1, "WWVH": -250.0 - DELAYS["WWVH"]})
+    with caplog.at_level(logging.INFO, logger="hf_timestd.core.metrology_engine"):
+        assert _stations(_run(engine, T_BPM_ON)) == ["WWV", "WWVH"]
+    assert "SHARED_2500: ARRIVAL GATE assigned=" in caplog.text
+
+
+def test_a_nan_reference_sigma_rejects_nothing(engine, monkeypatch):
+    """json.load accepts NaN; a NaN sigma is no measurement of the ruler."""
+    monkeypatch.setattr(me, "_judge_reference",
+                        lambda: (float("nan"), "T6"))
+    _feed(engine, monkeypatch,
+          {"WWV": 0.1, "WWVH": -250.0 - DELAYS["WWVH"]})
+    assert _stations(_run(engine, T_BPM_ON)) == ["WWV", "WWVH"]

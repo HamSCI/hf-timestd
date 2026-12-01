@@ -279,6 +279,17 @@ class MetrologyEngine:
         # State
         self._lock = threading.Lock()
         self.minutes_processed = 0
+
+        # Geometry-key rejections (see _geometry_impossible).  A rejected
+        # row is withheld from L1, so fusion sees a missing row, not a
+        # fault.  A minute where they are the majority is what a ruler
+        # running early past the bound looks like, so it is raised as a
+        # condition (onset, periodic count, clear) and the running count
+        # rides the per-channel status.json.
+        from .condition_log import ConditionLog
+        self._geometry_conditions = ConditionLog(logger)
+        self.geometry_rejections_total = 0
+        self._geometry_last_minute = (0, 0)     # (rejected, detections)
         
         # Detection gap tracking: last physics-validated detection time per station.
         # Used to emit WARNING when a station goes dark for >5 minutes.
@@ -2008,6 +2019,7 @@ class MetrologyEngine:
         # The per-second correlator produces dicts; downstream needs ToneDetectionResult.
         if not measurements:
             logger.debug(f"{self.channel_name}: No signals detected at expected times")
+            self._note_geometry_rejections({}, 0)
             return []
         
         # Select best measurement per station for timing use.
@@ -2397,6 +2409,8 @@ class MetrologyEngine:
             )
             results.append(meas)
             
+        self._note_geometry_rejections(geometry_rejected, len(detections))
+
         # Safeguard 2: Record misses for stations with no validated detection.
         # This feeds the consecutive miss counter in BroadcastWindowState,
         # which forces the search window back to initial width after
@@ -2600,12 +2614,15 @@ class MetrologyEngine:
             # Known only from the judge or a sidecar's judge block.  The
             # 0.0 fallback below keeps the log-only gate as it was; it is
             # no measurement, so the geometry check will not bind on it.
-            sigma_known = sigma_ms is not None
+            # json.load accepts NaN, and a NaN would read as slack 0.
+            sigma_known = (sigma_ms is not None and math.isfinite(sigma_ms)
+                           and sigma_ms >= 0)
             if sigma_ms is None:
                 sigma_ms = float(
                     getattr(buffer_timing, "offset_sigma_ns", 0.0) or 0.0) / 1e6
                 tier = getattr(buffer_timing, "judge_tier", None)
-                sigma_known = tier is not None
+                sigma_known = (tier is not None and math.isfinite(sigma_ms)
+                               and sigma_ms >= 0)
             # Free-space great-circle floors.  Scatter delays; nothing
             # accelerates -- so an arrival earlier than this is not that
             # station by any mechanism, whatever the tolerances say.
@@ -2691,6 +2708,44 @@ class MetrologyEngine:
             # gate after it does not undo its answer, and one before it
             # left the answer empty -- fail open.
         return impossible
+
+    def _note_geometry_rejections(self, rejected, n_detections) -> None:
+        """Count this minute's geometry rejections; expose a majority.
+
+        One noise peak among real rows is the rule doing its job and stays
+        an INFO line per row.  When rejections are most of a minute's
+        detections (and at least two), the channel's arrivals as a whole
+        sit before every floor by more than the calibration guard -- the
+        signature of a ruler running early, which must be exposed, not
+        hidden as missing rows.  ConditionLog logs its onset once, then a
+        periodic count, then a clear.
+        """
+        n_rej = len(rejected)
+        self.geometry_rejections_total += n_rej
+        self._geometry_last_minute = (n_rej, int(n_detections))
+        if n_rej >= 2 and 2 * n_rej > n_detections:
+            arrivals = sorted(round(float(a), 1) for a in rejected.values())
+            self._geometry_conditions.note(
+                f"{self.channel_name}: geometry rejections",
+                f"{self.channel_name}: geometry rejected {n_rej}/"
+                f"{n_detections} detections this minute, arrivals "
+                f"{arrivals} ms -- earlier than any station could arrive, "
+                f"beyond the calibration guard.  Rows withheld from L1; a "
+                f"ruler running early would look like this.",
+                value=max(abs(a) for a in arrivals), value_name="arrival",
+                unit="ms")
+        else:
+            self._geometry_conditions.sweep()
+
+    def geometry_rejection_status(self) -> Dict[str, Any]:
+        """Running geometry-rejection count, for the per-channel status."""
+        n_rej, n_det = self._geometry_last_minute
+        return {
+            "total": int(self.geometry_rejections_total),
+            "last_minute": int(n_rej),
+            "last_minute_detections": int(n_det),
+            "condition_active": bool(self._geometry_conditions.active_keys()),
+        }
 
     @staticmethod
     def _geometry_impossible(measurements, expected_delays_by_station,

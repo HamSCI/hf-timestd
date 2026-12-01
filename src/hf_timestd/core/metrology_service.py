@@ -2445,6 +2445,13 @@ class MetrologyService:
                     "stations": stations,
                 },
             }
+            # Rows the geometry key withheld never appear above; carry
+            # their count so a sustained run is visible here too.
+            try:
+                status["geometry_rejections"] = (
+                    self.engine.geometry_rejection_status())
+            except Exception:  # noqa: BLE001 — status is best-effort
+                pass
             _status_tmp = self.status_file.with_suffix('.tmp')
             with open(_status_tmp, 'w') as f:
                 json.dump(status, f, indent=2)
