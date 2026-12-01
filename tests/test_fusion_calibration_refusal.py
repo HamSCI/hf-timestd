@@ -409,3 +409,81 @@ def test_refusal_wins_in_the_published_state(fusion):
         'stored_offset_ms': 0.0, 'target_ms': 0.0, 'since_monotonic': 0.0,
         'rows': 0, 'measurements_excluded': 0}
     assert fusion.calibration_refusals()[KEY]["state"] == "refused"
+
+
+def _rows(station, freq_mhz, d_clock_ms, n):
+    """n rows a minute apart, as metrology writes them; the Kalman stage
+    drops rows that share a timestamp."""
+    out = []
+    for i in range(n):
+        m = _m(station, freq_mhz, d_clock_ms)
+        m.timestamp -= 60.0 * (n - i)
+        out.append(m)
+    return out
+
+
+def _store_wwv10(fusion, offset_ms=0.0):
+    fusion.calibration["WWV_10.00"] = BroadcastCalibration(
+        station="WWV", frequency_mhz=10.0, offset_ms=offset_ms,
+        uncertainty_ms=1.0, n_samples=10477,
+        last_updated=datetime.now(timezone.utc).isoformat(),
+        hardware_offset_ms=offset_ms, hardware_converged=True,
+    )
+
+
+def test_first_cycle_after_restart_does_not_vote_a_far_target(fusion):
+    """AC0G-B4 12-01 11:04Z: stored +77.26 sits inside the limit, so the
+    load seed passed it; history was empty, so the guard had not judged
+    it; the first fuse() voted eight -236 ms rows at +77.26 and logged
+    -157.6 ms.  The target must be judged before the broadcast votes."""
+    _store(fusion, 77.26)
+    _store_wwv10(fusion)
+    rows = [_m("WWV", 10.0, 2.0)] + _rows("WWVH", 2.5, -236.0, 8)
+    fusion._read_latest_measurements = lambda *a, **k: list(rows)
+    result = fusion.fuse(skip_write=True)
+    assert result is not None
+    assert result.n_broadcasts == 1
+    assert abs(result.d_clock_fused_ms - 2.0) < 1.0
+    state = fusion.calibration_refusals()[KEY]
+    assert state["state"] == "refused"
+    assert state["target_ms"] == pytest.approx(236.0)
+    assert state["votes"] is False
+
+
+def test_first_cycle_alone_publishes_nothing(fusion):
+    _store(fusion, 77.26)
+    fusion._read_latest_measurements = lambda *a, **k: _rows(
+        "WWVH", 2.5, -236.0, 8)
+    assert fusion.fuse(skip_write=True) is None
+    assert KEY in _refused(fusion)
+
+
+def test_too_few_rows_to_judge_still_vote(fusion):
+    """Under five rows the guard cannot judge a target either; such a
+    broadcast votes on its stored offset, as before."""
+    _store(fusion, 0.0)
+    _store_wwv10(fusion)
+    rows = [_m("WWV", 10.0, 2.0), _m("WWVH", 2.5, 2.2)]
+    fusion._read_latest_measurements = lambda *a, **k: list(rows)
+    result = fusion.fuse(skip_write=True)
+    assert result.n_broadcasts == 2
+    assert KEY not in fusion.calibration_refusals()
+
+
+def test_in_limit_target_votes_on_the_first_cycle(fusion):
+    _store(fusion, 0.0)
+    _store_wwv10(fusion)
+    rows = [_m("WWV", 10.0, 2.0)] + _rows("WWVH", 2.5, 2.2, 8)
+    fusion._read_latest_measurements = lambda *a, **k: list(rows)
+    result = fusion.fuse(skip_write=True)
+    assert result.n_broadcasts == 9     # rows, not broadcasts
+    assert KEY not in fusion.calibration_refusals()
+
+
+def test_a_noise_minority_is_not_refused_before_the_vote(fusion):
+    """The pre-vote judgment takes the median: three noise rows among
+    five clean ones leave the target inside the limit."""
+    _store(fusion, 0.0)
+    rows = _rows("WWVH", 2.5, 2.2, 5) + _rows("WWVH", 2.5, -236.0, 3)
+    fusion._refuse_far_targets_before_vote(rows)
+    assert KEY not in fusion.calibration_refusals()

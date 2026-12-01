@@ -2772,6 +2772,7 @@ class MultiBroadcastFusion:
         stored_ms: Optional[float],
         target_ms: Optional[float],
         n_rows: int,
+        basis: str = "-mean D_clock",
     ) -> None:
         """Record one refused calibration update for ``broadcast_key``.
 
@@ -2787,7 +2788,7 @@ class MultiBroadcastFusion:
         target = (f"{target_ms:+.1f}ms" if target_ms is not None
                   else "unknown")
         detail = (
-            f"target hw_offset={target} (-mean D_clock of the last "
+            f"target hw_offset={target} ({basis} of the last "
             f"{n_rows} rows), candidate={candidate_ms:+.1f}ms, "
             f"stored={stored}, limit ±{limit_ms:.0f}ms"
         )
@@ -2835,6 +2836,53 @@ class MultiBroadcastFusion:
             )
             entry['logged_candidate_ms'] = candidate_ms
             entry['logged_target_ms'] = target_ms
+
+    def _refuse_far_targets_before_vote(
+        self, measurements: List[BroadcastMeasurement]
+    ) -> None:
+        """Judge a broadcast's target before it votes, not only after.
+
+        The guard in _update_calibration runs after the vote and needs
+        five rows of history, which a restart empties.  So a stored offset
+        inside the limit voted for one cycle against a target far past it:
+        AC0G-B4 12-01 11:04Z, stored +77.26 ms, eight WWVH 2.5 rows at
+        -236 ms, fused -157.6 ms.  This refuses such a broadcast from its
+        own rows in this cycle, on the guard's limit.  It uses the median,
+        so it refuses only when most of the rows imply a target past the
+        limit; the guard then repairs it from clean rows as usual.  Under
+        five rows it does not judge, as the guard does not.
+        """
+        if not self.auto_calibrate:
+            return
+        from .wwv_constants import MAX_CALIBRATION_OFFSET_MS
+        limit = float(MAX_CALIBRATION_OFFSET_MS)
+        rows: Dict[str, List[float]] = defaultdict(list)
+        for m in measurements:
+            if m.station == 'GLOBAL_DIFF':
+                continue
+            rows[self._get_broadcast_key(m.station, m.frequency_mhz)].append(
+                float(m.d_clock_ms))
+        for key, d_clocks in rows.items():
+            if (key in self._calibration_refusals
+                    or key in self._calibration_repairing
+                    or len(d_clocks) < 5):
+                continue
+            recent = d_clocks[-CALIBRATION_HISTORY_ROWS:]
+            target = -float(np.median(recent))
+            if abs(target) <= limit:
+                continue
+            cal = self.calibration.get(key)
+            stored = (float(cal.hardware_offset_ms)
+                      if cal is not None else None)
+            self._note_calibration_refusal(
+                key,
+                candidate_ms=stored if stored is not None else target,
+                limit_ms=limit,
+                stored_ms=stored,
+                target_ms=target,
+                n_rows=len(recent),
+                basis="-median D_clock, before the vote,",
+            )
 
     def _seed_refusals_from_loaded_calibration(self) -> None:
         """Start a broadcast loaded past the limit in the refused state.
@@ -3600,6 +3648,7 @@ class MultiBroadcastFusion:
         # A broadcast whose calibration the sanity guard refuses does not
         # vote (ledger wwvh25-calibration-refused-b4).  Its rows still go
         # to _update_calibration below, so the refusal can clear.
+        self._refuse_far_targets_before_vote(measurements)
         measurements, refused_measurements = self._split_refused_broadcasts(
             measurements)
 
