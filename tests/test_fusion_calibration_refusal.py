@@ -216,11 +216,11 @@ def test_reviewer_stuck_sequence_ends_voting_again(fusion):
     assert KEY in _refused(fusion)
     _feed(fusion, 0.0, 500)
     assert KEY not in _refused(fusion)
-    assert fusion.calibration_refusals()[KEY]["state"] == "repairing"
-    assert abs(fusion.calibration[KEY].hardware_offset_ms) < 5.0
-    assert _votes_wwvh25(fusion)
-    # Its row survived the outlier pass: repair is over.
+    # Repair ended inside the calibration: a full window of clean rows,
+    # stored offset within the bound of the target.
     assert KEY not in fusion.calibration_refusals()
+    assert abs(fusion.calibration[KEY].hardware_offset_ms) <= 3.0
+    assert _votes_wwvh25(fusion)
 
 
 @pytest.mark.parametrize("stored", [None, 77.3])
@@ -277,12 +277,14 @@ def test_half_noise_mix_still_calibrates(fusion):
     rows = [_m("WWV", 10.0, 2.0), _m("WWV", 15.0, 2.1),
             _m("WWVH", 2.5, -18.0), _m("WWVH", 2.5, -250.0)]
     fusion._read_latest_measurements = lambda *a, **k: list(rows)
-    for _ in range(40):
-        fusion.fuse(skip_write=True)
+    for _ in range(80):
+        result = fusion.fuse(skip_write=True)
     assert fusion.calibration[KEY].hardware_offset_ms == pytest.approx(
-        18.0, abs=5.0)
-    # The clean row now passes the outlier filter: voting, repaired.
+        18.0, abs=3.0)
+    # A full window of clean rows since the clear: repaired, voting.
     assert KEY not in fusion.calibration_refusals()
+    result = fusion.fuse(skip_write=True)
+    assert result.n_broadcasts == 3
 
 
 def test_exclusion_can_leave_a_single_station(fusion):
@@ -328,3 +330,54 @@ def test_never_refused_target_at_78_stores(fusion):
     _feed(fusion, -78.0, 10)
     assert KEY not in _refused(fusion)
     assert fusion.calibration[KEY].hardware_offset_ms == pytest.approx(78.0)
+
+
+# ── Review round 2: repair does not vote; common-mode faults go dark ──
+
+def test_two_row_repair_never_votes_the_wrong_offset(fusion):
+    """repair2.py: with two rows the MAD pass never runs, so a repairing
+    broadcast that voted put its stale +75 ms into the fused D_clock."""
+    _store(fusion, 77.3)
+    fusion.calibration_update_count = 1000
+    _feed(fusion, -250.0, 30)
+    assert KEY in _refused(fusion)
+    fusion._read_latest_measurements = lambda *a, **k: [
+        _m("WWV", 10.0, 2.0), _m("WWVH", 2.5, 0.0)]
+    voted_at = None
+    for i in range(400):
+        result = fusion.fuse(skip_write=True)
+        assert abs(result.d_clock_fused_ms - 2.0) <= 3.0, i
+        if result.n_broadcasts == 2 and voted_at is None:
+            voted_at = i
+            # It votes only once repair has ended, near its target.
+            assert KEY not in fusion.calibration_refusals()
+            assert abs(fusion.calibration[KEY].hardware_offset_ms) <= 3.0
+        if voted_at is None and KEY in fusion.calibration_refusals():
+            assert fusion.calibration_refusals()[KEY]["votes"] is False
+    assert voted_at is not None
+
+
+def test_common_mode_fault_goes_dark_and_recovers(fusion):
+    rows = {("WWV", 10.0): 1.0, ("WWV", 15.0): 1.5,
+            ("WWVH", 10.0): 2.0, ("WWVH", 15.0): 2.5}
+    step = [0.0]
+    fusion._read_latest_measurements = lambda *a, **k: [
+        _m(s_, f_, d + step[0]) for (s_, f_), d in rows.items()]
+    for _ in range(40):
+        assert fusion.fuse(skip_write=True) is not None
+    step[0] = 150.0                      # the host label steps 150 ms
+    results = [fusion.fuse(skip_write=True) for _ in range(60)]
+    assert results[-1] is None           # fusion dark: exposed, not absorbed
+    state = fusion.calibration_refusals()
+    assert {k for k, v in state.items() if v["state"] == "refused"} == {
+        "WWV_10.00", "WWV_15.00", "WWVH_10.00", "WWVH_15.00"}
+    for v in state.values():
+        assert v["votes"] is False
+        assert abs(v["observed_target_ms"] + 150.0) < 5.0   # live
+    for k, c in fusion.calibration.items():
+        assert abs(c.hardware_offset_ms) <= 80.0
+    step[0] = 0.0                        # the fault clears
+    results = [fusion.fuse(skip_write=True) for _ in range(150)]
+    assert results[-1] is not None
+    assert fusion.calibration_refusals() == {}
+    assert results[-1].n_broadcasts == 4

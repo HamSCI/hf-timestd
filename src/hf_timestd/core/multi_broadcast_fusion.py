@@ -731,11 +731,17 @@ class MultiBroadcastFusion:
         # While a key sits here its measurements stay out of the fused
         # D_clock and its state is published (calibration_refusals()).
         self._calibration_refusals: Dict[str, Dict] = {}
-        # Broadcasts whose refusal cleared while the stored offset still
-        # sits far from the target.  They vote, but MAD-rejected rows
-        # still reach the calibration and it moves at the fast rate until
-        # the stored offset reaches the target.
+        # Broadcasts whose refusal cleared but whose stored offset has not
+        # yet reached its target.  They do not vote; their admitted rows
+        # teach the calibration at the fast rate until the stored offset
+        # sits within CALIBRATION_REPAIRED_MS of a target drawn from one
+        # full history window of rows admitted since the clear.
         self._calibration_repairing: Dict[str, Dict] = {}
+        # Raw D_clock of every row a refused or repairing broadcast
+        # produced, admitted or not (last CALIBRATION_HISTORY_ROWS).  It
+        # feeds no calibration; it keeps the published target live when
+        # the admission filter drops every row (a common-mode fault).
+        self._refusal_observed: Dict[str, List[float]] = {}
 
         # FUSION CONVERGENCE STATE (Increment 2, 2026-05-18: L3 Kalman removed)
         # The per-broadcast Kalman banks smooth each broadcast's D_clock; WLS
@@ -2551,6 +2557,9 @@ class MultiBroadcastFusion:
             broadcast_key = self._get_broadcast_key(m.station, m.frequency_mhz)
             history = self.measurement_history[broadcast_key]
             history.append(m)
+            rep_state = self._calibration_repairing.get(broadcast_key)
+            if rep_state is not None:
+                rep_state['rows'] += 1
             if len(history) > self.history_max_size:
                 self.measurement_history[broadcast_key] = history[-self.history_max_size:]
         
@@ -2719,6 +2728,17 @@ class MultiBroadcastFusion:
             if rep is not None:
                 rep['stored_offset_ms'] = float(new_hw_offset)
                 rep['target_ms'] = target
+                if (rep['rows'] >= CALIBRATION_HISTORY_ROWS
+                        and abs(new_hw_offset - target)
+                        <= CALIBRATION_REPAIRED_MS):
+                    del self._calibration_repairing[broadcast_key]
+                    self._refusal_observed.pop(broadcast_key, None)
+                    logger.warning(
+                        f"HW CALIBRATION SANITY FAILURE: {broadcast_key} "
+                        f"repaired; hw_offset={new_hw_offset:+.1f}ms within "
+                        f"{CALIBRATION_REPAIRED_MS:.0f} ms of its target "
+                        f"{target:+.1f}ms after {rep['rows']} admitted rows.  "
+                        f"{broadcast_key} votes again.")
 
             # offset_ms is kept for backward compatibility but now tracks hardware_offset_ms
             cumulative_n = (old_cal.n_samples if old_cal else 0) + 1
@@ -2830,22 +2850,18 @@ class MultiBroadcastFusion:
                     key, candidate_ms=hw, limit_ms=limit, stored_ms=hw,
                     target_ms=None, n_rows=0)
 
-    def _is_repairing(self, m: BroadcastMeasurement) -> bool:
-        return (m.station != 'GLOBAL_DIFF'
-                and self._get_broadcast_key(m.station, m.frequency_mhz)
-                in self._calibration_repairing)
-
     def _clear_calibration_refusal(self, broadcast_key: str,
                                    accepted_ms: float,
                                    target_ms: Optional[float] = None) -> None:
         """A calibration with an in-limit target was accepted: end any refusal.
 
-        The broadcast votes again at once, and enters the repairing state
-        (published beside the refusals): its calibration learns at the
-        fast rate, and its MAD-rejected rows still reach the calibration,
-        until one of its rows survives the MAD pass.  The target at the
-        moment of clearing may still carry noise rows from the history,
-        so the stored offset alone cannot say when repair is done.
+        The broadcast enters the repairing state (published beside the
+        refusals).  It still does not vote; its admitted rows teach the
+        calibration at the fast rate.  Repair ends, and the vote returns,
+        once CALIBRATION_HISTORY_ROWS rows have been admitted since the
+        clear (so the target no longer carries the noise rows that
+        preceded it) and the stored offset sits within
+        CALIBRATION_REPAIRED_MS of that target.
         """
         entry = self._calibration_refusals.pop(broadcast_key, None)
         if entry is None:
@@ -2854,6 +2870,8 @@ class MultiBroadcastFusion:
             'stored_offset_ms': accepted_ms,
             'target_ms': target_ms if target_ms is not None else accepted_ms,
             'since_monotonic': time.monotonic(),
+            'rows': 0,
+            'measurements_excluded': entry['measurements_excluded'],
         }
         logger.warning(
             f"HW CALIBRATION SANITY FAILURE: {broadcast_key} cleared; "
@@ -2861,7 +2879,9 @@ class MultiBroadcastFusion:
             f"{entry['refusals']} refusals over "
             f"{(time.monotonic() - entry['since_monotonic']) / 60.0:.0f} "
             f"min ({entry['measurements_excluded']} measurements kept out "
-            f"of the fused D_clock).  {broadcast_key} votes again."
+            f"of the fused D_clock).  {broadcast_key} now repairs its "
+            f"calibration and votes again once the stored offset reaches "
+            f"the target."
         )
 
     def calibration_refusals(self) -> Dict[str, Dict]:
@@ -2874,6 +2894,21 @@ class MultiBroadcastFusion:
         Both counts run per fuse() pass: the L1 and L2 feeds each run one
         a cycle, and a row in the lookback is seen on several cycles, so
         they measure persistence, not distinct detections.
+
+        ``target_ms`` is the guard's target, from the history the
+        calibration learns from; null for a broadcast seeded refused at
+        load until its first update.  ``observed_target_ms`` is -mean of
+        every row the broadcast produced lately, admitted or not; it stays
+        live when the admission filter drops every row.  No reader keys
+        on either field: the watchdog reads only the file's mtime, the
+        probe and judge read only the ``fusion`` object.
+
+        A common-mode fault past the limit (the host label stepping
+        +150 ms, say) moves every broadcast's target past it, so every
+        broadcast is refused and fuse() returns None: fusion goes dark
+        (fusion.available false) and recovers when the fault clears.
+        That exposes the fault; the tripled unconverged limit used to
+        absorb such a step into the calibrations.
         """
         now = time.monotonic()
         out = {}
@@ -2888,6 +2923,7 @@ class MultiBroadcastFusion:
                 'limit_ms': e['limit_ms'],
                 'refusals': e['refusals'],
                 'measurements_excluded': e['measurements_excluded'],
+                'observed_target_ms': self._observed_target(key),
                 'duration_s': round(now - e['since_monotonic'], 1),
                 'state': 'refused',
                 'votes': False,
@@ -2896,11 +2932,20 @@ class MultiBroadcastFusion:
             out[key] = {
                 'stored_offset_ms': round(e['stored_offset_ms'], 3),
                 'target_ms': round(e['target_ms'], 3),
+                'observed_target_ms': self._observed_target(key),
+                'rows_admitted': e['rows'],
+                'measurements_excluded': e['measurements_excluded'],
                 'duration_s': round(now - e['since_monotonic'], 1),
                 'state': 'repairing',
-                'votes': True,
+                'votes': False,
             }
         return out
+
+    def _observed_target(self, key: str) -> Optional[float]:
+        rows = self._refusal_observed.get(key)
+        if not rows:
+            return None
+        return round(-float(np.mean(rows)), 3)
 
     def _refused_rows_for_calibration(
         self,
@@ -2931,7 +2976,7 @@ class MultiBroadcastFusion:
     def _split_refused_broadcasts(
         self, measurements: List[BroadcastMeasurement]
     ) -> Tuple[List[BroadcastMeasurement], List[BroadcastMeasurement]]:
-        """Split measurements into (voting, refused).
+        """Split measurements into (voting, refused or repairing).
 
         A broadcast whose calibration the sanity guard refuses has no
         calibration fusion may trust: its stored offset (if any) did not
@@ -2951,17 +2996,23 @@ class MultiBroadcastFusion:
         uncertainty) and kalman_converged stays False, which is the
         honest state for a station with no cross-check left.
         """
-        if not self._calibration_refusals:
+        if not self._calibration_refusals and not self._calibration_repairing:
             return measurements, []
         voting, refused = [], []
         for m in measurements:
             key = (None if m.station == 'GLOBAL_DIFF'
                    else self._get_broadcast_key(m.station, m.frequency_mhz))
-            entry = self._calibration_refusals.get(key) if key else None
+            entry = None
+            if key:
+                entry = (self._calibration_refusals.get(key)
+                         or self._calibration_repairing.get(key))
             if entry is None:
                 voting.append(m)
             else:
                 entry['measurements_excluded'] += 1
+                obs = self._refusal_observed.setdefault(key, [])
+                obs.append(float(m.d_clock_ms))
+                del obs[:-CALIBRATION_HISTORY_ROWS]
                 refused.append(m)
         return voting, refused
 
@@ -3609,27 +3660,8 @@ class MultiBroadcastFusion:
                 )
             elif len(keep_indices) < len(measurements):
                 n_rejected = len(measurements) - len(keep_indices)
-                kept = set(keep_indices)
-                # A broadcast repairing its calibration fails this pass
-                # by construction (its stored offset is the wrong one);
-                # its rows still teach the calibration, as refused rows do.
-                refused_measurements.extend(
-                    m for i, m in enumerate(measurements)
-                    if i not in kept and self._is_repairing(m))
                 measurements = [measurements[i] for i in keep_indices]
         
-        # A repairing broadcast whose row survived the MAD pass is repaired.
-        for m in measurements:
-            if self._is_repairing(m):
-                key = self._get_broadcast_key(m.station, m.frequency_mhz)
-                rep = self._calibration_repairing.pop(key)
-                logger.warning(
-                    f"HW CALIBRATION SANITY FAILURE: {key} repaired; "
-                    f"hw_offset={rep['stored_offset_ms']:+.1f}ms, a row "
-                    f"passed the outlier filter after "
-                    f"{(time.monotonic() - rep['since_monotonic']) / 60.0:.0f}"
-                    f" min of repair.")
-
         if not measurements:
             logger.debug("No measurements available for fusion")
             if refused_measurements:
@@ -4595,6 +4627,18 @@ CALIBRATION_REFUSAL_LOG_CHANGE_MS = 10.0
 # step: a target wandering at the edge cannot flip the broadcast in and
 # out of the vote every cycle.
 CALIBRATION_REFUSAL_CLEAR_MARGIN_MS = 5.0
+
+# Repair (after a refusal clears) ends once this many rows have been
+# admitted since the clear -- the 30-row window the target is drawn from,
+# so no pre-clear noise row remains in it -- and the stored offset sits
+# within CALIBRATION_REPAIRED_MS of that target.  3 ms: near the target a
+# fast step moves 0.15 of the gap, so the gap shrinks geometrically and a
+# 5 ms step cannot overshoot a 3 ms bound by more than the bound; and
+# clean rows scatter a few ms (B4 WWVH tick sigma 2-5 ms), so the 30-row
+# mean carries about 1 ms of noise, and 3 ms sits about three of those
+# above it without asking for a precision the target does not have.
+CALIBRATION_HISTORY_ROWS = 30
+CALIBRATION_REPAIRED_MS = 3.0
 
 
 
