@@ -2085,7 +2085,8 @@ class MetrologyEngine:
         # the two can be compared on identical minutes rather than
         # across hours with different propagation.  Its verdict reports
         # only.  What it returns is the geometry key: arrivals earlier
-        # than every station window's floor, by index into measurements (and so into
+        # than every station window's floor by more than the calibration
+        # guard's limit, by index into measurements (and so into
         # detections, built 1:1 above).  The physics loop below drops
         # them exactly as it drops a 5-sigma hard reject.
         geometry_rejected = self._log_arrival_gate(
@@ -2273,13 +2274,15 @@ class MetrologyEngine:
             )
 
             # Geometry key: this arrival came before any station's signal
-            # could arrive, so no station produced it.  Skipped like a hard reject -- no L1
+            # could arrive, by more than any ruler fault fusion's guard
+            # exposes (MAX_CALIBRATION_OFFSET_MS), so no station made it.  Skipped like a hard reject -- no L1
             # row, no record_detection, and the station's miss counts.
             geo_arrival = geometry_rejected.get(det_idx)
             if geo_arrival is not None:
                 logger.info(f"{self.channel_name}: Geometry REJECTED: "
                            f"{det.station.value} arrival={geo_arrival:+.1f}ms "
-                           f"earlier than any station could arrive")
+                           f"earlier than any station could arrive "
+                           f"(beyond the calibration guard)")
                 continue
             
             # Validate detection against physics model
@@ -2517,7 +2520,8 @@ class MetrologyEngine:
         which is what geometry constrains.  The gate's verdict is logged
         only.  ONE answer leaves this function: ``{index into
         measurements: absolute arrival ms}`` for each arrival earlier than
-        every station window's lower bound (see ``_geometry_impossible``).  The caller
+        every station window's lower bound less MAX_CALIBRATION_OFFSET_MS
+        (see ``_geometry_impossible``).  The caller
         keeps those out of L1.  Empty whenever geometry cannot speak -- no
         reference sigma, no expected delays, any exception -- but NOT when
         the gate abstains on overlapping windows.  See
@@ -2691,12 +2695,16 @@ class MetrologyEngine:
     @staticmethod
     def _geometry_impossible(measurements, expected_delays_by_station,
                              windows) -> Dict[int, float]:
-        """``{index: absolute arrival ms}`` for arrivals before every floor.
+        """``{index: absolute arrival ms}`` for arrivals far before every floor.
 
         THE GEOMETRY KEY, BINDING -- and only its physics.  An arrival
         earlier than every window's lower bound (free-space floor less the
-        ruler's slack) came before any station's signal could arrive: on
-        SHARED_2500 such arrivals sat 177-400 ms BEFORE transmission while every admitted WWVH sat at 21.9-24.4 ms.  The
+        ruler's slack) came before any station's signal could arrive --
+        unless the ruler is wrong.  A ruler fault up to fusion's
+        calibration guard (MAX_CALIBRATION_OFFSET_MS) must reach fusion,
+        where the guard exposes it, so the rule binds only beyond that:
+        floor less the guard's limit.  On SHARED_2500 the noise sat
+        177-400 ms BEFORE transmission while every admitted WWVH sat at 21.9-24.4 ms.  The
         5-sigma physics gate let them through because the propagation
         model's WWVH 2.5 sigma reads 71-130 ms, and they taught the
         calibrator a +236 ms WWVH_2.50 hardware offset on B4 and AC1SN.
@@ -2707,8 +2715,8 @@ class MetrologyEngine:
         and nothing here admits; it only refuses the impossible.  Step 5's
         precondition -- deployed free-space floors differ from the
         harness's by up to ~0.17 us -- can move a verdict only for an
-        arrival within ~0.17 us of the earliest floor, not for arrivals
-        hundreds of milliseconds before it.
+        arrival within ~0.17 us of the bound, not for arrivals hundreds
+        of milliseconds before it.
 
         Late edges and gaps between windows bind nothing: they are the
         model's, and a real ruler or chain-delay fault puts true arrivals

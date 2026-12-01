@@ -18,10 +18,16 @@ import pytest
 import hf_timestd.core.metrology_engine as me
 from hf_timestd.core.metrology_engine import MetrologyEngine
 from hf_timestd.core.station_arrival_gate import StationWindow, arrival_windows
+from hf_timestd.core.wwv_constants import MAX_CALIBRATION_OFFSET_MS as GUARD_MS
 
 # Modelled delays and free-space floors near EM38ww on 2.5 MHz.
 DELAYS = {"WWV": 4.24, "WWVH": 22.96, "BPM": 39.66}
 FLOORS = {"WWV": 3.73, "WWVH": 22.02, "BPM": 38.37}
+# Earliest window lower bound at sigma 0.5 ms: WWV's floor less 3 x 0.5.
+EARLIEST = FLOORS["WWV"] - 1.5
+# The rule binds only this far before it: fusion's calibration guard
+# measures and exposes ruler offsets up to MAX_CALIBRATION_OFFSET_MS.
+BOUND = EARLIEST - GUARD_MS
 
 
 # ---------------------------------------------------------------------
@@ -72,15 +78,19 @@ def test_arrival_windows_still_refuses_overlap_unchanged():
     assert w == build_windows(DELAYS, reference_sigma_ms=0.5, floors_ms=FLOORS)
 
 
-def test_only_an_arrival_before_the_earliest_floor_is_impossible():
-    """Physics alone: before any station could arrive.  Later than every
-    window, or in a gap the model leaves, is the model's word, not physics."""
+def test_only_an_arrival_past_the_guard_before_the_earliest_floor_is_impossible():
+    """Before any station could arrive, by more than a ruler fault fusion
+    exposes.  Later than every window, or in a gap the model leaves, is the
+    model's word, not physics."""
     from hf_timestd.core.station_arrival_gate import geometrically_impossible
     w = _windows()
     lo = min(x.min_ms for x in w.values())
     hi = max(x.scatter_max_ms for x in w.values())
-    arrivals = {"before": lo - 0.01, "edge": lo + 0.01, "after": hi + 30.0}
-    assert geometrically_impossible(arrivals, w) == {"before"}
+    arrivals = {"past_guard": lo - GUARD_MS - 0.01,
+                "inside_guard": lo - GUARD_MS + 0.01,
+                "just_before_floor": lo - 0.01,
+                "after": hi + 30.0}
+    assert geometrically_impossible(arrivals, w) == {"past_guard"}
 
 
 def test_an_arrival_in_a_gap_between_windows_is_possible():
@@ -272,12 +282,25 @@ def test_an_arrival_between_wwv_and_wwvh_is_kept(engine, monkeypatch):
     assert _stations(_run(engine, T_BPM_ON)) == ["WWV", "WWVH"]
 
 
-def test_just_inside_the_earliest_lower_bound_is_kept(engine, monkeypatch):
-    # WWV floor 3.73 less 3 x 0.5 ms slack = 2.23 ms; 2.30 ms is inside.
-    _feed(engine, monkeypatch, {"WWV": 2.30 - DELAYS["WWV"]})
+def test_just_inside_the_bound_is_kept(engine, monkeypatch):
+    # WWV floor 3.73 less 3 x 0.5 ms slack = 2.23 ms, less the 80 ms guard
+    # = -77.77 ms; -77.70 ms is inside.
+    _feed(engine, monkeypatch, {"WWV": BOUND + 0.07 - DELAYS["WWV"]})
     assert _stations(_run(engine, T_BPM_ON)) == ["WWV"]
 
 
-def test_just_before_the_earliest_lower_bound_is_rejected(engine, monkeypatch):
-    _feed(engine, monkeypatch, {"WWV": 2.15 - DELAYS["WWV"]})
+def test_just_past_the_bound_is_rejected(engine, monkeypatch):
+    _feed(engine, monkeypatch, {"WWV": BOUND - 0.08 - DELAYS["WWV"]})
+    assert _stations(_run(engine, T_BPM_ON)) == []
+
+
+def test_a_ruler_fault_inside_the_guard_reaches_fusion(engine, monkeypatch):
+    """40 ms before the earliest floor: a ruler running early looks like
+    this, and fusion's guard is what exposes it -- so the row must reach it."""
+    _feed(engine, monkeypatch, {"WWV": EARLIEST - 40.0 - DELAYS["WWV"]})
+    assert _stations(_run(engine, T_BPM_ON)) == ["WWV"]
+
+
+def test_beyond_the_guard_is_rejected(engine, monkeypatch):
+    _feed(engine, monkeypatch, {"WWV": EARLIEST - 85.0 - DELAYS["WWV"]})
     assert _stations(_run(engine, T_BPM_ON)) == []

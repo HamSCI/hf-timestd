@@ -324,12 +324,20 @@ def geometrically_impossible(
     arrivals: Mapping[Hashable, float],
     windows: Dict[str, StationWindow],
 ) -> Set[Hashable]:
-    """Keys of the arrivals EARLIER than every window's lower bound.
+    """Keys of the arrivals too EARLY for any station or ruler fault.
 
     Physics alone, nothing the model adds.  Each window's lower bound is
     its station's free-space floor less the ruler's own slack: nothing
     accelerates a tick, so an arrival before the earliest of them came
-    before any station's signal could arrive by any mechanism.
+    before any station's signal could arrive by any mechanism -- UNLESS
+    the ruler itself is wrong.  A ruler running early moves real arrivals
+    before the floor, and that is a fault the timing system exists to
+    EXPOSE: fusion's calibration guard measures offsets up to
+    ``MAX_CALIBRATION_OFFSET_MS`` and refuses beyond.  So a row inside
+    that range must reach fusion, where the guard exposes it; only an
+    arrival earlier than the earliest lower bound LESS that limit is
+    rejected.  The noise this exists for sat at -177..-430 ms on B4 and
+    AC1SN, far past it.
 
     Everything else is kept: inside a window, in a gap between windows,
     or later than every window.  Late edges and gaps are the MODEL's
@@ -345,15 +353,17 @@ def geometrically_impossible(
     """
     if not windows:
         return set()
+    from .wwv_constants import MAX_CALIBRATION_OFFSET_MS
     earliest = min(float(w.min_ms) for w in windows.values())
     if not math.isfinite(earliest):
         return set()
+    bound = earliest - float(MAX_CALIBRATION_OFFSET_MS)
     out = set()
     for key, a in arrivals.items():
         try:
             a = float(a)
         except (TypeError, ValueError):
             continue
-        if math.isfinite(a) and a < earliest:
+        if math.isfinite(a) and a < bound:
             out.add(key)
     return out
