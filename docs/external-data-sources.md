@@ -95,8 +95,9 @@ venv's owner (`timestd`). A clean run lets the file in. A crash or an error keep
 the old file, and the journal says so; PHaRLAP's copy updates either way. The
 updater tests the binary rather than a version number because a reinstall leaves
 the old, built driver in place: the build happens on first use, outside the
-wheel. Delete `iri2020_driver` and `build/` in the package after an upgrade, and
-the next IRI call rebuilds it (cmake and gfortran). `IRI_DAT_DIRS` still refuses
+wheel. `install.sh` therefore runs `scripts/ensure-iri2020-driver.sh` after `uv sync`:
+it rebuilds the driver (cmake and gfortran) whenever the installed source no
+longer matches the stamp beside it. `IRI_DAT_DIRS` still refuses
 any package path; `tests/test_update_iri_indices.py` covers both routes.
 
 ### GIRO / DIDBase — `core/iono_data_service.py`

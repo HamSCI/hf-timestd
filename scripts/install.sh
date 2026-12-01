@@ -162,7 +162,8 @@ APT_PACKAGES=(
     rsync avahi-utils hdf5-tools
     # Build toolchain for pyLAP (C extension) against PHaRLAP 4.7.4's
     # gfortran-compiled static libs — see Phase 4b / EXTERNAL_PREREQUISITES.md.
-    build-essential gfortran
+    # cmake + gfortran also build the iri2020 package's Fortran driver (Phase 4).
+    build-essential gfortran cmake
 )
 MISSING_APT=()
 for pkg in "${APT_PACKAGES[@]}"; do
@@ -615,6 +616,14 @@ print(f"[INFO]  editable siblings OK: {', '.join(sorted(sources))}")
 PYEOF
 
 log_info "Python: OK (hf-timestd $INSTALLED_VER)"
+
+# The iri2020 package builds its Fortran driver on first use, outside the wheel, so `uv sync`
+# replacing the package keeps the OLD driver beside the new source.  Rebuild it, as the venv's
+# owner, whenever the installed source no longer matches the driver's stamp.  A failed build
+# leaves no driver and IRI falls back to its parametric tier; it never fails the install.
+TIMESTD_VENV="$VENV_DIR" IRI_BUILD_USER="$INSTALL_USER" \
+    bash "$PROJECT_DIR/scripts/ensure-iri2020-driver.sh" \
+    || log_warn "iri2020 driver not current — IRI uses its parametric tier until it builds"
 
 
 # ════════════════════════════════════════════════════════════════════

@@ -93,7 +93,8 @@ optionally subscribe to via §18.
   space-physics package (`mijahauan/iri2020`, branch `ig-rz-1200`: IG12/Rz12
   arrays hold 1200 months, not 806). **It compiles Fortran on first use, so it
   needs `cmake` and `gfortran`** (plus `build-essential`). A reinstall keeps the
-  old built driver; delete `iri2020_driver` and `build/` in the package to rebuild. Without a Fortran compiler the build fails and
+  old built driver, so `install.sh` runs `scripts/ensure-iri2020-driver.sh`, which
+  rebuilds it whenever the installed source no longer matches the driver's stamp. Without a Fortran compiler the build fails and
   `IonosphericModel` silently falls back to its internal **parametric** tier
   (`tier=parametric`, not `iri`) — degraded ionosphere with no hard error.
   Resolution (2026-06-13): `gfortran` + `build-essential` are now declared apt
