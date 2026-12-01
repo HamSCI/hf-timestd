@@ -19,6 +19,7 @@ import json
 import logging
 import tempfile
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -65,6 +66,11 @@ def _refusal_lines(caplog):
     return [r for r in caplog.records
             if r.name == FUSION_LOGGER
             and "HW CALIBRATION SANITY FAILURE" in r.getMessage()]
+
+
+def _refused(fusion):
+    return {k for k, v in fusion.calibration_refusals().items()
+            if v["state"] == "refused"}
 
 
 def _feed(fusion, d_clock, cycles):
@@ -115,7 +121,7 @@ def test_refusal_logs_once_when_it_clears(fusion, caplog):
                if "cleared" in r.getMessage()]
     assert len(cleared) == 1
     assert cleared[0].levelno == logging.WARNING
-    assert KEY not in fusion.calibration_refusals()
+    assert KEY not in _refused(fusion)
     assert abs(fusion.calibration[KEY].hardware_offset_ms) <= 80.0
 
 
@@ -141,7 +147,7 @@ def test_refused_broadcast_does_not_vote(fusion):
     """Two rows skip the MAD pass, so before this fix the refused,
     uncalibrated WWVH 2.5 row pulled the fused D_clock toward -250 ms."""
     _feed(fusion, -250.0, 10)
-    assert KEY in fusion.calibration_refusals()
+    assert KEY in _refused(fusion)
     rows = [_m("WWV", 10.0, 2.0), _m("WWVH", 2.5, -250.0)]
     fusion._read_latest_measurements = lambda *a, **k: list(rows)
     result = fusion.fuse(skip_write=True)
@@ -176,3 +182,149 @@ def test_status_file_publishes_refusals(fusion):
         writer.update(result=None, chrony_fed=False, skip_reasons=[])
         assert json.loads(path.read_text())["calibration_refusals"] == {}
     assert "calibration_refusals" in fusion.get_status()
+
+
+# ── Review round 1: the guard judges the target and can repair itself ──
+
+def _store(fusion, offset_ms, converged=True):
+    fusion.calibration[KEY] = BroadcastCalibration(
+        station="WWVH", frequency_mhz=2.5, offset_ms=offset_ms,
+        uncertainty_ms=1.0, n_samples=10477,
+        last_updated=datetime.now(timezone.utc).isoformat(),
+        hardware_offset_ms=offset_ms, hardware_converged=converged,
+    )
+
+
+def _votes_wwvh25(fusion):
+    rows = [_m("WWV", 10.0, 2.0), _m("WWV", 15.0, 2.1),
+            _m("WWVH", 2.5, 2.05)]
+    fusion._read_latest_measurements = lambda *a, **k: list(rows)
+    result = fusion.fuse(skip_write=True)
+    return result is not None and result.n_broadcasts == 3
+
+
+def test_reviewer_stuck_sequence_ends_voting_again(fusion):
+    """stuck.py: stored +77.3, a restart (unconverged), 12 updates at
+    -250 ms, then converged; then clean rows at 0 ms."""
+    _store(fusion, 77.3)
+    fusion.calibration_update_count = 1000
+    fusion.kalman_converged = False
+    _feed(fusion, -250.0, 12)
+    assert fusion.calibration[KEY].hardware_offset_ms == pytest.approx(77.3)
+    fusion.kalman_converged = True
+    _feed(fusion, -250.0, 12)
+    assert KEY in _refused(fusion)
+    _feed(fusion, 0.0, 500)
+    assert KEY not in _refused(fusion)
+    assert fusion.calibration_refusals()[KEY]["state"] == "repairing"
+    assert abs(fusion.calibration[KEY].hardware_offset_ms) < 5.0
+    assert _votes_wwvh25(fusion)
+    # Its row survived the outlier pass: repair is over.
+    assert KEY not in fusion.calibration_refusals()
+
+
+@pytest.mark.parametrize("stored", [None, 77.3])
+def test_no_outward_walk_in_the_unconverged_window(fusion, stored):
+    """Before: the limit tripled to 240 ms while unconverged, and two
+    passes a cycle walked a stored 77.3 to 117.3 in 12 updates."""
+    if stored is not None:
+        _store(fusion, stored)
+        fusion.calibration_update_count = 1000
+    fusion.kalman_converged = False
+    for _ in range(12):
+        _feed(fusion, -150.0, 2)         # L1 and L2 passes
+    cal = fusion.calibration.get(KEY)
+    if stored is None:
+        assert cal is None
+    else:
+        assert cal.hardware_offset_ms == pytest.approx(stored)
+    assert fusion.calibration_refusals()[KEY]["target_ms"] == \
+        pytest.approx(150.0)
+
+
+def test_load_past_the_limit_starts_refused_and_repairs(caplog):
+    caplog.set_level(logging.DEBUG, logger=FUSION_LOGGER)
+    with tempfile.TemporaryDirectory() as td:
+        first = MultiBroadcastFusion(data_root=Path(td))
+        _store(first, 117.3)
+        first.calibration["WWV_10.00"] = BroadcastCalibration(
+            station="WWV", frequency_mhz=10.0, offset_ms=1.0,
+            uncertainty_ms=1.0, n_samples=100,
+            last_updated=datetime.now(timezone.utc).isoformat(),
+            hardware_offset_ms=1.0, hardware_converged=True)
+        first._save_calibration()
+
+        fu = MultiBroadcastFusion(data_root=Path(td))
+        fu.kalman_converged = True
+        # Kept, not corrected; refused and exposed.
+        assert fu.calibration[KEY].hardware_offset_ms == pytest.approx(117.3)
+        state = fu.calibration_refusals()[KEY]
+        assert state["stored_offset_ms"] == pytest.approx(117.3)
+        assert state["target_ms"] is None
+        assert state["votes"] is False
+        assert len(_refusal_lines(caplog)) == 1
+        # Clean data repair it at the fast rate and the vote returns.
+        _feed(fu, 0.0, 40)
+        assert KEY not in _refused(fu)
+        assert fu.calibration[KEY].hardware_offset_ms <= 80.0
+
+
+def test_half_noise_mix_still_calibrates(fusion):
+    """Refused rows skip the MAD pass; the limit-wide filter about the
+    voting median keeps the clean half so the refusal can clear."""
+    _feed(fusion, -250.0, 10)
+    assert KEY in _refused(fusion)
+    rows = [_m("WWV", 10.0, 2.0), _m("WWV", 15.0, 2.1),
+            _m("WWVH", 2.5, -18.0), _m("WWVH", 2.5, -250.0)]
+    fusion._read_latest_measurements = lambda *a, **k: list(rows)
+    for _ in range(40):
+        fusion.fuse(skip_write=True)
+    assert fusion.calibration[KEY].hardware_offset_ms == pytest.approx(
+        18.0, abs=5.0)
+    # The clean row now passes the outlier filter: voting, repaired.
+    assert KEY not in fusion.calibration_refusals()
+
+
+def test_exclusion_can_leave_a_single_station(fusion):
+    """WWV + WWVH only: refusing WWVH leaves one station, so fusion runs
+    single-station and stays unconverged."""
+    _feed(fusion, -250.0, 10)
+    rows = [_m("WWV", 10.0, 2.0), _m("WWV", 15.0, 2.1),
+            _m("WWVH", 2.5, -250.0)]
+    fusion.kalman_converged = False
+    fusion._read_latest_measurements = lambda *a, **k: list(rows)
+    result = fusion.fuse(skip_write=True)
+    assert result.single_station_mode is True
+    assert result.n_stations == 1
+    assert fusion.kalman_converged is False
+
+
+def test_target_move_logs_even_when_the_candidate_holds(fusion, caplog):
+    _store(fusion, 77.3)
+    fusion.calibration_update_count = 1000
+    caplog.set_level(logging.DEBUG, logger=FUSION_LOGGER)
+    _feed(fusion, -250.0, 40)
+    assert len(_refusal_lines(caplog)) == 1
+    _feed(fusion, -290.0, 40)            # candidate stays +82.3
+    assert fusion.calibration_refusals()[KEY]["candidate_ms"] == \
+        pytest.approx(82.3)
+    assert len(_refusal_lines(caplog)) >= 2
+
+
+def test_hysteresis_no_flip_at_the_edge(fusion, caplog):
+    caplog.set_level(logging.DEBUG, logger=FUSION_LOGGER)
+    _feed(fusion, -82.0, 35)
+    assert KEY in _refused(fusion)
+    # 78 ms is inside the limit but not inside limit - margin: stays.
+    _feed(fusion, -78.0, 35)
+    assert KEY in _refused(fusion)
+    assert not [r for r in _refusal_lines(caplog)
+                if "cleared" in r.getMessage()]
+    _feed(fusion, -70.0, 35)
+    assert KEY not in _refused(fusion)
+
+
+def test_never_refused_target_at_78_stores(fusion):
+    _feed(fusion, -78.0, 10)
+    assert KEY not in _refused(fusion)
+    assert fusion.calibration[KEY].hardware_offset_ms == pytest.approx(78.0)
