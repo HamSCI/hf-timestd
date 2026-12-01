@@ -2793,6 +2793,9 @@ class MultiBroadcastFusion:
         )
         entry = self._calibration_refusals.get(broadcast_key)
         if entry is None:
+            # Refused again while repairing: the refusal replaces the
+            # repair, so the status file shows the new target and counts.
+            self._calibration_repairing.pop(broadcast_key, None)
             self._calibration_refusals[broadcast_key] = {
                 'candidate_ms': candidate_ms,
                 'logged_candidate_ms': candidate_ms,
@@ -2929,6 +2932,8 @@ class MultiBroadcastFusion:
                 'votes': False,
             }
         for key, e in sorted(self._calibration_repairing.items()):
+            if key in out:      # a refusal always wins over a repair
+                continue
             out[key] = {
                 'stored_offset_ms': round(e['stored_offset_ms'], 3),
                 'target_ms': round(e['target_ms'], 3),
@@ -4629,14 +4634,22 @@ CALIBRATION_REFUSAL_LOG_CHANGE_MS = 10.0
 CALIBRATION_REFUSAL_CLEAR_MARGIN_MS = 5.0
 
 # Repair (after a refusal clears) ends once this many rows have been
-# admitted since the clear -- the 30-row window the target is drawn from,
-# so no pre-clear noise row remains in it -- and the stored offset sits
-# within CALIBRATION_REPAIRED_MS of that target.  3 ms: near the target a
-# fast step moves 0.15 of the gap, so the gap shrinks geometrically and a
-# 5 ms step cannot overshoot a 3 ms bound by more than the bound; and
-# clean rows scatter a few ms (B4 WWVH tick sigma 2-5 ms), so the 30-row
-# mean carries about 1 ms of noise, and 3 ms sits about three of those
-# above it without asking for a precision the target does not have.
+# appended to the history since the clear -- the 30-row window the target
+# is drawn from, so no pre-clear noise row remains in it -- and the stored
+# offset sits within CALIBRATION_REPAIRED_MS of that target.
+#
+# These are APPENDS, not detections.  The L1 and L2 passes both append,
+# and the 30-minute lookback re-reads the same L1 rows cycle after cycle,
+# so 30 appends is about 15 cycles and may hold only 2-3 distinct
+# detections.  The target's noise is therefore that of a 2-3 row mean,
+# not 30: with clean rows scattering a few ms it is a few ms, and at low
+# SNR it is much more (a simulation at 40 ms per-row sigma ended repair
+# 11.7 ms off its true offset and then voted, inside the MAD window).
+# 3 ms rests on the step, not on averaging: near the target a fast step
+# moves 0.15 of the gap, so a 5 ms step cannot jump the bound.  It does
+# not certify the target; a noisy broadcast leaves repair with a noisy
+# calibration, and the MAD pass and per-broadcast weights are what judge
+# its votes after that.
 CALIBRATION_HISTORY_ROWS = 30
 CALIBRATION_REPAIRED_MS = 3.0
 

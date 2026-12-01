@@ -381,3 +381,31 @@ def test_common_mode_fault_goes_dark_and_recovers(fusion):
     assert results[-1] is not None
     assert fusion.calibration_refusals() == {}
     assert results[-1].n_broadcasts == 4
+
+
+def test_refused_again_while_repairing_shows_the_refusal(fusion):
+    """Review round 3: a refusal during repair must reach the status
+    file, with its live target and counts, not the stale repair."""
+    _feed(fusion, -250.0, 30)
+    n = 0
+    while KEY not in fusion._calibration_repairing and n < 100:
+        _feed(fusion, 0.0, 1)
+        n += 1
+    assert KEY in fusion._calibration_repairing
+    _feed(fusion, -250.0, 30)
+    assert KEY in fusion._calibration_refusals
+    assert KEY not in fusion._calibration_repairing
+    state = fusion.calibration_refusals()[KEY]
+    assert state["state"] == "refused"
+    assert state["votes"] is False
+    assert state["target_ms"] > 80.0
+    assert state["refusals"] >= 2
+
+
+def test_refusal_wins_in_the_published_state(fusion):
+    """Second guard: if both dicts ever hold a key, refused is shown."""
+    _feed(fusion, -250.0, 10)
+    fusion._calibration_repairing[KEY] = {
+        'stored_offset_ms': 0.0, 'target_ms': 0.0, 'since_monotonic': 0.0,
+        'rows': 0, 'measurements_excluded': 0}
+    assert fusion.calibration_refusals()[KEY]["state"] == "refused"
