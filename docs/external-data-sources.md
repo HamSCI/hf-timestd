@@ -75,15 +75,29 @@ keeps its credential: `hf-timestd data adopt-netrc` copies
 (daily F10.7 and Ap) and `ig_rz.dat` (monthly IG12 and Rz12) from the eCHAIM
 mirror, with irimodel.org as fallback. It rejects short files, files without a
 digit on the last line, and an `apf107.dat` older than `IRI_MAX_AGE_DAYS`
-(10). The unit runs as root and writes only PHaRLAP's directory,
-`/opt/pharlap_4.7.4/dat/iri2020`, by a rename beside each target.
+(10). The unit runs as root and writes PHaRLAP's directory,
+`/opt/pharlap_4.7.4/dat/iri2020`, and the `iri2020` package's data directory,
+by a rename beside each target.
 
-**The updater never writes the `iri2020` Python package's data directory**
-(`site-packages/iri2020/data/`). That package's Fortran driver segfaults on
-current index files. On 2026-11-13 an updater wrote them there and broke IRI
-fleet-wide: thousands of SIGSEGVs an hour in `timestd-l2-calibration`. The
-package keeps its own copy, which ends 2023-06-29. `tests/test_update_iri_indices.py`
-fails if the script names a package path.
+**The `iri2020` package copy takes a file only after its own driver runs on it.**
+hf-timestd's IRI reads the data directory inside the `iri2020` package in its
+venv (`venv/lib/python3.11/site-packages/iri2020/data/`). Upstream iri2020
+(space-physics, 8b6ab9e) sizes its IG12/Rz12 arrays for 806 months. The current
+`ig_rz.dat` carries 854, and that driver dies with SIGSEGV on it. On 2026-11-13
+an updater wrote current files there and broke IRI fleet-wide: thousands of
+SIGSEGVs an hour in `timestd-l2-calibration`. hf-timestd now pins a patched
+iri2020 (`mijahauan/iri2020`, branch `ig-rz-1200`) that holds 1200 months and
+stops with a message on a longer file.
+
+Before a file replaces the package's copy, the updater runs the package's built
+`iri2020_driver` once on it, for today's date, in a scratch directory, as the
+venv's owner (`timestd`). A clean run lets the file in. A crash or an error keeps
+the old file, and the journal says so; PHaRLAP's copy updates either way. The
+updater tests the binary rather than a version number because a reinstall leaves
+the old, built driver in place: the build happens on first use, outside the
+wheel. Delete `iri2020_driver` and `build/` in the package after an upgrade, and
+the next IRI call rebuilds it (cmake and gfortran). `IRI_DAT_DIRS` still refuses
+any package path; `tests/test_update_iri_indices.py` covers both routes.
 
 ### GIRO / DIDBase — `core/iono_data_service.py`
 - **Station list**: parsed from the `DIDBFastStationList` HTML page (URSI

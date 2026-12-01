@@ -32,7 +32,7 @@ dependencies = [
     "hs-uploader>=0.1.0",  # shared outbound-upload library; GRAPE→PSWS goes through hs_uploader's PswsDatasetSftp transport (editable sibling, see [tool.uv.sources])
     "pandas>=2.0.0",
     "matplotlib>=3.7.0",
-    "iri2020 @ git+https://github.com/space-physics/iri2020.git@8b6ab9ea3e30fd0c0ed46f556d5d0854c53b20ee",
+    "iri2020 @ git+https://github.com/mijahauan/iri2020.git@4901b7fea759acd85c710debe5207095f406977f",
     "zstandard>=0.22.0",
     "sysv_ipc>=1.1.0",
     "systemd-python>=235",

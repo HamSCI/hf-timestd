@@ -9,7 +9,8 @@ StartLimitBurst=3
 [Service]
 Type=oneshot
 
-# Must run as root: /opt/pharlap_4.7.4/dat/iri2020 is root-owned
+# Must run as root: /opt/pharlap_4.7.4/dat/iri2020 is root-owned (the package copy is
+# written as its owner, timestd, through setpriv)
 User=root
 Group=root
 
@@ -21,16 +22,20 @@ ExecStart=/opt/git/sigmond/hf-timestd/scripts/update-iri-indices.sh
 Restart=on-failure
 RestartSec=600
 
-# Curl limits: CHAIN 60 + GFZ 180 + irimodel.org 60 s for apf107.dat, CHAIN 60 + irimodel.org 60 s for ig_rz.dat (420 s), plus slack.
-TimeoutStartSec=540
+# Curl limits: CHAIN 60 + GFZ 180 + irimodel.org 60 s for apf107.dat, CHAIN 60 + irimodel.org 60 s for ig_rz.dat (420 s),
+# plus 30 s per file for the iri2020 driver's test run (480 s), plus slack.
+TimeoutStartSec=600
 
 StandardOutput=journal
 StandardError=journal
 SyslogIdentifier=timestd-iri-update
 
-# Hardening: only need write access to PHaRLAP IRI data dir
+# Hardening: write access to PHaRLAP's IRI data dir and to the iri2020 package's data dir in
+# hf-timestd's venv (install.sh builds that venv with Python 3.11).  The script writes the
+# package copy as the venv's owner, and only after the package's driver has run on the file.
 ProtectSystem=strict
 ReadWritePaths=-/opt/pharlap_4.7.4/dat/iri2020
+ReadWritePaths=-/opt/git/sigmond/hf-timestd/venv/lib/python3.11/site-packages/iri2020/data
 ProtectHome=true
 PrivateTmp=true
 NoNewPrivileges=true

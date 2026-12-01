@@ -14,12 +14,14 @@
 # Files refreshed:
 #   apf107.dat   (daily F10.7 + Ap)
 #   ig_rz.dat    (monthly IG12 + Rz12)
-# in PHaRLAP's /opt/pharlap_4.7.4/dat/iri2020 where PHaRLAP is installed.
-# hf-timestd's IRI reads the iri2020 package's own copy, which still ends
-# 2023-06-29, and it can't take current files yet (see the discovery below).
+# in PHaRLAP's /opt/pharlap_4.7.4/dat/iri2020 where PHaRLAP is installed, and in the
+# iri2020 Python package's own data directory in hf-timestd's venv, which hf-timestd's IRI
+# reads.  The package copy gets a file only after the package's own driver has run on it
+# (see "The iri2020 package copy" below).
 #
-# IRI_DAT_DIRS (space-separated), IRI_SOURCES and IRI_GFZ_URL override discovery and the
-# download sources, for tests (file:// URLs work).
+# IRI_DAT_DIRS and IRI_PKG_DATA_DIRS (space-separated), IRI_SOURCES and IRI_GFZ_URL override
+# discovery and the download sources, for tests (file:// URLs work).  Root ignores
+# IRI_PKG_DATA_DIRS.
 #
 # Sources (in priority order):
 #   1. chain-new.chain-project.net (eCHAIM mirror — updated daily)
@@ -35,8 +37,17 @@
 # The two files fetch independently: one failing from every source does not stop the other,
 # and the script exits non-zero if either failed.
 #
-# Never copy the current ig_rz.dat into the iri2020 Python package: its Fortran reader holds
-# only 806 months, and the current file carries 854.  The package copy is refused above.
+# The iri2020 package copy.  Upstream iri2020 (space-physics, 8b6ab9e) sizes its IG12/Rz12
+# arrays for 806 months; the current ig_rz.dat carries 854, and that driver dies with SIGSEGV
+# on it.  Installed fleet-wide 2026-11-13 02:05Z, the current files crashed hf-timestd's L2
+# calibration thousands of times an hour and starved hamsci-physics; they were taken out at
+# 03:00Z.  The patched iri2020 (branch ig-rz-1200) holds 1200 months and refuses a longer file.
+# So before a file replaces the package's copy, the package's built driver runs once on it,
+# in a scratch directory, for today's date, as the directory's owner.  A driver that fails or
+# crashes keeps the package's old file; PHaRLAP's copy updates regardless.  The test runs the
+# binary rather than reading a version: a reinstall leaves the old, built iri2020_driver in
+# place (the build is not part of the wheel), so a new version can sit beside an old driver.
+# IRI_DAT_DIRS never names the package: it is refused there and reaches it only by this route.
 
 set -euo pipefail
 
@@ -47,6 +58,7 @@ FALLBACK="https://irimodel.org/indices"
 SOURCES=${IRI_SOURCES:-"$PRIMARY $FALLBACK"}
 GFZ_URL=${IRI_GFZ_URL:-"https://kp.gfz.de/app/files/Kp_ap_Ap_SN_F107_since_1932.txt"}
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+HF_TIMESTD_VENV=/opt/git/sigmond/hf-timestd/venv
 
 if [ -n "${IRI_DAT_DIRS:-}" ]; then
     # The override is for tests, but root loads it from coordination.env too, so refuse any
@@ -64,13 +76,19 @@ if [ -n "${IRI_DAT_DIRS:-}" ]; then
 else
     DAT_DIRS=()
     [ -d /opt/pharlap_4.7.4/dat/iri2020 ] && DAT_DIRS+=(/opt/pharlap_4.7.4/dat/iri2020)
-    # NOT the iri2020 Python package's copy (site-packages/iri2020/data): its Fortran driver
-    # segfaults on the current index files.  Installed fleet-wide 2026-11-13 02:05Z, it crashed
-    # hf-timestd's L2 calibration thousands of times an hour and starved hamsci-physics; restored
-    # to the package's own files at 03:00Z.  Refresh that copy only once its reader is understood.
 fi
-if [ ${#DAT_DIRS[@]} -eq 0 ]; then
-    echo "No IRI data directory found (no PHaRLAP); nothing to update."
+# The iri2020 package copies, each written only after its driver passes the test in
+# install_pkg.  Discovery looks only in hf-timestd's venv, and only when IRI_DAT_DIRS is unset.
+PKG_DIRS=()
+if [ -n "${IRI_PKG_DATA_DIRS:-}" ] && [ "$(id -u)" -ne 0 ]; then
+    read -r -a PKG_DIRS <<<"$IRI_PKG_DATA_DIRS"
+elif [ -z "${IRI_DAT_DIRS:-}" ]; then
+    for d in "$HF_TIMESTD_VENV"/lib/python3*/site-packages/iri2020/data; do
+        [ -d "$d" ] && PKG_DIRS+=("$d")
+    done
+fi
+if [ ${#DAT_DIRS[@]} -eq 0 ] && [ ${#PKG_DIRS[@]} -eq 0 ]; then
+    echo "No IRI data directory found (no PHaRLAP, no iri2020 package); nothing to update."
     exit 0
 fi
 WORK=$(mktemp -d)
@@ -207,6 +225,54 @@ install_file() {
             echo "  FAILED to install $real/$fname"
         fi
     done
+    for d in "${PKG_DIRS[@]}"; do
+        install_pkg "$fname" "$tmp" "$d"
+    done
+}
+
+# install_pkg FNAME TMP DIR: replace DIR/FNAME (an iri2020 package's data directory) with TMP,
+# but only if the package's built driver runs cleanly with TMP in its place.  Both the test and
+# the write run as the directory's owner (the venv belongs to timestd), never as root.  A file
+# that does not pass is kept out, and that is not a failure of this run.
+install_pkg() {
+    local fname="$1" tmp="$2" d="$3" real pkg drv uid gid probe f rc as=()
+    if [ -L "$d" ] || ! real=$(realpath -e -- "$d" 2>/dev/null) || [ ! -d "$real" ]; then
+        echo "  skipped $d (not a plain directory)"; return 0
+    fi
+    pkg=$(dirname -- "$real")
+    drv="$pkg/iri2020_driver"
+    if [ -L "$drv" ] || [ ! -f "$drv" ] || [ ! -x "$drv" ]; then
+        echo "  kept $real/$fname (no built iri2020_driver to test it with)"; return 0
+    fi
+    # Only the owner may change the driver or the files it reads; it runs as that owner.
+    if [ -n "$(find "$pkg" "$real" "$drv" -maxdepth 0 -perm /022)" ]; then
+        echo "  skipped $real (the package is writable by someone other than its owner)"; return 0
+    fi
+    uid=$(stat -c %u -- "$real"); gid=$(stat -c %g -- "$real")
+    if [ "$(id -u)" -eq 0 ] && [ "$uid" -ne 0 ]; then
+        as=(setpriv --reuid="$uid" --regid="$gid" --clear-groups)
+    fi
+    probe=$(mktemp -d "$WORK/probe.XXXXXX")
+    chmod 0755 "$probe"
+    for f in "$real"/*; do
+        ln -s -- "$f" "$probe/"
+    done
+    rm -f -- "$probe/$fname"
+    install -m 0644 "$tmp" "$probe/$fname"
+    rc=0
+    (cd "$probe" && timeout 30 "${as[@]}" "$drv" $(date -u '+%Y %-m %-d') 12 0 0 40 -100 100 300 100) \
+        >"$probe.out" 2>&1 || rc=$?
+    if [ "$rc" -ne 0 ] || [ ! -s "$probe.out" ]; then
+        echo "  kept $real/$fname: the installed iri2020 driver fails on the new file (exit $rc)"
+        tail -n 3 "$probe.out" | sed 's/^/    /'
+        return 0
+    fi
+    if "${as[@]}" sh -c 'cd -P -- "$1" && [ "$(pwd -P)" = "$1" ] && n=$(mktemp "./.$2.XXXXXX") && install -m 0644 "$3" "$n" && mv -T "$n" "./$2"' \
+            _ "$real" "$fname" "$tmp"; then
+        echo "  installed $real/$fname (its driver ran cleanly on it)"
+    else
+        echo "  FAILED to install $real/$fname"
+    fi
 }
 
 fetch_file() {
@@ -238,7 +304,7 @@ fetch_file() {
     return 1
 }
 
-echo "Updating IRI-2020 indices in: ${DAT_DIRS[*]}"
+echo "Updating IRI-2020 indices in: ${DAT_DIRS[*]} ${PKG_DIRS[*]} (package copies after a driver test)"
 rc=0
 fetch_file apf107.dat || rc=1
 fetch_file ig_rz.dat || rc=1

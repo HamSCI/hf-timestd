@@ -1045,7 +1045,7 @@ requires-dist = [
     { name = "flake8", marker = "extra == 'dev'", specifier = ">=6.0.0" },
     { name = "hamsci-dsp", editable = "../hamsci-dsp" },
     { name = "hs-uploader", editable = "../hs-uploader" },
-    { name = "iri2020", git = "https://github.com/space-physics/iri2020.git?rev=8b6ab9ea3e30fd0c0ed46f556d5d0854c53b20ee" },
+    { name = "iri2020", git = "https://github.com/mijahauan/iri2020.git?rev=4901b7fea759acd85c710debe5207095f406977f" },
     { name = "ka9q-python", editable = "../ka9q-python" },
     { name = "lz4", marker = "extra == 'lz4'", specifier = ">=4.0.0" },
     { name = "matplotlib", specifier = ">=3.7.0" },
@@ -1127,7 +1127,7 @@ wheels = [
 [[package]]
 name = "iri2020"
 version = "1.0.0"
-source = { git = "https://github.com/space-physics/iri2020.git?rev=8b6ab9ea3e30fd0c0ed46f556d5d0854c53b20ee#8b6ab9ea3e30fd0c0ed46f556d5d0854c53b20ee" }
+source = { git = "https://github.com/mijahauan/iri2020.git?rev=4901b7fea759acd85c710debe5207095f406977f#4901b7fea759acd85c710debe5207095f406977f" }
 dependencies = [
     { name = "numpy", version = "2.2.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
     { name = "numpy", version = "2.4.4", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },

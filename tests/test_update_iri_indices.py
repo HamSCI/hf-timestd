@@ -130,34 +130,125 @@ ASSIGNMENTS = {
 }
 
 
-def test_the_updater_never_targets_the_iri2020_package_copy():
-    # 2026-11-13: an updater wrote current index files into site-packages/iri2020/data; that
-    # package's Fortran driver segfaults on them, and IRI broke fleet-wide.  Only PHaRLAP's copy
-    # may be refreshed.  Every executable mention of iri2020 is PHaRLAP's path, except the one
-    # refusal pattern; no executable line names site-packages (again except that pattern);
-    # and DAT_DIRS is assigned only in the known forms.
+PKG_GLOB = 'for d in "$HF_TIMESTD_VENV"/lib/python3*/site-packages/iri2020/data; do'
+
+
+def test_dat_dirs_never_name_the_iri2020_package_copy():
+    # 2026-11-13: an updater wrote current index files straight into site-packages/iri2020/data;
+    # the unpatched driver segfaults on them, and IRI broke fleet-wide.  DAT_DIRS (written without
+    # a driver test) still holds only PHaRLAP's directory or a filtered override.  The package
+    # copy is reached only through PKG_DIRS and install_pkg.  Every executable mention of
+    # iri2020 or site-packages is PHaRLAP's path, the refusal pattern, or the venv discovery.
     import re
     code = [ln.strip() for ln in _code_lines()]
     for ln in code:
-        if ln == REFUSAL_PATTERN:
+        if ln in (REFUSAL_PATTERN, PKG_GLOB):
             continue
-        rest = ln.replace(PHARLAP, "")
-        assert "iri2020" not in rest, ln
+        rest = ln.replace(PHARLAP, "").replace("iri2020_driver", "")
+        assert ln.startswith("echo ") or "iri2020" not in rest, ln
         assert "site-packages" not in ln and "dist-packages" not in ln, ln
     assigned = {ln for ln in code if re.search(r"DAT_DIRS\s*(\+?=|\))|-a\s+DAT_DIRS", ln)}
     assert assigned <= ASSIGNMENTS, assigned - ASSIGNMENTS
     assert "DAT_DIRS+=(%s)" % PHARLAP in "\n".join(code)
 
 
-def test_a_discovery_run_writes_nowhere_under_an_iri2020_package_path(tmp_path):
-    # Trace a real discovery run (IRI_DAT_DIRS unset) and require that no path under
-    # site-packages or iri2020/data appears in any command it executes.
-    r = subprocess.run(["bash", "-x", str(SCRIPT)], capture_output=True, text=True,
-                       env={k: v for k, v in dict(os.environ, IRI_SOURCES="file:///nonexistent",
-                                                 IRI_GFZ_URL="file:///nonexistent").items()
-                            if k != "IRI_DAT_DIRS"})
-    trace = r.stdout + r.stderr
-    assert "site-packages" not in trace and "iri2020/data" not in trace
+def test_root_ignores_the_package_override():
+    # Root loads coordination.env, so IRI_PKG_DATA_DIRS must not steer root's run.
+    line = [ln for ln in _code_lines() if "IRI_PKG_DATA_DIRS" in ln and ln.strip().startswith("if")]
+    assert line == ['if [ -n "${IRI_PKG_DATA_DIRS:-}" ] && [ "$(id -u)" -ne 0 ]; then'], line
+
+
+# --- the iri2020 package copy: written only when its own driver runs cleanly on the file -------
+
+# A stand-in for iri2020_driver: it insists on 11 arguments and on the package's other data files
+# beside the index files in its working directory, and "segfaults" on an ig_rz.dat marked CRASH.
+FAKE_DRIVER = """#!/bin/bash
+[ $# -eq 11 ] || exit 2
+[ -f ccir11.asc ] && [ -f apf107.dat ] && [ -f ig_rz.dat ] || exit 3
+grep -q CRASH ig_rz.dat && kill -SEGV $$
+echo "  100.0 1.0e11"
+"""
+
+
+def _package(tmp_path, driver=FAKE_DRIVER):
+    pkg = tmp_path / "venv" / "lib" / "python3.11" / "site-packages" / "iri2020"
+    pkg.mkdir(parents=True)
+    data = _stale(pkg / "data")
+    (data / "ccir11.asc").write_text("coefficients\n")
+    pkg.chmod(0o755)                       # whatever the umask: only the owner may write
+    data.chmod(0o755)
+    if driver is not None:
+        drv = pkg / "iri2020_driver"
+        drv.write_text(driver)
+        drv.chmod(0o755)
+    return data
+
+
+def _run_pkg(tmp_path, sources, dirs, pkgs):
+    env = dict(os.environ, IRI_SOURCES=" ".join(f"file://{s}" for s in sources),
+               IRI_DAT_DIRS=" ".join(str(d) for d in dirs),
+               IRI_PKG_DATA_DIRS=" ".join(str(d) for d in pkgs),
+               IRI_GFZ_URL=f"file://{tmp_path / 'no-gfz.txt'}")
+    return subprocess.run(["bash", str(SCRIPT)], env=env, capture_output=True, text=True)
+
+
+def test_a_package_whose_driver_runs_cleanly_gets_the_current_files(tmp_path):
+    src = _source(tmp_path / "src", _today() + " fresh")
+    data = _package(tmp_path)
+    r = _run_pkg(tmp_path, [src], [], [data])
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert _last(data, "apf107.dat").endswith(" fresh")
+    assert _last(data, "ig_rz.dat") == "end 1"
+    assert r.stdout.count("its driver ran cleanly") == 2
+    for name in ("apf107.dat", "ig_rz.dat"):
+        assert oct((data / name).stat().st_mode & 0o777) == "0o644"
+    assert not list(data.glob(".*.??????"))
+    assert (data / "ccir11.asc").read_text() == "coefficients\n"
+
+
+def test_a_package_whose_driver_crashes_keeps_its_ig_rz_and_pharlap_still_updates(tmp_path):
+    # The unpatched driver (806 months) on the current 854-month file: SIGSEGV.
+    src = _source(tmp_path / "src", _today() + " fresh")
+    (src / "ig_rz.dat").write_text(_igrz().replace("end 1", "end 1 CRASH"))
+    data = _package(tmp_path)
+    pharlap = _stale(tmp_path / "pharlap")
+    r = _run_pkg(tmp_path, [src], [pharlap], [data])
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "driver fails on the new file (exit 139)" in r.stdout
+    assert _last(data, "ig_rz.dat") == "23  6 29 stale"
+    assert _last(data, "apf107.dat").endswith(" fresh")      # this pair still ran cleanly
+    assert _last(pharlap, "ig_rz.dat") == "end 1 CRASH"      # PHaRLAP's copy is not gated
+
+
+def test_a_package_without_a_built_driver_keeps_its_files(tmp_path):
+    src = _source(tmp_path / "src", _today() + " fresh")
+    data = _package(tmp_path, driver=None)
+    r = _run_pkg(tmp_path, [src], [], [data])
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "no built iri2020_driver" in r.stdout
+    for name in ("apf107.dat", "ig_rz.dat"):
+        assert (data / name).read_text() == "23  6 29 stale\n"
+
+
+def test_a_package_writable_by_others_is_skipped(tmp_path):
+    src = _source(tmp_path / "src", _today() + " fresh")
+    data = _package(tmp_path)
+    (data.parent / "iri2020_driver").chmod(0o777)
+    r = _run_pkg(tmp_path, [src], [], [data])
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "writable by someone other than its owner" in r.stdout
+    assert (data / "ig_rz.dat").read_text() == "23  6 29 stale\n"
+
+
+def test_a_symlinked_package_directory_is_skipped(tmp_path):
+    src = _source(tmp_path / "src", _today() + " fresh")
+    data = _package(tmp_path)
+    link = tmp_path / "pkg-link"
+    link.symlink_to(data)
+    r = _run_pkg(tmp_path, [src], [], [link])
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "skipped" in r.stdout
+    assert (data / "ig_rz.dat").read_text() == "23  6 29 stale\n"
 
 
 def test_an_override_naming_the_package_copy_is_refused(tmp_path):

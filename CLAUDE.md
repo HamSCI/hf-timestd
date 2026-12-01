@@ -89,9 +89,11 @@ optionally subscribe to via §18.
 
 - `h5py>=3.8.0,<3.16.0` — h5py 3.16 bundles HDF5 2.0.0 which breaks SWMR in long-running processes
 - `ka9q-python>=3.3` — RTP stream interface to ka9q-radio
-- `iri2020` (git pin in `pyproject.toml`) — IRI-2020 via the space-physics
-  package. **It compiles Fortran on first use, so it needs `gfortran`** (plus
-  `build-essential`). Without a Fortran compiler the build fails and
+- `iri2020` (git pin in `pyproject.toml`) — IRI-2020 via a patched fork of the
+  space-physics package (`mijahauan/iri2020`, branch `ig-rz-1200`: IG12/Rz12
+  arrays hold 1200 months, not 806). **It compiles Fortran on first use, so it
+  needs `cmake` and `gfortran`** (plus `build-essential`). A reinstall keeps the
+  old built driver; delete `iri2020_driver` and `build/` in the package to rebuild. Without a Fortran compiler the build fails and
   `IonosphericModel` silently falls back to its internal **parametric** tier
   (`tier=parametric`, not `iri`) — degraded ionosphere with no hard error.
   Resolution (2026-06-13): `gfortran` + `build-essential` are now declared apt

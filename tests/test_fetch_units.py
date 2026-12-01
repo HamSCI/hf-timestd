@@ -10,15 +10,17 @@ def test_ionex_unit_reads_hf_timestds_credential_and_script():
     assert "ExecStart=/opt/git/sigmond/hf-timestd/scripts/download_ionex_daily.sh" in u
     assert "User=timestd" in u and "hamsci-physics" not in u
 
-def test_iri_unit_runs_as_root_and_writes_only_pharlaps_directory():
+def test_iri_unit_runs_as_root_and_writes_only_the_two_iri_data_directories():
     u = _unit("timestd-iri-update.service")
     assert "User=root" in u and "ReadWritePaths=-/opt/pharlap_4.7.4/dat/iri2020" in u
     assert "ExecStart=/opt/git/sigmond/hf-timestd/scripts/update-iri-indices.sh" in u
-    # CHAIN 60 + GFZ 180 + irimodel.org 60 s for apf107.dat, CHAIN 60 + irimodel.org 60 s for ig_rz
-    assert "TimeoutStartSec=540" in u
-    # exactly PHaRLAP's directory: the venvs (and the iri2020 package copy) live under /opt/git/sigmond
-    assert [l for l in u.splitlines() if l.startswith("ReadWritePaths=")] == \
-        ["ReadWritePaths=-/opt/pharlap_4.7.4/dat/iri2020"]
+    # CHAIN 60 + GFZ 180 + irimodel.org 60 s for apf107.dat, CHAIN 60 + irimodel.org 60 s for
+    # ig_rz, plus a 30 s driver test per file
+    assert "TimeoutStartSec=600" in u
+    # PHaRLAP's directory and the iri2020 package's data directory, nothing else of the venv
+    assert [l for l in u.splitlines() if l.startswith("ReadWritePaths=")] == [
+        "ReadWritePaths=-/opt/pharlap_4.7.4/dat/iri2020",
+        "ReadWritePaths=-/opt/git/sigmond/hf-timestd/venv/lib/python3.11/site-packages/iri2020/data"]
 
 def test_timers_keep_their_schedules():
     assert "OnCalendar=*-*-* 03:00:00" in _unit("timestd-ionex-download.timer")
