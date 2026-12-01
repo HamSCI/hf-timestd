@@ -1082,8 +1082,17 @@ if [[ "$DO_RESTART" == "true" ]]; then
         # grape-daily moved to hamsci-physics (2026-08-24 split); its own
         # install starts them.
     fi
+    # uv sync may have put the iri2020 package's shipped index files (ending 2023) back; refresh
+    # them now, behind the updater's driver test, rather than at the next 04:30 timer run.
+    # --no-block: the fetch can take minutes and must not hold the install.
+    if systemctl cat timestd-iri-update.service >/dev/null 2>&1; then
+        systemctl start --no-block timestd-iri-update.service \
+            && log_info "IRI index refresh started (journalctl -u timestd-iri-update)" \
+            || log_warn "could not start timestd-iri-update.service — IRI indices refresh at the next timer run"
+    fi
 else
     log_step "Phase 7: Restart (skipped — --no-restart)"
+    log_info "  IRI indices not refreshed; run: systemctl start timestd-iri-update.service"
 fi
 
 

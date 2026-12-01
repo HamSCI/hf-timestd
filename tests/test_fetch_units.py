@@ -36,3 +36,13 @@ def test_installer_copies_the_fetch_units():
     for f in ("timestd-ionex-download.service", "timestd-ionex-download.timer",
               "timestd-iri-update.service", "timestd-iri-update.timer"):
         assert f in s, f
+
+
+def test_the_package_data_path_agrees_across_installer_updater_and_unit():
+    # A unit cannot glob, so the venv's Python version is pinned in three places.
+    import re
+    ver = re.search(r'uv venv "\$VENV_DIR" --python (3\.\d+)',
+                    (ROOT / "scripts" / "install.sh").read_text()).group(1)
+    path = f"/opt/git/sigmond/hf-timestd/venv/lib/python{ver}/site-packages/iri2020/data"
+    assert f"IRI_PKG_DATA={path}" in (ROOT / "scripts" / "update-iri-indices.sh").read_text()
+    assert f"ReadWritePaths=-{path}" in _unit("timestd-iri-update.service")

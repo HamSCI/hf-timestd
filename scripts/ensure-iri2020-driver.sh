@@ -9,17 +9,19 @@
 #
 # This script stamps the driver with a sha256 of the source it came from (the package's
 # CMakeLists.txt files and src/*.for, src/*.f90), stored beside it as .iri2020_driver.source.
-# A missing driver, a missing stamp, or a stamp that does not match the installed source means:
-# delete iri2020_driver and build/, run the package's own build as the venv's owner, run the
-# driver once, then write the stamp.
+# A missing driver, a missing stamp, or a stamp that does not match the installed source means
+# a rebuild, done so that services calling IRI meanwhile never lose their driver:
+#   1. copy the package's build files into a staging directory beside the package (same
+#      filesystem), owned by the build user;
+#   2. build there with cmake, the two commands the package's own build() runs;
+#   3. run the new driver once on the package's data;
+#   4. rename it over the old driver (mv -T, atomic), then write the stamp.
+# The package's own driver and build/ directory are never deleted.  Any failure leaves the old
+# driver exactly as it was and exits 1 with the reason.  install.sh calls this with
+# `|| log_warn`, so a failed build never fails the install.
 #
-# Exit 0: the driver matches its source.  Exit 1: no driver now; every IRI call then tries the
-# package's lazy build and, failing that, hamsci-dsp falls back to its parametric tier, as on a
-# host without a compiler.  install.sh calls this with `|| log_warn`, so a failed build never
-# fails the install.  A missing cmake or gfortran leaves an existing driver in place.
-#
-# Env: TIMESTD_VENV (default <repo>/venv); IRI_BUILD_USER (when root, build as this user);
-# IRI2020_PKG_DIR overrides finding the package, for tests.
+# Env: TIMESTD_VENV (default <repo>/venv); IRI_BUILD_USER (when root, every step below runs as
+# this user); IRI2020_PKG_DIR overrides finding the package, for tests.
 
 set -uo pipefail
 
@@ -31,10 +33,16 @@ STAMP_NAME=".iri2020_driver.source"
 log()  { printf '[ensure-iri2020-driver] %s\n' "$*"; }
 warn() { printf '[ensure-iri2020-driver] WARN: %s\n' "$*" >&2; }
 
-# The package's directory, found without importing it (find_spec runs no package code).
+as=()
+if [ "$(id -u)" -eq 0 ] && [ -n "${IRI_BUILD_USER:-}" ]; then
+    as=(runuser -u "$IRI_BUILD_USER" --)
+fi
+
+# The package's directory, found as the build user without importing it (find_spec runs no
+# package code).
 pkg="${IRI2020_PKG_DIR:-}"
 if [ -z "$pkg" ]; then
-    pkg=$("$PY" -I -c 'import importlib.util, os
+    pkg=$(cd / && "${as[@]}" "$PY" -I -c 'import importlib.util, os
 s = importlib.util.find_spec("iri2020")
 print(os.path.dirname(s.origin) if s and s.origin else "")' 2>/dev/null) || pkg=""
 fi
@@ -43,16 +51,11 @@ if [ -z "$pkg" ] || [ ! -d "$pkg" ]; then
     exit 1
 fi
 
-# sha256 over the files the driver compiles from, in a fixed order.
+# sha256 over the files the driver compiles from, in a fixed order, under directory $1.
 source_stamp() {
-    (cd "$1" && sha256sum CMakeLists.txt src/CMakeLists.txt src/*.for src/*.f90) \
-        | sha256sum | cut -d' ' -f1
+    "${as[@]}" sh -c 'cd "$1" && sha256sum CMakeLists.txt src/CMakeLists.txt src/*.for src/*.f90' \
+        _ "$1" | sha256sum | cut -d' ' -f1
 }
-
-as=()
-if [ "$(id -u)" -eq 0 ] && [ -n "${IRI_BUILD_USER:-}" ]; then
-    as=(runuser -u "$IRI_BUILD_USER" --)
-fi
 
 drv="$pkg/iri2020_driver"
 stamp_file="$pkg/$STAMP_NAME"
@@ -83,24 +86,34 @@ if [ ${#missing[@]} -gt 0 ]; then
 fi
 
 log "rebuilding the iri2020 driver: $why"
-rm -f -- "$drv" "$stamp_file"
-rm -rf -- "$pkg/build"
+if ! stage=$("${as[@]}" mktemp -d "$(dirname "$pkg")/.iri2020-driver-stage.XXXXXX"); then
+    warn "cannot create a staging directory beside $pkg; driver left as it is"
+    exit 1
+fi
 build_log=$(mktemp)
-trap 'rm -f "$build_log"' EXIT
-if ! (cd / && "${as[@]}" "$PY" -I -c 'from iri2020.build import build; build()') >"$build_log" 2>&1 \
-        || [ ! -x "$drv" ]; then
-    warn "iri2020 driver build FAILED; no driver now, so IRI falls back to its parametric tier"
+cleanup() { "${as[@]}" rm -rf -- "$stage"; rm -f -- "$build_log"; }
+trap cleanup EXIT
+fail() {
+    warn "$1; the old driver is left as it was"
     tail -n 20 "$build_log" | sed 's/^/    /' >&2
     exit 1
-fi
+}
+
+"${as[@]}" cp -r -- "$pkg/CMakeLists.txt" "$pkg/src" "$stage/" >"$build_log" 2>&1 \
+    || fail "copying the iri2020 source to $stage failed"
+staged=$(source_stamp "$stage")
+[ "$staged" = "$want" ] || fail "the iri2020 source changed while it was copied"
+(cd / && "${as[@]}" cmake -S "$stage" -B "$stage/build" && "${as[@]}" cmake --build "$stage/build" --parallel) \
+    >"$build_log" 2>&1 || fail "iri2020 driver build FAILED"
+[ -x "$stage/iri2020_driver" ] || fail "the iri2020 build produced no driver"
 # One run on the package's own data, for a date inside every ig_rz.dat ever shipped.
-if ! (cd "$pkg/data" && "${as[@]}" "$drv" 2020 1 15 12 0 0 40 -100 100 300 100) >"$build_log" 2>&1; then
-    warn "the rebuilt iri2020 driver failed its test run on $pkg/data; stamp not written"
-    tail -n 5 "$build_log" | sed 's/^/    /' >&2
-    exit 1
-fi
-if ! printf '%s\n' "$want" | "${as[@]}" tee "$stamp_file" >/dev/null; then
-    warn "could not write $stamp_file; the next install rebuilds again"
+(cd "$pkg/data" && "${as[@]}" "$stage/iri2020_driver" 2020 1 15 12 0 0 40 -100 100 300 100) \
+    >"$build_log" 2>&1 || fail "the rebuilt iri2020 driver failed its test run on $pkg/data"
+"${as[@]}" mv -T -- "$stage/iri2020_driver" "$drv" >"$build_log" 2>&1 \
+    || fail "could not move the new driver into $pkg"
+# The new driver is in place; a stamp that fails to land only means the next install rebuilds.
+if ! printf '%s\n' "$want" | "${as[@]}" sh -c 'cat > "$1.new" && mv -T "$1.new" "$1"' _ "$stamp_file"; then
+    warn "new driver installed, but $stamp_file not written; the next install rebuilds again"
     exit 1
 fi
 log "iri2020 driver rebuilt and stamped (${want:0:12})"

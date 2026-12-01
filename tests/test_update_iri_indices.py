@@ -130,7 +130,7 @@ ASSIGNMENTS = {
 }
 
 
-PKG_GLOB = 'for d in "$HF_TIMESTD_VENV"/lib/python3*/site-packages/iri2020/data; do'
+PKG_GLOB = "IRI_PKG_DATA=/opt/git/sigmond/hf-timestd/venv/lib/python3.11/site-packages/iri2020/data"
 
 
 def test_dat_dirs_never_name_the_iri2020_package_copy():

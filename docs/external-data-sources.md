@@ -96,8 +96,17 @@ the old file, and the journal says so; PHaRLAP's copy updates either way. The
 updater tests the binary rather than a version number because a reinstall leaves
 the old, built driver in place: the build happens on first use, outside the
 wheel. `install.sh` therefore runs `scripts/ensure-iri2020-driver.sh` after `uv sync`:
-it rebuilds the driver (cmake and gfortran) whenever the installed source no
-longer matches the stamp beside it. `IRI_DAT_DIRS` still refuses
+it rebuilds the driver (cmake and gfortran) in a staging directory whenever the
+installed source no longer matches the stamp beside it, renames the new driver
+over the old one, and leaves the old driver untouched if anything fails. It then
+starts `timestd-iri-update.service`, because `uv sync` puts the package's shipped
+index files back.
+
+**The fork reaches a station only through `install.sh`**: `smd component update`
+or a sigmond release, both of which rerun it. A station deployed by git
+fast-forward and restart keeps the upstream package and its 806-month driver.
+Until `install.sh` runs there, the updater's driver test fails on the current
+`ig_rz.dat` and keeps the package's old files, so IRI keeps running on them. `IRI_DAT_DIRS` still refuses
 any package path; `tests/test_update_iri_indices.py` covers both routes.
 
 ### GIRO / DIDBase — `core/iono_data_service.py`

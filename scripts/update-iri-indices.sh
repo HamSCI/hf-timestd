@@ -58,7 +58,9 @@ FALLBACK="https://irimodel.org/indices"
 SOURCES=${IRI_SOURCES:-"$PRIMARY $FALLBACK"}
 GFZ_URL=${IRI_GFZ_URL:-"https://kp.gfz.de/app/files/Kp_ap_Ap_SN_F107_since_1932.txt"}
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
-HF_TIMESTD_VENV=/opt/git/sigmond/hf-timestd/venv
+# The package copy hf-timestd reads.  python3.11 matches install.sh (`uv venv --python 3.11`)
+# and the unit's ReadWritePaths; tests/test_fetch_units.py holds the three together.
+IRI_PKG_DATA=/opt/git/sigmond/hf-timestd/venv/lib/python3.11/site-packages/iri2020/data
 
 if [ -n "${IRI_DAT_DIRS:-}" ]; then
     # The override is for tests, but root loads it from coordination.env too, so refuse any
@@ -83,9 +85,7 @@ PKG_DIRS=()
 if [ -n "${IRI_PKG_DATA_DIRS:-}" ] && [ "$(id -u)" -ne 0 ]; then
     read -r -a PKG_DIRS <<<"$IRI_PKG_DATA_DIRS"
 elif [ -z "${IRI_DAT_DIRS:-}" ]; then
-    for d in "$HF_TIMESTD_VENV"/lib/python3*/site-packages/iri2020/data; do
-        [ -d "$d" ] && PKG_DIRS+=("$d")
-    done
+    [ -d "$IRI_PKG_DATA" ] && PKG_DIRS+=("$IRI_PKG_DATA")
 fi
 if [ ${#DAT_DIRS[@]} -eq 0 ] && [ ${#PKG_DIRS[@]} -eq 0 ]; then
     echo "No IRI data directory found (no PHaRLAP, no iri2020 package); nothing to update."
@@ -267,7 +267,9 @@ install_pkg() {
             echo "  skipped $real (setpriv not installed: cannot drop root)"; return 0
         fi
         as=(setpriv --reuid="$uid" --regid="$gid" --clear-groups)
-        if setpriv --help 2>&1 | grep -q -- '--no-new-privs'; then
+        local help
+        help=$(setpriv --help 2>&1 || true)
+        if [[ "$help" == *--no-new-privs* ]]; then
             as+=(--no-new-privs)
         fi
     fi
