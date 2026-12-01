@@ -231,9 +231,13 @@ install_file() {
 }
 
 # install_pkg FNAME TMP DIR: replace DIR/FNAME (an iri2020 package's data directory) with TMP,
-# but only if the package's built driver runs cleanly with TMP in its place.  Both the test and
-# the write run as the directory's owner (the venv belongs to timestd), never as root.  A file
-# that does not pass is kept out, and that is not a failure of this run.
+# but only if the package's built driver runs cleanly with TMP in its place.  The driver never
+# runs as root.  The package directory, its data directory and the driver must all belong to
+# one non-root user, and none may be writable by group or others; otherwise nothing runs and
+# the copy is skipped.  Root drops to that user (setpriv, no supplementary groups, no new
+# privileges) for both the test and the write.  Paths are resolved once, and the checks and the
+# exec use the same resolved paths.  A file that does not pass is kept out, and that is not a
+# failure of this run.
 install_pkg() {
     local fname="$1" tmp="$2" d="$3" real pkg drv uid gid probe f rc as=()
     if [ -L "$d" ] || ! real=$(realpath -e -- "$d" 2>/dev/null) || [ ! -d "$real" ]; then
@@ -244,13 +248,28 @@ install_pkg() {
     if [ -L "$drv" ] || [ ! -f "$drv" ] || [ ! -x "$drv" ]; then
         echo "  kept $real/$fname (no built iri2020_driver to test it with)"; return 0
     fi
-    # Only the owner may change the driver or the files it reads; it runs as that owner.
+    if [ "$(realpath -e -- "$drv" 2>/dev/null)" != "$drv" ]; then
+        echo "  skipped $real (the driver path does not resolve to itself)"; return 0
+    fi
     if [ -n "$(find "$pkg" "$real" "$drv" -maxdepth 0 -perm /022)" ]; then
         echo "  skipped $real (the package is writable by someone other than its owner)"; return 0
     fi
-    uid=$(stat -c %u -- "$real"); gid=$(stat -c %g -- "$real")
-    if [ "$(id -u)" -eq 0 ] && [ "$uid" -ne 0 ]; then
+    uid=$(stat -c %u -- "$real")
+    if [ "$uid" -eq 0 ]; then
+        echo "  skipped $real (owned by root: the iri2020 driver never runs as root)"; return 0
+    fi
+    if [ "$(stat -c %u -- "$pkg")" != "$uid" ] || [ "$(stat -c %u -- "$drv")" != "$uid" ]; then
+        echo "  skipped $real (the package, its data and its driver have different owners)"; return 0
+    fi
+    gid=$(stat -c %g -- "$real")
+    if [ "$(id -u)" -eq 0 ]; then
+        if ! command -v setpriv >/dev/null 2>&1; then
+            echo "  skipped $real (setpriv not installed: cannot drop root)"; return 0
+        fi
         as=(setpriv --reuid="$uid" --regid="$gid" --clear-groups)
+        if setpriv --help 2>&1 | grep -q -- '--no-new-privs'; then
+            as+=(--no-new-privs)
+        fi
     fi
     probe=$(mktemp -d "$WORK/probe.XXXXXX")
     chmod 0755 "$probe"

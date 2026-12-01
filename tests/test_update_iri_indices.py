@@ -444,3 +444,71 @@ def test_ig_rz_failing_everywhere_still_installs_apf107_and_exits_nonzero(tmp_pa
     assert "all sources failed for ig_rz.dat" in r.stdout
     assert _last(d, "apf107.dat").endswith("fresh")
     assert _last(d, "ig_rz.dat") == "23  6 29 stale"
+
+
+# --- the probe never runs the driver as root, nor across owners -------------------------------
+
+# A `stat` that reports chosen owners: FAKE_UID for every path, FAKE_DRV_UID for the driver.
+# Everything else (sizes, gids) passes through to the real stat.
+FAKE_STAT = """#!/bin/bash
+if [ "$1" = -c ] && [ "$2" = %u ]; then
+    p="${@: -1}"
+    case "$p" in *iri2020_driver) [ -n "${FAKE_DRV_UID:-}" ] && { echo "$FAKE_DRV_UID"; exit 0; } ;; esac
+    [ -n "${FAKE_UID:-}" ] && { echo "$FAKE_UID"; exit 0; }
+fi
+exec @REALSTAT@ "$@"
+"""
+
+# The driver leaves a mark when it runs, so a test can prove it did not.
+MARKING_DRIVER = """#!/bin/bash
+touch "$(dirname "$0")/RAN"
+echo "  100.0 1.0e11"
+"""
+
+
+def _run_with_owners(tmp_path, data, **owners):
+    import shutil
+    fake = tmp_path / "fakebin"
+    fake.mkdir()
+    (fake / "stat").write_text(FAKE_STAT.replace("@REALSTAT@", shutil.which("stat")))
+    (fake / "stat").chmod(0o755)
+    src = _source(tmp_path / "src", _today() + " fresh")
+    env = dict(os.environ, IRI_SOURCES=f"file://{src}", IRI_DAT_DIRS="",
+               IRI_PKG_DATA_DIRS=str(data), IRI_GFZ_URL=f"file://{tmp_path / 'no-gfz.txt'}",
+               PATH=f"{fake}:{os.environ['PATH']}", **owners)
+    return subprocess.run(["bash", str(SCRIPT)], env=env, capture_output=True, text=True)
+
+
+def test_a_root_owned_package_is_skipped_and_its_driver_never_runs(tmp_path):
+    data = _package(tmp_path, driver=MARKING_DRIVER)
+    r = _run_with_owners(tmp_path, data, FAKE_UID="0")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "owned by root" in r.stdout
+    assert not (data.parent / "RAN").exists()
+    assert (data / "ig_rz.dat").read_text() == "23  6 29 stale\n"
+
+
+def test_a_driver_owned_by_another_user_is_skipped_and_never_runs(tmp_path):
+    data = _package(tmp_path, driver=MARKING_DRIVER)
+    r = _run_with_owners(tmp_path, data, FAKE_DRV_UID=str(os.getuid() + 1))
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "different owners" in r.stdout
+    assert not (data.parent / "RAN").exists()
+    assert (data / "ig_rz.dat").read_text() == "23  6 29 stale\n"
+
+
+def test_the_marking_driver_does_run_when_the_owners_agree(tmp_path):
+    # Control for the two tests above: the same fake stat, owners consistent, and it runs.
+    data = _package(tmp_path, driver=MARKING_DRIVER)
+    r = _run_with_owners(tmp_path, data)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert (data.parent / "RAN").exists()
+    assert _last(data, "ig_rz.dat") == "end 1"
+
+
+def test_root_always_drops_to_the_verified_owner():
+    code = "\n".join(_code_lines())
+    assert 'as=(setpriv --reuid="$uid" --regid="$gid" --clear-groups)' in code
+    assert "as+=(--no-new-privs)" in code
+    # the uid-0 refusal comes before any exec of the driver
+    assert code.index('if [ "$uid" -eq 0 ]; then') < code.index('timeout 30 "${as[@]}" "$drv"')
