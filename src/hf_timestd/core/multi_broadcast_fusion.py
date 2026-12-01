@@ -726,6 +726,11 @@ class MultiBroadcastFusion:
             self.data_root / 'state' / 'broadcast_calibration.json'
         )
         self.calibration: Dict[str, StationCalibration] = {}
+        # Broadcasts whose calibration candidate the sanity guard in
+        # _update_calibration is refusing, keyed like self.calibration.
+        # While a key sits here its measurements stay out of the fused
+        # D_clock and its state is published (calibration_refusals()).
+        self._calibration_refusals: Dict[str, Dict] = {}
 
         # FUSION CONVERGENCE STATE (Increment 2, 2026-05-18: L3 Kalman removed)
         # The per-broadcast Kalman banks smooth each broadcast's D_clock; WLS
@@ -2654,13 +2659,21 @@ class MultiBroadcastFusion:
             effective_limit = MAX_CALIBRATION_OFFSET_MS if self.kalman_converged else MAX_CALIBRATION_OFFSET_MS * 3
             
             if abs(new_hw_offset) > effective_limit:
-                logger.error(
-                    f"HW CALIBRATION SANITY FAILURE: {broadcast_key} hw_offset={new_hw_offset:+.1f}ms "
-                    f"exceeds ±{effective_limit:.0f}ms limit (converged={self.kalman_converged}). "
-                    f"This indicates a systematic error in tone detection. "
-                    f"Rejecting this calibration update."
+                # The refusal holds: a candidate past the limit never
+                # becomes the stored calibration.  It logs on onset, on a
+                # material change and on clear, not every cycle, and the
+                # broadcast stays out of the fused D_clock meanwhile.
+                self._note_calibration_refusal(
+                    broadcast_key,
+                    candidate_ms=float(new_hw_offset),
+                    limit_ms=float(effective_limit),
+                    stored_ms=(float(old_cal.hardware_offset_ms)
+                               if old_cal else None),
+                    target_ms=float(-broadcast_mean),
+                    n_rows=len(d_clocks),
                 )
                 continue
+            self._clear_calibration_refusal(broadcast_key, float(new_hw_offset))
             
             # offset_ms is kept for backward compatibility but now tracks hardware_offset_ms
             cumulative_n = (old_cal.n_samples if old_cal else 0) + 1
@@ -2685,6 +2698,138 @@ class MultiBroadcastFusion:
             except Exception as e:
                 logger.error(f"Failed to auto-save calibration: {e}")
     
+    def _note_calibration_refusal(
+        self,
+        broadcast_key: str,
+        *,
+        candidate_ms: float,
+        limit_ms: float,
+        stored_ms: Optional[float],
+        target_ms: float,
+        n_rows: int,
+    ) -> None:
+        """Record one refused calibration candidate for ``broadcast_key``.
+
+        Logs at ERROR when the refusal starts and when the candidate has
+        moved by CALIBRATION_REFUSAL_LOG_CHANGE_MS since the last line;
+        otherwise only counts.  The count stays visible through
+        calibration_refusals(), which fusion_status.json publishes.
+        """
+        now = time.monotonic()
+        stored = (f"{stored_ms:+.1f}ms" if stored_ms is not None
+                  else "none")
+        detail = (
+            f"candidate hw_offset={candidate_ms:+.1f}ms exceeds "
+            f"±{limit_ms:.0f}ms limit (converged={self.kalman_converged}); "
+            f"stored={stored}, target={target_ms:+.1f}ms "
+            f"(-mean D_clock of the last {n_rows} rows)"
+        )
+        entry = self._calibration_refusals.get(broadcast_key)
+        if entry is None:
+            self._calibration_refusals[broadcast_key] = {
+                'candidate_ms': candidate_ms,
+                'logged_candidate_ms': candidate_ms,
+                'target_ms': target_ms,
+                'stored_offset_ms': stored_ms,
+                'limit_ms': limit_ms,
+                'refusals': 1,
+                'measurements_excluded': 0,
+                'since_monotonic': now,
+            }
+            logger.error(
+                f"HW CALIBRATION SANITY FAILURE: {broadcast_key} {detail}. "
+                f"This indicates a systematic error in tone detection. "
+                f"Refusing this calibration; {broadcast_key} stays out of "
+                f"the fused D_clock until a calibration inside the limit "
+                f"is accepted.  Logged again only if the candidate moves "
+                f"{CALIBRATION_REFUSAL_LOG_CHANGE_MS:.0f} ms, and when it "
+                f"clears."
+            )
+            return
+        entry['refusals'] += 1
+        entry['candidate_ms'] = candidate_ms
+        entry['target_ms'] = target_ms
+        entry['stored_offset_ms'] = stored_ms
+        entry['limit_ms'] = limit_ms
+        moved = candidate_ms - entry['logged_candidate_ms']
+        if abs(moved) >= CALIBRATION_REFUSAL_LOG_CHANGE_MS:
+            logger.error(
+                f"HW CALIBRATION SANITY FAILURE: {broadcast_key} still "
+                f"refused; candidate moved {moved:+.1f}ms since the last "
+                f"line; {detail}; {entry['refusals']} refusals over "
+                f"{(now - entry['since_monotonic']) / 60.0:.0f} min."
+            )
+            entry['logged_candidate_ms'] = candidate_ms
+
+    def _clear_calibration_refusal(self, broadcast_key: str,
+                                   accepted_ms: float) -> None:
+        """A calibration inside the limit was accepted: end any refusal."""
+        entry = self._calibration_refusals.pop(broadcast_key, None)
+        if entry is None:
+            return
+        logger.warning(
+            f"HW CALIBRATION SANITY FAILURE: {broadcast_key} cleared; "
+            f"accepted hw_offset={accepted_ms:+.1f}ms after "
+            f"{entry['refusals']} refusals over "
+            f"{(time.monotonic() - entry['since_monotonic']) / 60.0:.0f} "
+            f"min ({entry['measurements_excluded']} measurements kept out "
+            f"of the fused D_clock).  {broadcast_key} votes again."
+        )
+
+    def calibration_refusals(self) -> Dict[str, Dict]:
+        """The broadcasts whose calibration is being refused, for status.
+
+        Each entry names the refused candidate, the stored offset it would
+        have replaced, the target the data asked for, the limit, how many
+        calibration updates refused it, how many of its rows fusion kept
+        out of the fused D_clock, and how long the refusal has lasted.
+        Both counts run per fuse() pass: the L1 and L2 feeds each run one
+        a cycle, and a row in the lookback is seen on several cycles, so
+        they measure persistence, not distinct detections.
+        """
+        now = time.monotonic()
+        out = {}
+        for key, e in sorted(self._calibration_refusals.items()):
+            out[key] = {
+                'candidate_ms': round(e['candidate_ms'], 3),
+                'target_ms': round(e['target_ms'], 3),
+                'stored_offset_ms': (round(e['stored_offset_ms'], 3)
+                                     if e['stored_offset_ms'] is not None
+                                     else None),
+                'limit_ms': e['limit_ms'],
+                'refusals': e['refusals'],
+                'measurements_excluded': e['measurements_excluded'],
+                'duration_s': round(now - e['since_monotonic'], 1),
+                'votes': False,
+            }
+        return out
+
+    def _split_refused_broadcasts(
+        self, measurements: List[BroadcastMeasurement]
+    ) -> Tuple[List[BroadcastMeasurement], List[BroadcastMeasurement]]:
+        """Split measurements into (voting, refused).
+
+        A broadcast whose calibration the sanity guard refuses has no
+        calibration fusion may trust: its stored offset (if any) did not
+        come from data the guard accepts, and without one its raw D_clock
+        carries the very offset the guard refused.  It does not vote.  Its
+        measurements still go to _update_calibration, so a calibration
+        inside the limit can be accepted and the refusal can clear.
+        """
+        if not self._calibration_refusals:
+            return measurements, []
+        voting, refused = [], []
+        for m in measurements:
+            key = (None if m.station == 'GLOBAL_DIFF'
+                   else self._get_broadcast_key(m.station, m.frequency_mhz))
+            entry = self._calibration_refusals.get(key) if key else None
+            if entry is None:
+                voting.append(m)
+            else:
+                entry['measurements_excluded'] += 1
+                refused.append(m)
+        return voting, refused
+
     def _update_long_term_stats(self, measurements: List[BroadcastMeasurement]) -> None:
         """
         Update long-term sufficient statistics for drift estimation.
@@ -3260,7 +3405,13 @@ class MultiBroadcastFusion:
         # For now, we filter out NaN to maintain current behavior while the
         # stricter chrony feed criteria prevent discontinuities.
         measurements = [m for m in measurements if m.d_clock_ms is not None and not np.isnan(m.d_clock_ms)]
-        
+
+        # A broadcast whose calibration the sanity guard refuses does not
+        # vote (ledger wwvh25-calibration-refused-b4).  Its rows still go
+        # to _update_calibration below, so the refusal can clear.
+        measurements, refused_measurements = self._split_refused_broadcasts(
+            measurements)
+
         # OUTLIER REJECTION — single pre-fusion pass on CALIBRATED residuals
         # (M-H16). Raw d_clock_ms carries 30-60ms inter-broadcast offsets
         # (propagation-model error) that would swamp the MAD, so calibration is
@@ -3327,6 +3478,10 @@ class MultiBroadcastFusion:
         
         if not measurements:
             logger.debug("No measurements available for fusion")
+            if refused_measurements:
+                # Nothing votes, but the refused broadcasts must still
+                # reach the calibration, or their refusal could never clear.
+                self._update_calibration(refused_measurements, validated=False)
             return None
 
         if global_result is not None and getattr(global_result, 'verified', False):
@@ -3408,6 +3563,12 @@ class MultiBroadcastFusion:
             self._arm_leap_second_hold_from_notices()
         except Exception as exc:
             logger.debug(f"leap-second arming failed: {exc}")
+
+        # Tick rows carry the same broadcast keys; a refused one does not
+        # vote either.
+        measurements, refused_ticks = self._split_refused_broadcasts(
+            measurements)
+        refused_measurements.extend(refused_ticks)
 
         # Calculate weights
         weights = self._calculate_weights(measurements)
@@ -3560,7 +3721,7 @@ class MultiBroadcastFusion:
         # - Per-broadcast Kalmans: temporal smoothing of each broadcast's D_clock
         # - Fusion output: WLS weighted mean — a real D_clock validatable against GPS
         self._update_calibration(
-            measurements, 
+            measurements + refused_measurements,
             validated=cross_valid,
             reference_d_clock=0.0  # Target absolute zero (parameter kept for compatibility)
         )
@@ -4205,6 +4366,7 @@ class MultiBroadcastFusion:
             'channels': self.channels,
             'n_channels': len(self.channels),
             'auto_calibrate': self.auto_calibrate,
+            'calibration_refusals': self.calibration_refusals(),
             'calibration': {
                 station: {
                     'offset_ms': cal.offset_ms,
@@ -4255,6 +4417,19 @@ ANCHOR_SIGN_LOG_INTERVAL_S = 60.0
 # (v3.74 row 11).  They go out at INFO once a minute, and at once when
 # the quality grade changes; the cycles between log at DEBUG.
 CYCLE_SUMMARY_LOG_INTERVAL_S = 60.0
+
+
+# A refused hardware calibration (the sanity guard in _update_calibration)
+# logs when the refusal starts, again only when the refused candidate moves
+# by this much, and once when a calibration is accepted.  AC0G-B4 and AC1SN
+# logged the same refusal on every 8 s cycle, 730-870 lines an hour
+# (ledger wwvh25-calibration-refused-b4).  10 ms: a stored calibration
+# steps at most 5 ms a cycle, so 10 ms is more than one rate-limited step
+# and means the data moved, not the limiter; it matches the 10 ms fast
+# un-converge and discontinuity thresholds; and it stays well inside the
+# 80 ms limit, so the log follows a candidate's approach without
+# repeating a candidate that sits still.
+CALIBRATION_REFUSAL_LOG_CHANGE_MS = 10.0
 
 
 def demote_iri2020_command_line(record: logging.LogRecord) -> bool:
@@ -4855,6 +5030,7 @@ def run_fusion_service(
                         chrony_fed=False,
                         skip_reasons=[],
                         fuse_retired=True,
+                        calibration_refusals=fusion.calibration_refusals(),
                     )
                 except Exception as e:
                     logger.warning(f"Fusion status write failed: {e}")
