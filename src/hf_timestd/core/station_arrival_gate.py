@@ -324,21 +324,29 @@ def geometrically_impossible(
     arrivals: Mapping[Hashable, float],
     windows: Dict[str, StationWindow],
 ) -> Set[Hashable]:
-    """Keys of the arrivals that NO window admits, scatter tail included.
+    """Keys of the arrivals EARLIER than every window's lower bound.
 
-    The one question here that geometry answers without help: could ANY
-    station have produced this arrival?  An arrival before every floor
-    left before transmission; nothing produces it.  Eligibility does not
-    enter -- the caller passes every window it built, so an arrival a
-    station off its schedule could have made still counts as possible.
+    Physics alone, nothing the model adds.  Each window's lower bound is
+    its station's free-space floor less the ruler's own slack: nothing
+    accelerates a tick, so an arrival before the earliest of them came
+    before any station's signal could arrive by any mechanism.
 
-    The windows may overlap (``build_windows``): overlap costs the power
-    to name a station, not the power to rule every station out.
+    Everything else is kept: inside a window, in a gap between windows,
+    or later than every window.  Late edges and gaps are the MODEL's
+    word, and a ruler or chain-delay fault moves real arrivals there --
+    rejecting them would hide the fault instead of exposing it.
+
+    The windows may overlap (``build_windows``); only their lower bounds
+    are read.  Eligibility does not enter -- the caller passes every
+    on-frequency station's window.
 
     Says nothing when it cannot speak: no windows, or an arrival that is
     not a finite number, yields no key.
     """
     if not windows:
+        return set()
+    earliest = min(float(w.min_ms) for w in windows.values())
+    if not math.isfinite(earliest):
         return set()
     out = set()
     for key, a in arrivals.items():
@@ -346,8 +354,6 @@ def geometrically_impossible(
             a = float(a)
         except (TypeError, ValueError):
             continue
-        if not math.isfinite(a):
-            continue
-        if not any(w.admits(a) for w in windows.values()):
+        if math.isfinite(a) and a < earliest:
             out.add(key)
     return out

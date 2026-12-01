@@ -17,7 +17,7 @@ import pytest
 
 import hf_timestd.core.metrology_engine as me
 from hf_timestd.core.metrology_engine import MetrologyEngine
-from hf_timestd.core.station_arrival_gate import arrival_windows
+from hf_timestd.core.station_arrival_gate import StationWindow, arrival_windows
 
 # Modelled delays and free-space floors near EM38ww on 2.5 MHz.
 DELAYS = {"WWV": 4.24, "WWVH": 22.96, "BPM": 39.66}
@@ -72,6 +72,24 @@ def test_arrival_windows_still_refuses_overlap_unchanged():
     assert w == build_windows(DELAYS, reference_sigma_ms=0.5, floors_ms=FLOORS)
 
 
+def test_only_an_arrival_before_the_earliest_floor_is_impossible():
+    """Physics alone: before any station could arrive.  Later than every
+    window, or in a gap the model leaves, is the model's word, not physics."""
+    from hf_timestd.core.station_arrival_gate import geometrically_impossible
+    w = _windows()
+    lo = min(x.min_ms for x in w.values())
+    hi = max(x.scatter_max_ms for x in w.values())
+    arrivals = {"before": lo - 0.01, "edge": lo + 0.01, "after": hi + 30.0}
+    assert geometrically_impossible(arrivals, w) == {"before"}
+
+
+def test_an_arrival_in_a_gap_between_windows_is_possible():
+    from hf_timestd.core.station_arrival_gate import geometrically_impossible
+    w = {"WWV": StationWindow("WWV", 2.2, 8.7, 8.7),
+         "WWVH": StationWindow("WWVH", 20.5, 27.5, 27.5)}
+    assert geometrically_impossible({0: 14.0}, w) == set()
+
+
 def test_a_non_finite_arrival_is_not_judged():
     from hf_timestd.core.station_arrival_gate import geometrically_impossible
     assert geometrically_impossible({0: float("nan")}, _windows()) == set()
@@ -87,14 +105,13 @@ T_BPM_ON = 1796126400.0
 T_BPM_OFF = 1796094000.0
 
 
-@pytest.fixture
-def engine(tmp_path, monkeypatch):
+def _make_engine(tmp_path, monkeypatch, channel_name, frequency_hz):
     raw, out = tmp_path / "raw", tmp_path / "out"
     raw.mkdir()
     out.mkdir()
     eng = MetrologyEngine(
-        raw_buffer_dir=raw, output_dir=out, channel_name="SHARED_2500",
-        frequency_hz=2_500_000, receiver_grid="EM38ww",
+        raw_buffer_dir=raw, output_dir=out, channel_name=channel_name,
+        frequency_hz=frequency_hz, receiver_grid="EM38ww",
         precise_lat=38.9, precise_lon=-92.1)
     # Isolate the geometry key: with no arrival matrix the 5-sigma gate
     # never runs, so whatever is dropped here was dropped by geometry.
@@ -108,6 +125,17 @@ def engine(tmp_path, monkeypatch):
         lambda station, system_time=None: (DELAYS.get(station, 0.0), 1000.0, 1.0))
     monkeypatch.setattr(me, "_judge_reference", lambda: (0.5, "T6"))
     return eng
+
+
+@pytest.fixture
+def engine(tmp_path, monkeypatch):
+    return _make_engine(tmp_path, monkeypatch, "SHARED_2500", 2_500_000)
+
+
+@pytest.fixture
+def wwv_engine(tmp_path, monkeypatch):
+    """WWV-only channel: one window, nothing later to claim a late arrival."""
+    return _make_engine(tmp_path, monkeypatch, "WWV_20000", 20_000_000)
 
 
 def _feed(eng, monkeypatch, errors):
@@ -223,4 +251,33 @@ def test_the_rejection_is_logged(engine, monkeypatch, caplog):
           {"WWV": 0.1, "WWVH": -250.0 - DELAYS["WWVH"]})
     with caplog.at_level(logging.INFO, logger="hf_timestd.core.metrology_engine"):
         _run(engine, T_BPM_ON)
-    assert "SHARED_2500: Geometry REJECTED: WWVH arrival=-250.0ms" in caplog.text
+    assert ("SHARED_2500: Geometry REJECTED: WWVH arrival=-250.0ms "
+            "earlier than any station could arrive") in caplog.text
+
+
+def test_late_arrival_on_a_wwv_only_channel_is_kept(wwv_engine, monkeypatch):
+    """30 ms later than the only window: a ruler or chain-delay fault looks
+    like this, and dropping the rows would hide it.  Exposed, not dropped."""
+    from hf_timestd.core.station_arrival_gate import arrival_windows as aw
+    w = aw({"WWV": DELAYS["WWV"]}, reference_sigma_ms=0.5,
+           floors_ms={"WWV": FLOORS["WWV"]})["WWV"]
+    late = w.scatter_max_ms + 30.0
+    _feed(wwv_engine, monkeypatch, {"WWV": late - DELAYS["WWV"]})
+    assert _stations(_run(wwv_engine, T_BPM_ON)) == ["WWV"]
+
+
+def test_an_arrival_between_wwv_and_wwvh_is_kept(engine, monkeypatch):
+    # 14 ms absolute: past WWV's direct modes, before WWVH's floor.
+    _feed(engine, monkeypatch, {"WWV": 0.1, "WWVH": 14.0 - DELAYS["WWVH"]})
+    assert _stations(_run(engine, T_BPM_ON)) == ["WWV", "WWVH"]
+
+
+def test_just_inside_the_earliest_lower_bound_is_kept(engine, monkeypatch):
+    # WWV floor 3.73 less 3 x 0.5 ms slack = 2.23 ms; 2.30 ms is inside.
+    _feed(engine, monkeypatch, {"WWV": 2.30 - DELAYS["WWV"]})
+    assert _stations(_run(engine, T_BPM_ON)) == ["WWV"]
+
+
+def test_just_before_the_earliest_lower_bound_is_rejected(engine, monkeypatch):
+    _feed(engine, monkeypatch, {"WWV": 2.15 - DELAYS["WWV"]})
+    assert _stations(_run(engine, T_BPM_ON)) == []

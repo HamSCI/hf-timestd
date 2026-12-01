@@ -2084,8 +2084,8 @@ class MetrologyEngine:
         # Time-of-arrival gate, logged BESIDE the existing verdict so
         # the two can be compared on identical minutes rather than
         # across hours with different propagation.  Its verdict reports
-        # only.  What it returns is the geometry key: arrivals no station
-        # window admits, by index into measurements (and so into
+        # only.  What it returns is the geometry key: arrivals earlier
+        # than every station window's floor, by index into measurements (and so into
         # detections, built 1:1 above).  The physics loop below drops
         # them exactly as it drops a 5-sigma hard reject.
         geometry_rejected = self._log_arrival_gate(
@@ -2272,14 +2272,14 @@ class MetrologyEngine:
                 det.station.value, system_time
             )
 
-            # Geometry key: no station window admits this arrival, so no
-            # station produced it.  Skipped like a hard reject -- no L1
+            # Geometry key: this arrival came before any station's signal
+            # could arrive, so no station produced it.  Skipped like a hard reject -- no L1
             # row, no record_detection, and the station's miss counts.
             geo_arrival = geometry_rejected.get(det_idx)
             if geo_arrival is not None:
                 logger.info(f"{self.channel_name}: Geometry REJECTED: "
                            f"{det.station.value} arrival={geo_arrival:+.1f}ms "
-                           f"outside every station window")
+                           f"earlier than any station could arrive")
                 continue
             
             # Validate detection against physics model
@@ -2516,8 +2516,8 @@ class MetrologyEngine:
         delay, so adding that delay back recovers the absolute arrival,
         which is what geometry constrains.  The gate's verdict is logged
         only.  ONE answer leaves this function: ``{index into
-        measurements: absolute arrival ms}`` for each arrival that NO
-        station window admits (see ``_geometry_impossible``).  The caller
+        measurements: absolute arrival ms}`` for each arrival earlier than
+        every station window's lower bound (see ``_geometry_impossible``).  The caller
         keeps those out of L1.  Empty whenever geometry cannot speak -- no
         reference sigma, no expected delays, any exception -- but NOT when
         the gate abstains on overlapping windows.  See
@@ -2691,12 +2691,12 @@ class MetrologyEngine:
     @staticmethod
     def _geometry_impossible(measurements, expected_delays_by_station,
                              windows) -> Dict[int, float]:
-        """``{index: absolute arrival ms}`` for arrivals no window admits.
+        """``{index: absolute arrival ms}`` for arrivals before every floor.
 
-        THE GEOMETRY KEY, BINDING -- and only it.  An arrival that no
-        station window admits, scatter tail included, came from no
-        station: on SHARED_2500 such arrivals sat 177-400 ms BEFORE
-        transmission while every admitted WWVH sat at 21.9-24.4 ms.  The
+        THE GEOMETRY KEY, BINDING -- and only its physics.  An arrival
+        earlier than every window's lower bound (free-space floor less the
+        ruler's slack) came before any station's signal could arrive: on
+        SHARED_2500 such arrivals sat 177-400 ms BEFORE transmission while every admitted WWVH sat at 21.9-24.4 ms.  The
         5-sigma physics gate let them through because the propagation
         model's WWVH 2.5 sigma reads 71-130 ms, and they taught the
         calibrator a +236 ms WWVH_2.50 hardware offset on B4 and AC1SN.
@@ -2706,8 +2706,15 @@ class MetrologyEngine:
         §6).  The noise floor (key 1) and history (key 3) stay log-only,
         and nothing here admits; it only refuses the impossible.  Step 5's
         precondition -- deployed free-space floors differ from the
-        harness's by up to ~0.17 us -- cannot move a verdict on arrivals
-        hundreds of milliseconds outside every window.
+        harness's by up to ~0.17 us -- can move a verdict only for an
+        arrival within ~0.17 us of the earliest floor, not for arrivals
+        hundreds of milliseconds before it.
+
+        Late edges and gaps between windows bind nothing: they are the
+        model's, and a real ruler or chain-delay fault puts true arrivals
+        there.  Dropping those rows would hide the fault -- on a WWV-only
+        channel, every row -- instead of exposing it.  They still meet the
+        5-sigma physics gate as before.
 
         The windows may overlap: that costs the power to name a station,
         not the power to rule every station out.
