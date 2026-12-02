@@ -274,25 +274,41 @@ class L2CalibrationService:
             systemd_daemon.notify('READY=1')
             logger.info("Systemd watchdog enabled")
         
-        while self.running:
-            try:
-                # Notify systemd watchdog
-                if SYSTEMD_AVAILABLE:
-                    systemd_daemon.notify('WATCHDOG=1')
-                
-                # Process each channel
-                for channel in self.channels:
-                    self._process_channel(channel)
-                
-                # Sleep until next poll
-                time.sleep(self.poll_interval)
-                
-            except Exception as e:
-                logger.error(f"Error in main loop: {e}", exc_info=True)
-                time.sleep(self.poll_interval)
-    
+        try:
+            while self.running:
+                try:
+                    # Notify systemd watchdog
+                    if SYSTEMD_AVAILABLE:
+                        systemd_daemon.notify('WATCHDOG=1')
+
+                    # Process each channel; a stop signal lets the
+                    # channel in flight finish, then ends the pass.
+                    for channel in self.channels:
+                        if not self.running:
+                            break
+                        self._process_channel(channel)
+
+                    if not self.running:
+                        break
+                    # Sleep until next poll
+                    time.sleep(self.poll_interval)
+
+                except Exception as e:
+                    logger.error(f"Error in main loop: {e}", exc_info=True)
+                    time.sleep(self.poll_interval)
+        finally:
+            self.stop()
+
     def stop(self):
-        """Stop the calibration service."""
+        """Stop the calibration service: stop the iono thread and close
+        every L2 writer.
+
+        Call it only once no channel is in flight -- ``start()`` calls it
+        when its loop exits.  A signal handler must not call it (see
+        ``_handle_signal``).  A second call does nothing."""
+        if getattr(self, '_stopped', False):
+            return
+        self._stopped = True
         logger.info("Stopping L2 Calibration Service...")
         self.running = False
         try:
@@ -308,9 +324,19 @@ class L2CalibrationService:
             writer.close()
 
     def _handle_signal(self, signum, frame):
-        """Handle shutdown signals."""
-        logger.info(f"Received signal {signum}")
-        self.stop()
+        """Ask the loop to stop; close nothing here.
+
+        Python runs this handler on the main thread, between two
+        bytecodes of whatever that thread was doing -- often a
+        ``write_measurement`` inside ``_process_channel``.  It used to
+        call ``stop()``, which closed every L2 writer under that write
+        (the metrology service lost a minute this way on AC0G-B4,
+        2026-12-01).  Now the loop finishes the channel in flight, exits,
+        and ``start()`` calls ``stop()``."""
+        logger.info(
+            f"Received signal {signum}; stopping after the channel in "
+            f"flight, then closing writers")
+        self.running = False
 
     def _seed_last_processed(self):
         """Initialise last_processed and lookback_minutes from existing L2 output.

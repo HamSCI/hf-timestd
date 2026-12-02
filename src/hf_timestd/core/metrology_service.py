@@ -2290,7 +2290,11 @@ class MetrologyService:
             return False
     
     def stop(self):
-        """Stop service."""
+        """Stop service: close the ring reader and every writer.
+
+        Call it only once no minute is in flight -- ``run()`` calls it
+        after the loop exits.  A signal handler must not call it (see
+        ``_handle_signal``)."""
         logger.info("Stopping MetrologyService...")
         self.running = False
         if self._ring_reader is not None:
@@ -2415,8 +2419,20 @@ class MetrologyService:
             logger.error(f"{self.channel_name}: Failed to write test signal: {e}", exc_info=True)
 
     def _handle_signal(self, signum, frame):
-        logger.info(f"Received signal {signum}")
-        self.stop()
+        """Ask the loop to stop; close nothing here.
+
+        Python runs this handler on the main thread, between two
+        bytecodes of whatever that thread was doing -- often the middle
+        of ``_process_minute_data``.  It used to call ``stop()``, which
+        closed every writer under the minute in flight; the minute then
+        died on the closed connection (AC0G-B4, 2026-12-01 22:44:21Z:
+        "'NoneType' object has no attribute 'execute'").  Now the loop
+        sees ``running`` false, finishes the minute in flight, exits,
+        and ``run()`` calls ``stop()``."""
+        logger.info(
+            f"Received signal {signum}; stopping after any minute in "
+            f"flight, then closing writers")
+        self.running = False
 
     def _write_status(self, minute: int, results: List[L1MetrologyMeasurement]):
         """Write the per-channel status.json summary.
