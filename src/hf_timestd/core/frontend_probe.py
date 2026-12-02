@@ -117,7 +117,9 @@ class SsrcByFrequency:
 
     Args:
         status_address: radiod status multicast name or address.
-        frequency_hz: the channel's tuned frequency.
+        frequency_hz: the channel's tuned frequency, or several candidates
+            (the T6 pilot may sit at the TS-1 alias of either fleet ADC
+            rate; at most one can exist on a given radiod).
         discover: enumeration callable, for tests; defaults to
             ``ka9q.discover_channels``.
         tolerance_hz: match window, to absorb float round-tripping.
@@ -126,12 +128,14 @@ class SsrcByFrequency:
     def __init__(
         self,
         status_address: str,
-        frequency_hz: float,
+        frequency_hz,
         discover: Optional[Callable[[str], dict]] = None,
         tolerance_hz: float = 1.0,
     ):
         self._status_address = str(status_address)
-        self._frequency_hz = float(frequency_hz)
+        if isinstance(frequency_hz, (int, float)):
+            frequency_hz = [frequency_hz]
+        self._frequencies_hz = [float(f) for f in frequency_hz]
         self._discover = discover
         self._tolerance_hz = float(tolerance_hz)
 
@@ -149,10 +153,11 @@ class SsrcByFrequency:
             freq = getattr(info, 'frequency', None)
             if freq is None:
                 continue
-            if abs(float(freq) - self._frequency_hz) <= self._tolerance_hz:
+            if any(abs(float(freq) - f) <= self._tolerance_hz
+                   for f in self._frequencies_hz):
                 return int(ssrc)
         logger.debug(
-            "no channel at %.0f Hz among %d discovered",
-            self._frequency_hz, len(channels),
+            "no channel at %s Hz among %d discovered",
+            self._frequencies_hz, len(channels),
         )
         return None

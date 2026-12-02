@@ -232,3 +232,68 @@ class TestTheShellSitesAgreeWithThisModule:
             f"{rel} assigns the alias as a bare rate-minus-TX subtraction "
             f"{hits}; it must subtract the REMAINDER (tx % rate)."
         )
+
+
+# ---- resolve_t6_pilot: what the recorder tunes at T6 start (v3.96) ---------
+#
+# KFS-MAIN, 2026-12-02: the RX888 moved from 129.6 to 64.8 Msps, and the
+# recorder kept tuning the stored 45.375 MHz -- above the new 32.4 MHz Nyquist
+# edge.  T6 heard nothing and said nothing.  radiod's own rate now decides;
+# frequency_hz becomes the operator's declaration, checked against it.
+
+from hf_timestd.core.ts1_channel import (  # noqa: E402
+    MIN_PLAUSIBLE_ADC_HZ,
+    pilot_candidates_hz,
+    resolve_t6_pilot,
+)
+
+
+class TestResolveT6Pilot:
+    def test_radiod_rate_wins_over_a_stale_declaration(self):
+        r = resolve_t6_pilot({"frequency_hz": 45_375_000}, probe=lambda: RATE_64)
+        assert (r.frequency_hz, r.adc_hz, r.source) == (19_425_000, RATE_64, "radiod")
+        assert r.declared_hz == 45_375_000 and r.disagrees
+
+    def test_a_matching_declaration_agrees(self):
+        r = resolve_t6_pilot({"frequency_hz": 45_375_000}, probe=lambda: RATE_129)
+        assert r.frequency_hz == 45_375_000 and not r.disagrees
+
+    def test_no_declaration_needed(self):
+        r = resolve_t6_pilot({}, probe=lambda: RATE_64)
+        assert r.frequency_hz == 19_425_000 and r.declared_hz is None and not r.disagrees
+
+    @pytest.mark.parametrize("probe", [None, lambda: None, lambda: 1,
+                                       lambda: (_ for _ in ()).throw(OSError("no radiod"))])
+    def test_without_a_usable_rate_the_declaration_stands(self, probe):
+        r = resolve_t6_pilot({"frequency_hz": 5_000_000}, probe=probe)
+        assert (r.frequency_hz, r.adc_hz, r.source) == (5_000_000, None, "frequency_hz")
+        assert not r.disagrees
+
+    def test_with_nothing_at_all_it_guesses_the_fleet_rate_and_says_so(self):
+        r = resolve_t6_pilot({}, probe=None)
+        assert (r.frequency_hz, r.adc_hz, r.source) == (45_375_000, DEFAULT_ADC_HZ, "default")
+
+    def test_an_implausible_rate_is_no_rate(self):
+        # a mocked or half-answered status can yield 1; the alias of 84 MHz at
+        # 1 Hz is 0, a channel at DC that would look like it worked
+        assert MIN_PLAUSIBLE_ADC_HZ == 10_000_000
+        r = resolve_t6_pilot({}, probe=lambda: MIN_PLAUSIBLE_ADC_HZ - 1)
+        assert r.source == "default"
+
+    def test_a_tx_frequency_other_than_the_fleets(self):
+        r = resolve_t6_pilot({"tx_hz": 80_000_000}, probe=lambda: RATE_64)
+        assert (r.tx_hz, r.frequency_hz) == (80_000_000, 15_200_000)
+
+    def test_tx_defaults_to_the_fleet_ts1(self):
+        assert resolve_t6_pilot({}, probe=lambda: RATE_64).tx_hz == FLEET_TS1_TX_HZ
+
+
+class TestPilotCandidates:
+    def test_the_declaration_and_both_fleet_aliases(self):
+        assert pilot_candidates_hz({"frequency_hz": 45_375_000}) == [19_425_000, 45_375_000]
+
+    def test_an_odd_declaration_is_kept(self):
+        assert pilot_candidates_hz({"frequency_hz": 5_000_000}) == [5_000_000, 19_425_000, 45_375_000]
+
+    def test_without_a_declaration(self):
+        assert pilot_candidates_hz({}) == [19_425_000, 45_375_000]

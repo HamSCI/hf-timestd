@@ -1476,7 +1476,11 @@ class OffsetJudge:
                 identity=dict(cfg.get("chain_delay_identity") or {}),
                 time_fn=time_fn,
             )
-            self.chain_delay_store.load()     # never raises
+            # With T6 enabled the recorder binds the store to the pilot it
+            # tunes, at T6 start (ChainDelayStore.bind), and the load waits
+            # for that.
+            if not cfg.get("chain_delay_defer_load", False):
+                self.chain_delay_store.load()     # never raises
         # Which tracker backs what (plan ruling).  With learning off the
         # single label-plane tracker keeps today's role: every label
         # reading feeds it and it backs every plane term.  With learning

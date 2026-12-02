@@ -1052,3 +1052,42 @@ def test_healthy_learn_reports_no_block(tmp_path):
     j = learning_judge(tmp_path)
     feed(j, j._test_clock, 10, -16_350_000.0)
     assert j._learning_progress()["blocked"] is None
+
+
+# ---- the identity names the pilot T6 actually tunes (v3.96) -------------------
+#
+# T6 now resolves its pilot from radiod's ADC rate at start, so the chain-delay
+# identity must carry that frequency, not a possibly stale frequency_hz.  With
+# T6 enabled the judge defers the store's load; the recorder binds the store to
+# the resolved identity at T6 start.  A load at init against the stale config
+# would set the good record aside and rewrite the file on every restart.
+
+ID_64 = {"t6_frequency_hz": 19_425_000.0, "t6_sample_rate": 96_000.0,
+         "low_edge_hz": -25_000.0, "high_edge_hz": 25_000.0}
+ID_STALE = dict(ID_64, t6_frequency_hz=45_375_000.0)
+
+
+def test_deferred_judge_holds_no_record_until_bound(tmp_path):
+    seeded_judge(tmp_path, chain_delay_identity=ID_64)
+    j = make_judge(tmp_path, chain_delay_path=str(tmp_path / "cd.json"),
+                   chain_delay_identity=ID_STALE, chain_delay_defer_load=True)
+    assert j.chain_delay_store.record is None
+    j.chain_delay_store.bind(ID_64)
+    assert j.chain_delay_store.record.offset_ns == SEED["offset_ns"]
+
+
+def test_a_stale_config_no_longer_sets_the_record_aside(tmp_path):
+    seeded_judge(tmp_path, chain_delay_identity=ID_64)
+    for _ in range(3):                                   # three restarts
+        j = make_judge(tmp_path, chain_delay_path=str(tmp_path / "cd.json"),
+                       chain_delay_identity=ID_STALE, chain_delay_defer_load=True)
+        j.chain_delay_store.bind(ID_64)
+    assert j.chain_delay_store.record.offset_ns == SEED["offset_ns"]
+
+
+def test_a_new_rate_sets_the_record_aside(tmp_path):
+    seeded_judge(tmp_path, chain_delay_identity=ID_STALE)     # learned at 129.6 Msps
+    j = make_judge(tmp_path, chain_delay_path=str(tmp_path / "cd.json"),
+                   chain_delay_identity=ID_STALE, chain_delay_defer_load=True)
+    j.chain_delay_store.bind(ID_64)                           # now at 64.8 Msps
+    assert j.chain_delay_store.record is None

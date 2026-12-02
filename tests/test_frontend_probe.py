@@ -210,6 +210,15 @@ class TestSsrcByFrequency(unittest.TestCase):
         )
         self.assertEqual(resolve(), 2072147062)
 
+    def test_any_of_several_candidate_frequencies(self):
+        # v3.96: T6 tunes the TS-1 alias at radiod's ADC rate, so the
+        # authority matches the declaration or either fleet alias
+        resolve = SsrcByFrequency(
+            "s.local", [19425000.0, 45375000.0],
+            discover=lambda addr: {7: _Chan(10000000.0), 9: _Chan(19425000.0)},
+        )
+        self.assertEqual(resolve(), 9)
+
     def test_matches_within_tolerance(self):
         resolve = SsrcByFrequency(
             "s.local", 45375000.0,

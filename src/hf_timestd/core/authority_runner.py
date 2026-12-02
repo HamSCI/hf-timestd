@@ -498,7 +498,11 @@ def build_authority_runner_from_config(
     frontend_probe = None
     from ..config_utils import resolve_ka9q_status as _resolve_ka9q_status
     _fe_status = _resolve_ka9q_status(config)
-    _fe_freq = t6_cfg.get("frequency_hz")
+    # T6 tunes the TS-1 alias at radiod's ADC rate (v3.96), which may differ
+    # from frequency_hz; match the declaration or the alias at either fleet rate.
+    from hf_timestd.core.ts1_channel import pilot_candidates_hz
+    _fe_freq = (pilot_candidates_hz(t6_cfg)
+                if (t6_cfg.get("frequency_hz") or t6_cfg.get("enabled")) else None)
     if _fe_status and _fe_freq:
         from hf_timestd.core.frontend_probe import (
             FrontendProbe, SsrcByFrequency,
@@ -512,7 +516,7 @@ def build_authority_runner_from_config(
 
         frontend_probe = FrontendProbe(
             _make_control,
-            resolve_ssrc=SsrcByFrequency(str(_fe_status), float(_fe_freq)),
+            resolve_ssrc=SsrcByFrequency(str(_fe_status), _fe_freq),
         )
 
     t3_policy = T3AdmissionPolicy(t3_admission_mode(config))

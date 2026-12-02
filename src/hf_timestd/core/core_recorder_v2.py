@@ -57,6 +57,10 @@ from .batch_rtp import resolve_batch_rtp  # noqa: F401  (re-exported; tests impo
 from .binary_archive_writer import DEFAULT_ARCHIVE_DTYPE
 from .quality_snapshot import QualitySnapshotWriter
 from .counter_map_probe import CounterMapProbe
+from .ts1_channel import (
+    MIN_PLAUSIBLE_ADC_HZ, adc_rate_from_status, nyquist_alias_hz, pilot_candidates_hz,
+    resolve_t6_pilot,
+)
 from .anchor_pair import read_anchor_pair
 from hamsci_dsp.counter_map import CounterMap
 # Module scope: the coast bound is a class attribute, evaluated
@@ -780,9 +784,19 @@ class CoreRecorderV2:
         # a record from a different chain is set aside (spec 2026-10-27
         # §2).  Read straight from [timing.t6_pps] here because
         # self._t6_config is assigned only after the judge exists.
-        if 'chain_delay_identity' not in _oj_cfg:
+        self._chain_delay_identity_explicit = 'chain_delay_identity' in _oj_cfg
+        if not self._chain_delay_identity_explicit:
             _oj_cfg['chain_delay_identity'] = chain_delay_identity_for(
                 _timing_section)
+        # T6 resolves its pilot from radiod's ADC rate at start, and binds
+        # the chain-delay store to that frequency then (_bind_chain_delay_
+        # identity); the store must not load against a stale frequency_hz.
+        # The same section choice as chain_delay_identity_for.
+        _t6_sec = (_timing_section or {}).get('t6_pps')
+        if _t6_sec is None:
+            _t6_sec = (_timing_section or {}).get('l6_pps')
+        if (_t6_sec or {}).get('enabled', False):
+            _oj_cfg.setdefault('chain_delay_defer_load', True)
         if _oj_cfg.get('enabled', True):
             try:
                 from .offset_judge import OffsetJudge
@@ -964,129 +978,128 @@ class CoreRecorderV2:
                 "never derived (T6_ORIGIN_ASSERTION_DESIGN §5)."
             )
         if self._t6_config.get('enabled', False):
-            freq_hz = self._t6_config.get('frequency_hz')
-            if freq_hz is None:
-                logger.error("timing.t6_pps.enabled=true but frequency_hz not set — T6 disabled")
-            else:
-                sr = int(self._t6_config.get('sample_rate',
-                         self.channel_defaults.get('sample_rate', 24000)))
-                # The matched-filter calibrator (textbook Costas +
-                # integrate-and-dump MF).  It expects a wider channel
-                # filter (±25 kHz at 96 kHz SR) for full benefit.  The
-                # `use_matched_filter` switch and the legacy per-sample-Δφ
-                # calibrator behind its `false` value retired 2026-09-04
-                # (RESIDUE_AUDIT §3.4): the template, B4 and ND all ran
-                # `true`, and the fine stage only ever rode this path.
-                from hf_timestd.core.bpsk_pps_calibrator_mf import BpskPpsCalibratorMF
-                self._t6_calibrator = BpskPpsCalibratorMF(
-                    sample_rate=sr,
-                    consecutive_required=self._t6_config.get('consecutive_required', 10),
-                    edge_tolerance_samples=self._t6_config.get('edge_tolerance_samples', 30),
-                    costas_loop_bw_hz=self._t6_config.get('costas_loop_bw_hz', 1.0),
-                    # Coarse coherent fold (2026-09-05): the per-edge detector
-                    # fell off its lock cliff every night on AC0G-B4
-                    # (48-57 dB-Hz).  K = 60 s buys 17.8 dB.  0 disables.
-                    fold_seconds=int(self._t6_config.get('coarse_fold_seconds', 60)),
-                    fold_min_snr=float(self._t6_config.get('coarse_fold_min_snr', 12.0)),
-                    # Diagnostic capture (opt-in).  When
-                    # debug_dump_path is set, the MF calibrator
-                    # records the matched-filter output ``y``,
-                    # detected peak metadata, and Costas phase per
-                    # batch to a single NPZ for offline analysis.
-                    # Used to investigate the cascade re-lock
-                    # against secondary candidates ~60 samples
-                    # away from the real PPS edge.
-                    debug_dump_path=self._t6_config.get('debug_dump_path'),
-                    debug_dump_seconds=self._t6_config.get('debug_dump_seconds', 60.0),
-                    debug_dump_subthreshold_factor=self._t6_config.get(
-                        'debug_dump_subthreshold_factor', 0.2
-                    ),
-                    # Periodic Costas-phase log (0 disables).
-                    # Default off; enable in TOML for investigation
-                    # of the ~13-second phase excursions.
-                    phase_log_period_batches=self._t6_config.get(
-                        'phase_log_period_batches', 0
-                    ),
-                    # Magnitude-correlation detection (opt-in).
-                    # When True the matched filter runs on the
-                    # COMPLEX signal and peak-picks on |y| — no
-                    # Costas dependency.  Eliminates the
-                    # carrier-recovery instability and the
-                    # per-restart chain_delay disambiguation drift
-                    # that the Re(s_rot) path inherits from
-                    # Costas's choice of operating point.  See
-                    # docs/HF-PPS-CHRONY-TUNING.md §5.2.
-                    use_magnitude_correlation=self._t6_config.get(
-                        'use_magnitude_correlation', False
-                    ),
+            # The pilot frequency is resolved at T6 start from radiod's ADC rate
+            # (ts1_channel.resolve_t6_pilot); frequency_hz, when present, is the
+            # operator's declaration, checked against it.  None is fine.
+            sr = int(self._t6_config.get('sample_rate',
+                     self.channel_defaults.get('sample_rate', 24000)))
+            # The matched-filter calibrator (textbook Costas +
+            # integrate-and-dump MF).  It expects a wider channel
+            # filter (±25 kHz at 96 kHz SR) for full benefit.  The
+            # `use_matched_filter` switch and the legacy per-sample-Δφ
+            # calibrator behind its `false` value retired 2026-09-04
+            # (RESIDUE_AUDIT §3.4): the template, B4 and ND all ran
+            # `true`, and the fine stage only ever rode this path.
+            from hf_timestd.core.bpsk_pps_calibrator_mf import BpskPpsCalibratorMF
+            self._t6_calibrator = BpskPpsCalibratorMF(
+                sample_rate=sr,
+                consecutive_required=self._t6_config.get('consecutive_required', 10),
+                edge_tolerance_samples=self._t6_config.get('edge_tolerance_samples', 30),
+                costas_loop_bw_hz=self._t6_config.get('costas_loop_bw_hz', 1.0),
+                # Coarse coherent fold (2026-09-05): the per-edge detector
+                # fell off its lock cliff every night on AC0G-B4
+                # (48-57 dB-Hz).  K = 60 s buys 17.8 dB.  0 disables.
+                fold_seconds=int(self._t6_config.get('coarse_fold_seconds', 60)),
+                fold_min_snr=float(self._t6_config.get('coarse_fold_min_snr', 12.0)),
+                # Diagnostic capture (opt-in).  When
+                # debug_dump_path is set, the MF calibrator
+                # records the matched-filter output ``y``,
+                # detected peak metadata, and Costas phase per
+                # batch to a single NPZ for offline analysis.
+                # Used to investigate the cascade re-lock
+                # against secondary candidates ~60 samples
+                # away from the real PPS edge.
+                debug_dump_path=self._t6_config.get('debug_dump_path'),
+                debug_dump_seconds=self._t6_config.get('debug_dump_seconds', 60.0),
+                debug_dump_subthreshold_factor=self._t6_config.get(
+                    'debug_dump_subthreshold_factor', 0.2
+                ),
+                # Periodic Costas-phase log (0 disables).
+                # Default off; enable in TOML for investigation
+                # of the ~13-second phase excursions.
+                phase_log_period_batches=self._t6_config.get(
+                    'phase_log_period_batches', 0
+                ),
+                # Magnitude-correlation detection (opt-in).
+                # When True the matched filter runs on the
+                # COMPLEX signal and peak-picks on |y| — no
+                # Costas dependency.  Eliminates the
+                # carrier-recovery instability and the
+                # per-restart chain_delay disambiguation drift
+                # that the Re(s_rot) path inherits from
+                # Costas's choice of operating point.  See
+                # docs/HF-PPS-CHRONY-TUNING.md §5.2.
+                use_magnitude_correlation=self._t6_config.get(
+                    'use_magnitude_correlation', False
+                ),
+            )
+            logger.info(f"T6 BPSK PPS calibrator (matched-filter) initialized: "
+                        f"sr={sr} (pilot frequency resolved at T6 start)")
+
+            # ── T6 anchor inversion (spec: docs/design/
+            # T6_ANCHOR_INVERSION_DESIGN.md) ────────────────────
+            # Fine-stage sub-sample edge localisation + the
+            # anchor-authority state machine.
+            fine_cfg = self._t6_fine_settings(self._t6_config)
+            # Recorded in every ledger row: its absence is
+            # exactly what made the 2026-08-25 15:00-15:07
+            # content window indistinguishable afterwards.
+            self._t6_labeling_convention = fine_cfg.get(
+                'labeling_convention')
+            self._t6_fine_stage = None
+            self._t6_authority = None
+            self._t6_authority_last_decision = None
+            if fine_cfg['fine_stage_enabled']:
+                from hf_timestd.core.bpsk_edge_fine_stage import (
+                    BpskEdgeFineStage,
                 )
-                logger.info(f"T6 BPSK PPS calibrator (matched-filter) initialized: "
-                            f"freq={freq_hz/1e6:.6f} MHz, sr={sr}")
+                from hf_timestd.core.t6_anchor_authority import (
+                    T6AnchorAuthority,
+                )
+                self._t6_fine_stage = BpskEdgeFineStage(
+                    sr, fold_seconds=fine_cfg['fine_fold_seconds'])
+                self._t6_authority = T6AnchorAuthority(
+                    sr,
+                    fine_cfg['delay_budget_ns'],
+                    filter_group_delay_ns=fine_cfg[
+                        'filter_group_delay_ns'],
+                    edge_period_tolerance_ns=fine_cfg[
+                        'edge_period_tolerance_ns'],
+                    fine_coarse_max_ms=fine_cfg['fine_coarse_max_ms'],
+                    degraded_unlock_after_sec=fine_cfg[
+                        'degraded_unlock_after_sec'],
+                    # Liveness: the authority needs to know the
+                    # expected estimate cadence to tell "quiet"
+                    # from "dead" (spec §6).
+                    fine_fold_seconds=fine_cfg['fine_fold_seconds'],
+                )
+                logger.info(
+                    "T6 anchor inversion armed: fold=%ds "
+                    "delay_budget=%d ns filter_group_delay=%d ns "
+                    "(asserted chain delay %.3f ms; spec: "
+                    "docs/design/T6_ANCHOR_INVERSION_DESIGN.md)",
+                    fine_cfg['fine_fold_seconds'],
+                    fine_cfg['delay_budget_ns'],
+                    fine_cfg['filter_group_delay_ns'],
+                    (fine_cfg['delay_budget_ns']
+                     + fine_cfg['filter_group_delay_ns']) / 1e6,
+                )
 
-                # ── T6 anchor inversion (spec: docs/design/
-                # T6_ANCHOR_INVERSION_DESIGN.md) ────────────────────
-                # Fine-stage sub-sample edge localisation + the
-                # anchor-authority state machine.
-                fine_cfg = self._t6_fine_settings(self._t6_config)
-                # Recorded in every ledger row: its absence is
-                # exactly what made the 2026-08-25 15:00-15:07
-                # content window indistinguishable afterwards.
-                self._t6_labeling_convention = fine_cfg.get(
-                    'labeling_convention')
-                self._t6_fine_stage = None
-                self._t6_authority = None
-                self._t6_authority_last_decision = None
-                if fine_cfg['fine_stage_enabled']:
-                    from hf_timestd.core.bpsk_edge_fine_stage import (
-                        BpskEdgeFineStage,
-                    )
-                    from hf_timestd.core.t6_anchor_authority import (
-                        T6AnchorAuthority,
-                    )
-                    self._t6_fine_stage = BpskEdgeFineStage(
-                        sr, fold_seconds=fine_cfg['fine_fold_seconds'])
-                    self._t6_authority = T6AnchorAuthority(
-                        sr,
-                        fine_cfg['delay_budget_ns'],
-                        filter_group_delay_ns=fine_cfg[
-                            'filter_group_delay_ns'],
-                        edge_period_tolerance_ns=fine_cfg[
-                            'edge_period_tolerance_ns'],
-                        fine_coarse_max_ms=fine_cfg['fine_coarse_max_ms'],
-                        degraded_unlock_after_sec=fine_cfg[
-                            'degraded_unlock_after_sec'],
-                        # Liveness: the authority needs to know the
-                        # expected estimate cadence to tell "quiet"
-                        # from "dead" (spec §6).
-                        fine_fold_seconds=fine_cfg['fine_fold_seconds'],
-                    )
-                    logger.info(
-                        "T6 anchor inversion armed: fold=%ds "
-                        "delay_budget=%d ns filter_group_delay=%d ns "
-                        "(asserted chain delay %.3f ms; spec: "
-                        "docs/design/T6_ANCHOR_INVERSION_DESIGN.md)",
-                        fine_cfg['fine_fold_seconds'],
-                        fine_cfg['delay_budget_ns'],
-                        fine_cfg['filter_group_delay_ns'],
-                        (fine_cfg['delay_budget_ns']
-                         + fine_cfg['filter_group_delay_ns']) / 1e6,
-                    )
-
-                # Init TSL3 SHM feed (unit 2). Failure is non-fatal —
-                # calibration still drives chain_delay_correction_ns.
-                try:
-                    from hf_timestd.core.chrony_shm import ChronySHM
-                    self._t6_shm = ChronySHM(unit=2)
-                    if self._t6_shm.connect():
-                        logger.info("T6 HPPS SHM feed enabled (unit=2)")
-                    else:
-                        logger.warning("T6 HPPS SHM unit=2 connect failed; "
-                                       "TSL3 disabled (chain_delay_correction "
-                                       "still applied to channels)")
-                        self._t6_shm = None
-                except Exception as e:
-                    logger.warning(f"T6 HPPS SHM init failed: {e}")
+            # Init TSL3 SHM feed (unit 2). Failure is non-fatal —
+            # calibration still drives chain_delay_correction_ns.
+            try:
+                from hf_timestd.core.chrony_shm import ChronySHM
+                self._t6_shm = ChronySHM(unit=2)
+                if self._t6_shm.connect():
+                    logger.info("T6 HPPS SHM feed enabled (unit=2)")
+                else:
+                    logger.warning("T6 HPPS SHM unit=2 connect failed; "
+                                   "TSL3 disabled (chain_delay_correction "
+                                   "still applied to channels)")
                     self._t6_shm = None
+            except Exception as e:
+                logger.warning(f"T6 HPPS SHM init failed: {e}")
+                self._t6_shm = None
 
         # --- WWVB consumer state ---
         # Dedicated RadiodStream + decode worker, plumbed exactly like T6
@@ -1388,6 +1401,7 @@ class CoreRecorderV2:
                     for _rec in list(self.recorders.values()):
                         _rec.revalidate_radiod_pair()
                     self._refresh_counter_maps()
+                    self._t6_rate_tick()
                     last_pair_revalidate = now
         
         except KeyboardInterrupt:
@@ -1800,7 +1814,11 @@ class CoreRecorderV2:
         from ka9q import RadiodStream, Encoding
 
         t6 = self._t6_config
-        freq_hz = int(t6['frequency_hz'])
+        self._t6_pilot = resolve_t6_pilot(t6, probe=self._probe_adc_rate)
+        self._t6_rate_mismatches = 0
+        self._log_t6_pilot(self._t6_pilot)
+        self._bind_chain_delay_identity(self._t6_pilot)
+        freq_hz = self._t6_pilot.frequency_hz
         sr = int(t6.get('sample_rate',
                         self.channel_defaults.get('sample_rate', 24000)))
         desc = t6.get('description', 'BPSK_PPS')
@@ -6018,6 +6036,109 @@ class CoreRecorderV2:
                 f"reaches ~150 ms only at the narrowest widths)"
             )
         return s
+
+    # A changed ADC rate restarts the recorder at most once per this much uptime.
+    T6_RATE_RESTART_MIN_UPTIME_S = 600.0
+
+    def _probe_adc_rate(self):
+        """radiod's ADC rate (frontend.input_samprate), from a poll of a
+        channel this recorder already runs; None when there is none to ask
+        or radiod does not answer.  Any SSRC's status carries the front end."""
+        if getattr(self, 'control', None) is None:
+            return None
+        ssrcs = [s for s in (getattr(getattr(r, 'channel_info', None), 'ssrc', None)
+                             for r in list(getattr(self, 'recorders', {}).values())) if s]
+        for ssrc in ssrcs[:3]:
+            try:
+                rate = adc_rate_from_status(self.control.poll_status(ssrc, timeout=2.0))
+            except Exception:                                  # noqa: BLE001
+                logger.debug("ADC-rate poll of %08x failed", ssrc, exc_info=True)
+                continue
+            if rate:
+                return rate
+        return None
+
+    def _bind_chain_delay_identity(self, p) -> None:
+        """Bind the judge's chain-delay store to the pilot T6 tunes."""
+        store = getattr(getattr(self, '_offset_judge', None), 'chain_delay_store', None)
+        if store is None:
+            return
+        if getattr(self, '_chain_delay_identity_explicit', False):
+            ident = dict(getattr(store, '_identity', {}) or {})   # the operator's own
+        else:
+            ident = chain_delay_identity_for({'t6_pps': self._t6_config})
+            ident['t6_frequency_hz'] = float(p.frequency_hz)
+        try:
+            store.bind(ident)
+        except Exception:
+            logger.exception("T6: binding the chain-delay store failed")
+
+    def _log_t6_pilot(self, p) -> None:
+        if p.source == "radiod":
+            logger.info(f"T6 pilot {p.frequency_hz} Hz: the alias of the TS-1's "
+                        f"{p.tx_hz} Hz at radiod's ADC rate {p.adc_hz} Hz")
+            if p.disagrees:
+                logger.warning(
+                    f"T6: [timing.t6_pps] frequency_hz = {p.declared_hz} disagrees with "
+                    f"radiod's ADC rate {p.adc_hz} Hz, where the TS-1 pilot sits at "
+                    f"{p.frequency_hz} Hz; tuning {p.frequency_hz}.  Update or remove "
+                    f"frequency_hz (the RX888 rate has likely changed since setup).")
+        elif p.source == "frequency_hz":
+            logger.warning(f"T6: radiod's ADC rate could not be read; tuning the declared "
+                           f"frequency_hz {p.frequency_hz} Hz unchecked")
+        else:
+            logger.warning(f"T6: neither radiod's ADC rate nor frequency_hz is available; "
+                           f"guessing {p.frequency_hz} Hz, the alias at {p.adc_hz} Hz")
+
+    def _t6_rate_tick(self) -> None:
+        """The 60 s tick: ask radiod for its ADC rate, as T6 start does, and
+        check the tuned pilot against it.  Not the T6 counter map: that map
+        holds its last good value for hours after radiod restarts, which is
+        exactly when the rate changes."""
+        if getattr(self, '_t6_pilot', None) is None:
+            return
+        try:
+            rate = self._probe_adc_rate()
+        except Exception:                                      # noqa: BLE001
+            rate = None
+        self._check_t6_pilot_rate(rate)
+
+    def _check_t6_pilot_rate(self, rate) -> None:
+        """When the alias of the TS-1 at radiod's current rate differs from
+        the tuned pilot on two ticks in a row, stop cleanly: systemd
+        (Restart=always) starts the recorder again and T6 start-up tunes the
+        new alias.  An unreadable rate breaks the run.  Not within
+        T6_RATE_RESTART_MIN_UPTIME_S of start, so an unreadable radiod at
+        start cannot drive a loop.  A declared pilot that is no TS-1 alias at
+        any fleet rate is the operator's own and left alone."""
+        p = getattr(self, '_t6_pilot', None)
+        if p is None:
+            return
+        try:
+            rate = int(rate or 0)
+        except (TypeError, ValueError):
+            rate = 0
+        if rate < MIN_PLAUSIBLE_ADC_HZ:
+            self._t6_rate_mismatches = 0
+            return
+        if p.source == "frequency_hz" and p.frequency_hz not in pilot_candidates_hz(
+                {"tx_hz": p.tx_hz}):
+            return
+        want = nyquist_alias_hz(p.tx_hz, rate)
+        if want == p.frequency_hz:
+            self._t6_rate_mismatches = 0
+            return
+        self._t6_rate_mismatches = getattr(self, '_t6_rate_mismatches', 0) + 1
+        if self._t6_rate_mismatches < 2:
+            logger.warning(f"T6: radiod reports ADC rate {rate} Hz, where the pilot sits at "
+                           f"{want} Hz, not the tuned {p.frequency_hz} Hz; checking again")
+            return
+        if time.time() - self.start_time < self.T6_RATE_RESTART_MIN_UPTIME_S:
+            return
+        logger.error(f"T6: radiod's ADC rate is now {rate} Hz; the TS-1 pilot moved from "
+                     f"{p.frequency_hz} to {want} Hz.  Stopping so systemd restarts the "
+                     f"recorder on the new pilot.")
+        self.running = False
 
     def _register_t6_with_status_listener(self, channel_info) -> None:
         """Wire the T6 channel into ka9q-python's continuous STATUS

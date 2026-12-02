@@ -168,6 +168,17 @@ class ChainDelayStore:
         self._record = record
         self._candidate = candidate
 
+    def bind(self, identity: Dict[str, float]) -> None:
+        """Take the running identity, then load.  For a caller that learns
+        its identity after the store exists: the recorder binds the T6 pilot
+        it actually tuned (resolved from radiod's ADC rate at T6 start).
+        Loading only now keeps a record learned on this chain from being set
+        aside by a stale configured frequency.  Never raises."""
+        self._identity = dict(identity)
+        self._record = None
+        self._candidate = None
+        self.load()
+
     def _move_aside(self, exc: Exception) -> None:
         stamp = datetime.fromtimestamp(self._time_fn(), timezone.utc).strftime(
             "%Y%m%dT%H%M%SZ"

@@ -43,6 +43,7 @@ therefore necessary but not sufficient for a remote T6 — that also needs
 from __future__ import annotations
 
 import logging
+from dataclasses import dataclass
 from typing import Callable, Optional
 
 logger = logging.getLogger(__name__)
@@ -51,6 +52,10 @@ __all__ = [
     'nyquist_alias_hz',
     'adc_rate_from_status',
     'resolve_t6_frequency_hz',
+    'resolve_t6_pilot',
+    'pilot_candidates_hz',
+    'PilotResolution',
+    'MIN_PLAUSIBLE_ADC_HZ',
     'DEFAULT_ADC_HZ',
     'FLEET_TS1_TX_HZ',
 ]
@@ -198,3 +203,90 @@ def resolve_t6_frequency_hz(
             rate, source = int(default_adc_hz), "default"
 
     return nyquist_alias_hz(tx_hz, rate), rate, source
+
+
+#: Below this, a "rate" is a half-answered or mocked status, not an RX888.
+#: The alias of 84 MHz at 1 Hz is 0: a channel at DC that looks like it worked.
+MIN_PLAUSIBLE_ADC_HZ = 10_000_000
+
+#: The ADC rates the fleet runs, for matching a channel by its pilot.
+FLEET_ADC_RATES_HZ = (64_800_000, 129_600_000)
+
+
+@dataclass(frozen=True)
+class PilotResolution:
+    """What the recorder tunes T6 to, and how it decided.
+
+    ``source``: ``"radiod"`` (alias at radiod's reported rate),
+    ``"frequency_hz"`` (radiod could not be read; the operator's declaration
+    stands) or ``"default"`` (neither; the alias at the fleet rate, a guess).
+    ``disagrees``: a declaration exists and differs from what radiod implies.
+    """
+    frequency_hz: int
+    adc_hz: Optional[int]
+    tx_hz: int
+    source: str
+    declared_hz: Optional[int]
+    disagrees: bool
+
+
+def _declared(t6_cfg: dict) -> Optional[int]:
+    try:
+        v = t6_cfg.get("frequency_hz")
+        return int(v) if v not in (None, "", 0) else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _tx(t6_cfg: dict) -> int:
+    try:
+        return int(t6_cfg.get("tx_hz") or FLEET_TS1_TX_HZ)
+    except (TypeError, ValueError):
+        return FLEET_TS1_TX_HZ
+
+
+def resolve_t6_pilot(t6_cfg: dict,
+                     probe: Optional[Callable[[], Optional[int]]]) -> PilotResolution:
+    """The T6 pilot frequency: radiod's rate decides, the config declares.
+
+    1. ``probe()`` returns radiod's ``input_samprate``: tune the alias of
+       ``tx_hz`` (default the fleet TS-1, 84.225 MHz) at that rate.
+    2. Otherwise ``frequency_hz`` stands, as today.
+    3. Otherwise the alias at the fleet rate, reported as a guess.
+
+    A probe that raises, returns nothing, or returns a rate below
+    MIN_PLAUSIBLE_ADC_HZ counts as no answer.  Never raises.
+    """
+    tx = _tx(t6_cfg)
+    declared = _declared(t6_cfg)
+    rate = None
+    if probe is not None:
+        try:
+            got = probe()
+            rate = int(got) if got else None
+        except Exception:                                  # noqa: BLE001
+            logger.debug("radiod ADC-rate probe failed", exc_info=True)
+            rate = None
+        if rate is not None and rate < MIN_PLAUSIBLE_ADC_HZ:
+            rate = None
+    if rate is not None:
+        freq = nyquist_alias_hz(tx, rate)
+        return PilotResolution(freq, rate, tx, "radiod", declared,
+                               declared is not None and declared != freq)
+    if declared is not None:
+        return PilotResolution(declared, None, tx, "frequency_hz", declared, False)
+    return PilotResolution(nyquist_alias_hz(tx, DEFAULT_ADC_HZ), DEFAULT_ADC_HZ, tx,
+                           "default", None, False)
+
+
+def pilot_candidates_hz(t6_cfg: dict) -> list:
+    """Every frequency the T6 channel may sit at on some fleet radiod: the
+    declaration, and the alias of ``tx_hz`` at each fleet rate.  For finding
+    the channel by frequency; at most one of the aliases can exist on a
+    given radiod, since the other lies above its Nyquist edge."""
+    tx = _tx(t6_cfg)
+    out = {nyquist_alias_hz(tx, r) for r in FLEET_ADC_RATES_HZ}
+    d = _declared(t6_cfg)
+    if d is not None:
+        out.add(d)
+    return sorted(out)
