@@ -3081,12 +3081,14 @@ class CoreRecorderV2:
         return (auth.get('state') == 'AUTHORITATIVE'
                 and not (auth.get('violations') or []))
 
-    def _publish_t6_anchor(self) -> None:
-        """Write /run/hf-timestd/t6-anchor.json (60 s tick).
+    def _publish_t6_anchor(self, force: bool = False) -> None:
+        """Write /run/hf-timestd/t6-anchor.json: from the 60 s tick, and with
+        ``force`` from every authority decision, so a withdrawal or a fresh
+        anchor reaches readers at once (CODAR diagnosis 2026-12-10).
 
         Never raises: a failed write logs one warning and the recorder
-        goes on.  Nothing is written without an anchor and a counter map;
-        the old file then ages out at the reader's 120 s limit.
+        goes on.  With T6 configured but no anchor or no counter map, it
+        writes a null-index document; a station without T6 writes nothing.
         """
         try:
             publisher = getattr(self, '_t6_anchor_publisher', None)
@@ -3096,9 +3098,17 @@ class CoreRecorderV2:
             anchor = getattr(self, '_t6_native_anchor', None)
             t6_map = self._t6_map_for_anchor(
                 anchor, getattr(self, '_t6_counter_map', None))
-            if anchor is None or t6_map is None:
-                return
             auth = self._t6_authority_status() or {}
+            radiod = dict(
+                radiod_status=getattr(self, '_configured_status_name', '') or '',
+                radiod_address=str(getattr(self, 'status_address', '') or ''))
+            if anchor is None or t6_map is None:
+                if getattr(self, '_t6_authority', None) is None:
+                    return
+                publisher.maybe_publish(
+                    force=force, anchor=None, t6_map=None, authoritative=False,
+                    authority_state=str(auth.get('state') or 'UNKNOWN'), **radiod)
+                return
             holder = getattr(self, '_t6_epoch_id_holder', None)
             if holder is None:
                 from .t6_anchor_publisher import CounterEpochIdHolder
@@ -3117,13 +3127,11 @@ class CoreRecorderV2:
             authoritative = (auth.get('state') == 'AUTHORITATIVE'
                              and not (auth.get('violations') or []))
             publisher.maybe_publish(
-                anchor=anchor, t6_map=t6_map,
+                force=force, anchor=anchor, t6_map=t6_map,
                 authoritative=authoritative,
                 authority_state=str(auth.get('state') or 'UNKNOWN'),
                 sigma_ns=auth.get('sigma_ns'),
-                counter_epoch_id=counter_epoch_id,
-                radiod_status=getattr(self, '_configured_status_name', '') or '',
-                radiod_address=str(getattr(self, 'status_address', '') or ''))
+                counter_epoch_id=counter_epoch_id, **radiod)
         except Exception as exc:  # noqa: BLE001 - never disturb recording
             logger.warning(f"t6-anchor publish failed: {exc}")
 
@@ -4337,6 +4345,11 @@ class CoreRecorderV2:
         # DEGRADED: hold the last good anchor (GPSDO coasting) — the
         # legacy cascade gate stays closed; coasting must not
         # re-trigger a fresh disambiguation walk.
+        # Every decision reaches t6-anchor.json now, not at the next 60 s
+        # tick: readers trusted a withdrawn anchor up to 120 s (B4 rows
+        # tagged T6 216-352 ms off, CODAR diagnosis 2026-12-10).  The
+        # publisher writes at once when the document changed, else nothing.
+        self._publish_t6_anchor()
 
     # Coast for as long as we can honestly STATE how bad we are.
     #
@@ -4355,6 +4368,7 @@ class CoreRecorderV2:
     # anchor (25 ms) outright — which is exactly the case where staying
     # available matters most.
     T6_HOLDOVER_MAX_SIGMA_NS = 2.0 ** PRECISION_CEILING * 1e9  # 62.5 ms
+
 
     def _t6_floor_snapshot(self):
         """(FloorEstimate|None, mono_now, wall_now) — never raises.

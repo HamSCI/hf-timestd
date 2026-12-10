@@ -196,3 +196,97 @@ def test_new_epoch_gets_its_own_id(fake_map):
     m2 = counter_map_for(T6_K0, 96_000, epoch_gps_s=fake_map.input_epoch_gps_s + 7200)
     b = h.get(m2, None, None)
     assert a != b and h.get(m2, None, None) == b
+
+
+# ---- publish on change (CODAR diagnosis 2026-12-10, fix step 1) -------------------------
+# A reader trusted a withdrawn anchor for up to 120 s: the recorder wrote nothing on
+# withdrawal, and wrote at most once a minute.  B4 rows tagged T6 sat 216-352 ms off.
+
+def _pub(tmp_path, now):
+    p = tmp_path / "t6-anchor.json"
+    return p, T6AnchorPublisher(path=p, mono_fn=lambda: now[0])
+
+
+def _live(fake_anchor, fake_map, **over):
+    kw = _kw(fake_anchor, fake_map, **over)
+    kw.pop("now_utc_iso")
+    return kw
+
+
+def test_withdrawal_reaches_the_file_at_once(tmp_path, fake_anchor, fake_map):
+    now = [1000.0]
+    p, pub = _pub(tmp_path, now)
+    assert pub.maybe_publish(**_live(fake_anchor, fake_map)) is True
+    now[0] += 2
+    assert pub.maybe_publish(**_live(fake_anchor, fake_map, authoritative=False,
+                                     authority_state="UNLOCKED")) is True
+    assert json.loads(p.read_text())["anchor_input_index"] is None
+
+
+def test_no_anchor_writes_a_null_document(tmp_path, fake_anchor, fake_map):
+    from hamsci_dsp.t6_anchor import read_t6_anchor
+    now = [1000.0]
+    p, pub = _pub(tmp_path, now)
+    assert pub.maybe_publish(**_live(fake_anchor, fake_map)) is True
+    now[0] += 2
+    assert pub.maybe_publish(**_live(fake_anchor, fake_map, anchor=None, t6_map=None,
+                                     authoritative=False, authority_state="UNLOCKED")) is True
+    d = json.loads(p.read_text())
+    assert d["anchor_input_index"] is None and d["t6_authority_state"] == "UNLOCKED"
+    assert read_t6_anchor(p, now_ns=int(datetime.now(timezone.utc).timestamp()) * 10**9) is None
+
+
+def test_a_new_anchor_is_published_at_once(tmp_path, fake_anchor, fake_map):
+    from dataclasses import replace
+    now = [1000.0]
+    p, pub = _pub(tmp_path, now)
+    assert pub.maybe_publish(**_live(fake_anchor, fake_map)) is True
+    nxt = replace(fake_anchor, anchor_utc_ns=fake_anchor.anchor_utc_ns + 10**9,
+                  captured_at_utc_ns=fake_anchor.captured_at_utc_ns + 10**9)
+    now[0] += 5
+    assert pub.maybe_publish(**_live(nxt, fake_map)) is True
+    assert json.loads(p.read_text())["anchor_utc_ns"] == nxt.anchor_utc_ns
+
+
+def test_force_publishes_inside_the_minute(tmp_path, fake_anchor, fake_map):
+    now = [1000.0]
+    p, pub = _pub(tmp_path, now)
+    assert pub.maybe_publish(**_live(fake_anchor, fake_map)) is True
+    now[0] += 1
+    assert pub.maybe_publish(force=True, **_live(fake_anchor, fake_map)) is True
+
+
+def test_verified_through_names_the_confirming_second(fake_anchor, fake_map):
+    d = build_t6_anchor(**_kw(fake_anchor, fake_map))
+    assert d["verified_through_utc_ns"] == fake_anchor.captured_at_utc_ns
+    d = build_t6_anchor(**_kw(fake_anchor, fake_map, authoritative=False,
+                              authority_state="DEGRADED"))
+    assert d["verified_through_utc_ns"] is None
+
+
+def test_generation_holds_while_continuous_and_moves_on_a_break(tmp_path, fake_anchor, fake_map):
+    from dataclasses import replace
+    now = [1000.0]
+    p, pub = _pub(tmp_path, now)
+    pub.maybe_publish(**_live(fake_anchor, fake_map))
+    g0 = json.loads(p.read_text())["anchor_generation"]
+    nxt = replace(fake_anchor, anchor_utc_ns=fake_anchor.anchor_utc_ns + 10**9,
+                  captured_at_utc_ns=fake_anchor.captured_at_utc_ns + 10**9)
+    now[0] += 10
+    pub.maybe_publish(**_live(nxt, fake_map))
+    assert json.loads(p.read_text())["anchor_generation"] == g0      # a refresh, same run
+    now[0] += 10
+    pub.maybe_publish(**_live(nxt, fake_map, anchor=None, t6_map=None, authoritative=False,
+                              authority_state="UNLOCKED"))
+    now[0] += 10
+    pub.maybe_publish(**_live(nxt, fake_map))
+    assert json.loads(p.read_text())["anchor_generation"] != g0      # re-acquired after a break
+
+
+def test_generation_differs_after_a_restart(tmp_path, fake_anchor, fake_map):
+    now = [1000.0]
+    p1, a = _pub(tmp_path / "a" if (tmp_path / "a").mkdir() is None else tmp_path, now)
+    p2, b = _pub(tmp_path / "b" if (tmp_path / "b").mkdir() is None else tmp_path, now)
+    a.maybe_publish(**_live(fake_anchor, fake_map))
+    b.maybe_publish(**_live(fake_anchor, fake_map))
+    assert json.loads(p1.read_text())["anchor_generation"] != json.loads(p2.read_text())["anchor_generation"]

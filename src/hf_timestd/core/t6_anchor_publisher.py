@@ -12,8 +12,19 @@ Rules the reader enforces, and this writer meets:
 
 The writer corrects nothing.  When T6 does not hold the plane, it publishes the
 state and a null index; a client then writes no T6 time.  When no anchor or no
-counter map exists, it writes nothing, and the old file ages out at the
-reader's 120 s limit.
+counter map exists, it publishes a null-index document too.
+
+WHEN.  A change of what the file says (index, anchor, run, state) is written at
+once; an unchanged document is rewritten once a minute so its age stays fresh.
+Before 2026-12-10 a withdrawal wrote nothing and readers kept the old anchor up
+to 120 s: rows tagged T6 sat 216-352 ms off on B4 after an input step.
+
+TWO FIELDS FOR CLIENTS.  ``verified_through_utc_ns`` is the UTC second of the
+pilot edge that last confirmed the anchor (null without authority): a sample
+after it rests on extrapolation.  ``anchor_generation`` changes on every break
+in continuity (withdrawal, new run, recorder restart) and holds while clean
+folds refresh the anchor: a label made under one generation stays good only
+while the file still carries that generation.
 """
 from __future__ import annotations
 
@@ -50,7 +61,7 @@ def sigma_is_corrupt(sigma_ns) -> bool:
 def build_t6_anchor(*, anchor, t6_map, authoritative: bool, authority_state: str,
                     sigma_ns: Optional[float], counter_epoch_id: str,
                     radiod_status: str, radiod_address: str = "",
-                    now_utc_iso: str) -> dict:
+                    now_utc_iso: str, anchor_generation: int = 0) -> dict:
     """The anchor document.
 
     An authoritative anchor with a corrupt sigma gets a null index, so the
@@ -65,6 +76,7 @@ def build_t6_anchor(*, anchor, t6_map, authoritative: bool, authority_state: str
             index = float(index)
             if not math.isfinite(index) or index < 0:
                 index = None
+    verified = int(anchor.captured_at_utc_ns) if index is not None else None
     measured = (isinstance(sigma_ns, (int, float)) and not isinstance(sigma_ns, bool)
                 and math.isfinite(sigma_ns) and sigma_ns >= 0)
     return {
@@ -82,6 +94,24 @@ def build_t6_anchor(*, anchor, t6_map, authoritative: bool, authority_state: str
         "k": COVERAGE_K,
         "p": None,
         "a_level_provenance": "measured" if measured else "assumed",
+        "verified_through_utc_ns": verified,
+        "anchor_generation": int(anchor_generation),
+    }
+
+
+def build_withdrawn(*, authority_state: str, radiod_status: str, radiod_address: str = "",
+                    now_utc_iso: str, anchor_generation: int = 0, **_ignored) -> dict:
+    """The document when no anchor or no counter map exists: a null index, so the
+    reader returns None at once, and the state that explains why."""
+    return {
+        "schema": 1,
+        "updated_at": now_utc_iso,
+        "radiod_status": radiod_status,
+        "radiod_address": radiod_address,
+        "t6_authority_state": authority_state,
+        "anchor_input_index": None,
+        "verified_through_utc_ns": None,
+        "anchor_generation": int(anchor_generation),
     }
 
 
@@ -149,9 +179,14 @@ class CounterEpochIdHolder:
 
 
 class T6AnchorPublisher:
-    """One write per 60 s at most.  A failure returns False.  The log speaks
+    """A changed document is written at once; an unchanged one once a minute.
+    ``force`` writes now regardless.  A failure returns False.  The log speaks
     on a change of state only: one WARNING when writes start failing, one INFO
-    when they recover; one WARNING when a corrupt sigma first blanks the index."""
+    when they recover; one WARNING when a corrupt sigma first blanks the index.
+
+    The generation starts from the wall clock at construction (an id, not a
+    time), so a restarted recorder never repeats one, and steps by one each
+    time the index goes null or the counter run changes."""
 
     def __init__(self, path: Path = ANCHOR_PATH,
                  mono_fn: Callable[[], float] = time.monotonic,
@@ -163,28 +198,52 @@ class T6AnchorPublisher:
         self._failing = False
         self._sigma_warned = False
         self.write_failures = 0
+        self._key = None
+        self._generation = time.time_ns() // 1000
+        self._gen_epoch = None
+        self._broken = True        # no anchor published yet under this generation
 
-    def maybe_publish(self, **kw) -> bool:
+    def _document(self, kw: dict) -> dict:
+        if kw.get("anchor") is None or kw.get("t6_map") is None:
+            doc = build_withdrawn(**kw)
+        else:
+            doc = build_t6_anchor(**kw)
+        epoch = doc.get("counter_epoch_id")
+        if doc["anchor_input_index"] is None:
+            self._broken = True
+        elif self._broken or epoch != self._gen_epoch:
+            if self._key is not None:
+                self._generation += 1
+            self._broken = False
+            self._gen_epoch = epoch
+        doc["anchor_generation"] = self._generation
+        return doc
+
+    def maybe_publish(self, force: bool = False, **kw) -> bool:
         now = self._mono()
-        if self._last is not None and now - self._last < self._interval:
+        corrupt = bool(kw.get("authoritative")) and sigma_is_corrupt(kw.get("sigma_ns"))
+        kw.setdefault("now_utc_iso", _utc_iso_now())
+        doc = self._document(kw)
+        key = tuple(doc.get(k) for k in ("anchor_input_index", "anchor_utc_ns",
+                                          "counter_epoch_id", "t6_authority_state",
+                                          "anchor_generation"))
+        due = self._last is None or now - self._last >= self._interval
+        if not (force or due or key != self._key):
             return False
         self._last = now
-        if kw.get("anchor") is None or kw.get("t6_map") is None:
-            return False
-        corrupt = bool(kw.get("authoritative")) and sigma_is_corrupt(kw.get("sigma_ns"))
         if corrupt and not self._sigma_warned:
             logger.warning(f"t6-anchor.json: authoritative anchor with corrupt "
                            f"sigma {kw.get('sigma_ns')!r}; index withheld")
         self._sigma_warned = corrupt
         try:
-            kw.setdefault("now_utc_iso", _utc_iso_now())
-            write_t6_anchor(build_t6_anchor(**kw), self.path)
+            write_t6_anchor(doc, self.path)
         except Exception as exc:  # noqa: BLE001 - never stop the recorder
             self.write_failures += 1
             if not self._failing:
                 logger.warning(f"t6-anchor.json not written ({self.path}): {exc}")
             self._failing = True
             return False
+        self._key = key            # only a document on disk counts as published
         if self._failing:
             logger.info(f"t6-anchor.json writes recovered after "
                         f"{self.write_failures} failure(s)")
