@@ -15,19 +15,10 @@
 #   TS1_TX_HZ=84225000
 #   TS1_REF_OUT_HZ=27000000                         ("out[N]" dialect: out[2], to the RX888)
 #   TS1_INJECTED_HZ=<alias under ADC_HZ>           (when ADC_HZ given)
-#   TS1_RPT=yes|no                                  (did the console answer RPT)
-#   TS1_RPT_FREQS=label=Hz,...                      (every Hz line RPT printed)
-#
-# RPT (Paul, Turn Island Systems, 2026-12): the v2.x dashboard's status report,
-# clock frequencies included.  Sent in its OWN exchange after STAT, so its text
-# never reaches the STAT parsing (lock above all).  Unknown on v1.x: then STAT
-# alone, as before.  ⚠ Parsed defensively: no captured RPT transcript yet
-# (out[N] lines or "<label>: N Hz" lines).  Add one to tests/fixtures/ts1/.
 #
 # Usage: ts1-probe.sh [ADC_HZ]     e.g. ts1-probe.sh 129600000
 # The TS-1 presents as an Adafruit Trinket M0 (USB 239a:801e); the
 # firmware banner disambiguates it from any other Trinket.
-# READ-ONLY: CR, "?", STAT and RPT.  Never TX, SAVE, DEFAULT, UPDATE or a setting.
 set -u
 ADC_HZ="${1:-}"
 
@@ -38,10 +29,6 @@ if [ -n "${TS1_PROBE_STAT_FILE:-}" ]; then
     [ -r "$TS1_PROBE_STAT_FILE" ] || { echo "TS1_PRESENT=no"; echo "TS1_ERROR=TS1_PROBE_STAT_FILE unreadable: $TS1_PROBE_STAT_FILE"; exit 1; }
     port="(file) $TS1_PROBE_STAT_FILE"
     out=$(cat "$TS1_PROBE_STAT_FILE")
-    rpt_asked=""; rpt=""
-    if [ -n "${TS1_PROBE_RPT_FILE:-}" ] && [ -r "$TS1_PROBE_RPT_FILE" ]; then
-        rpt_asked=1; rpt=$(cat "$TS1_PROBE_RPT_FILE")
-    fi
 else
 
 port=""
@@ -78,19 +65,6 @@ out=$(
     timeout 5 cat <&3 &
     CATPID=$!
     sleep 4
-    kill $CATPID 2>/dev/null
-    wait $CATPID 2>/dev/null
-    exec 3>&-
-)
-# RPT in its own exchange (read-only status report, v2.x).
-rpt_asked=1
-rpt=$(
-    exec 3<>"$port" || exit
-    printf '\r' >&3; sleep 0.3
-    printf 'RPT\r' >&3
-    timeout 5 cat <&3 &
-    CATPID=$!
-    sleep 3
     kill $CATPID 2>/dev/null
     wait $CATPID 2>/dev/null
     exec 3>&-
@@ -143,28 +117,11 @@ ref=$(printf '%s' "$refline" | grep -oE '[0-9,]+ *Hz' | tr -d ', ' | sed 's/Hz//
 [ -n "$ref" ] && echo "TS1_REF_HZ=$ref"
 src=$(printf '%s' "$refline" | grep -oiE '\((external|internal)\)' | tr -d '()' | tr 'A-Z' 'a-z')
 [ -n "$src" ] && echo "TS1_REF_SOURCE=$src"
-_outhz() {  # _outhz N [TEXT] -> integer Hz of the "out[N]:" line (default: STAT)
-    printf '%s' "${2-$out}" | tr -d '\r' | grep -m1 -E "^ *out\[$1\]:" | grep -oE '[0-9,]+(\.[0-9]+)? *Hz' | tail -1 | tr -d ', ' | sed 's/Hz//' | cut -d. -f1
+_outhz() {  # _outhz N -> integer Hz of the "out[N]:" line
+    printf '%s' "$out" | grep -m1 -E "^ *out\[$1\]:" | grep -oE '[0-9,]+\.[0-9]+ *Hz' | tr -d ', ' | sed 's/Hz//' | cut -d. -f1
 }
-# RPT: answered when it printed at least one frequency.  "<label>: N Hz" lines
-# become TS1_RPT_FREQS; REF OUT comes from out[2] or a line naming REF OUT.
-rpt_freqs=""; rpt_refout=""; rpt_tx=""
-if [ -n "${rpt_asked:-}" ]; then
-    rpt_body=$(printf '%s' "$rpt" | tr -d '\r' | grep -vE '(^|>) *RPT *$')
-    rpt_freqs=$(printf '%s\n' "$rpt_body" | grep -E '[0-9,]+(\.[0-9]+)? *Hz' | while IFS= read -r l; do
-        lab=$(printf '%s' "$l" | sed -E 's/ *[:=].*//; s/^ +//; s/ +$//')
-        hz=$(printf '%s' "$l" | grep -oE '[0-9,]+(\.[0-9]+)? *Hz' | tail -1 | tr -d ', ' | sed 's/Hz//' | cut -d. -f1)
-        [ -n "$hz" ] && printf '%s=%s,' "$lab" "$hz"
-    done | sed 's/,$//')
-    rpt_refout=$(_outhz 2 "$rpt_body")
-    [ -n "$rpt_refout" ] || rpt_refout=$(printf '%s\n' "$rpt_body" | grep -m1 -iE 'ref[ _-]?out' | grep -oE '[0-9,]+(\.[0-9]+)? *Hz' | tail -1 | tr -d ', ' | sed 's/Hz//' | cut -d. -f1)
-    rpt_tx=$(_outhz 1 "$rpt_body")
-    if [ -n "$rpt_freqs" ]; then echo "TS1_RPT=yes"; echo "TS1_RPT_FREQS=$rpt_freqs"
-    else echo "TS1_RPT=no"; fi
-fi
 tx=$(printf '%s' "$out" | grep -m1 -iE '^Output frequency' | grep -oE '[0-9,]+\.[0-9]+' | tr -d ',' | cut -d. -f1)
 [ -n "$tx" ] || tx=$(_outhz 1)
-[ -n "$tx" ] || tx="$rpt_tx"
 # A carrier outside any plausible plan (an output disabled -> 0 Hz, or a
 # retuned out[1]) must not reach setup-station, which would arm T6 over DC.
 if [ -n "$tx" ] && { [ "$tx" -lt 1000000 ] || [ "$tx" -gt 200000000 ]; }; then
@@ -173,7 +130,6 @@ if [ -n "$tx" ] && { [ "$tx" -lt 1000000 ] || [ "$tx" -gt 200000000 ]; }; then
 fi
 [ -n "$tx" ] && echo "TS1_TX_HZ=$tx"
 refout=$(_outhz 2)
-[ -n "$refout" ] || refout="$rpt_refout"
 [ -n "$refout" ] && echo "TS1_REF_OUT_HZ=$refout"
 if [ -n "${tx:-}" ] && [ -n "$ADC_HZ" ] && [ "$ADC_HZ" -gt 0 ]; then
     # Fold TX into the first Nyquist zone. Reduce modulo the sample rate
