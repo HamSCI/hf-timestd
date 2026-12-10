@@ -159,3 +159,28 @@ def test_no_trinket_link_reads_absent(tmp_path):
     r = _probe_port(str(tmp_path / 'usb-Adafruit_Trinket_M0_*'))
     assert r.returncode == 1
     assert 'TS1_PRESENT=no' in r.stdout
+
+
+# The real v2.6 STAT reply (KC4AAA-1, 2026-12-10 01:35Z).  It names the clock
+# sent to the RX888 "Reference clock output frequency:", a line the probe did
+# not read, so TS1_REF_OUT_HZ was missing on v2.6.  (v2.6 has no RPT command:
+# "Command not found".  REPORT [0-3] SETS the report level -- never send it.)
+V26 = FIXTURES / 'stat-v2.6-kc4aaa-1-20261210.txt'
+
+
+def test_v26_real_transcript(tmp_path):
+    kv = probe(V26.read_text(), tmp_path)
+    assert kv['TS1_GPS_LOCK'] == 'yes'
+    assert kv['TS1_SATS'] == '13'
+    assert kv['TS1_MODE'] == 'GPS-PPS'
+    assert kv['TS1_REF_HZ'] == '27000000'
+    assert kv['TS1_REF_SOURCE'] == 'external'
+    assert kv['TS1_TX_HZ'] == '84225000'
+    assert kv['TS1_REF_OUT_HZ'] == '27000000'
+    assert kv['TS1_INJECTED_HZ'] == '45375000'
+
+
+def test_probe_never_sends_report_or_a_setting():
+    src = PROBE.read_text()
+    for cmd in ('REPORT', 'RPT', 'TX ', 'SAVE', 'DEFAULT', 'UPDATE', 'REFOUT', 'MOD ', 'PLL '):
+        assert f"printf '{cmd}" not in src

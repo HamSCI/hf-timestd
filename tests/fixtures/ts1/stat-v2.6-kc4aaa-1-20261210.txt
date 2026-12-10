@@ -1,0 +1,7 @@
+STAT
+Reference clock(external): 27,000,000 Hz
+Output frequency: 84,225,000.000000 Hz
+Reference clock output frequency: 27,000,000.000000 Hz
+GPS  locked, 13 satellites in view
+Mode: GPS-PPS
+TS>

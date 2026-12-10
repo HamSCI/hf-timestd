@@ -13,7 +13,8 @@
 #   TS1_REF_SOURCE=external|internal                (internal = REF IN dead:
 #                                                    the B4 09-28 / AI6VN fault)
 #   TS1_TX_HZ=84225000
-#   TS1_REF_OUT_HZ=27000000                         ("out[N]" dialect: out[2], to the RX888)
+#   TS1_REF_OUT_HZ=27000000                         (to the RX888: out[2], or v2.6's
+#                                                    "Reference clock output frequency")
 #   TS1_INJECTED_HZ=<alias under ADC_HZ>           (when ADC_HZ given)
 #
 # Usage: ts1-probe.sh [ADC_HZ]     e.g. ts1-probe.sh 129600000
@@ -130,6 +131,9 @@ if [ -n "$tx" ] && { [ "$tx" -lt 1000000 ] || [ "$tx" -gt 200000000 ]; }; then
 fi
 [ -n "$tx" ] && echo "TS1_TX_HZ=$tx"
 refout=$(_outhz 2)
+# "Output frequency" dialect (v2.6, KC4AAA-1 2026-12-10): the clock to the
+# RX888 is "Reference clock output frequency: 27,000,000.000000 Hz".
+[ -n "$refout" ] || refout=$(printf '%s' "$out" | tr -d '\r' | grep -m1 -iE '^ *Reference clock output frequency' | grep -oE '[0-9,]+(\.[0-9]+)? *Hz' | tr -d ', ' | sed 's/Hz//' | cut -d. -f1)
 [ -n "$refout" ] && echo "TS1_REF_OUT_HZ=$refout"
 if [ -n "${tx:-}" ] && [ -n "$ADC_HZ" ] && [ "$ADC_HZ" -gt 0 ]; then
     # Fold TX into the first Nyquist zone. Reduce modulo the sample rate
