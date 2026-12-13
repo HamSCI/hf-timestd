@@ -311,6 +311,8 @@ class AuthorityManager:
         t3_admitted: Optional[bool] = None,
         a_level_provenance_provider: Optional[Callable[[], str]] = None,
         chain_delay_path: Optional[Path] = None,
+        chain_delay_sigma_ns: Optional[float] = None,
+        chain_delay_source: str = "measured",
     ):
         self.probes = list(probes)
         # Standard timing fields (spec 2026-12-13-standard-timing-fields).
@@ -322,6 +324,13 @@ class AuthorityManager:
         # above T1 with when, for the holdover fields.
         self.a_level_provenance_provider = a_level_provenance_provider
         self.chain_delay_path = Path(chain_delay_path) if chain_delay_path else None
+        # The station's T6 chain record from its config ([timing.t6_pps]
+        # delay_budget_sigma_ns, delay_budget_source): u_chain, and whether it
+        # was measured on the station's own parts or modelled from typical
+        # values plus its reported cables.
+        self.chain_delay_sigma_ns = (
+            float(chain_delay_sigma_ns) if chain_delay_sigma_ns is not None else None)
+        self.chain_delay_source = chain_delay_source
         self._t4_ptp = False
         self._last_good_tier: Optional[str] = None
         self._last_good_utc: Optional[datetime] = None
@@ -1449,7 +1458,10 @@ class AuthorityManager:
         """The judge's T6 chain-delay sigma, or None (no path, no file, no
         record, anything malformed).  Read only."""
         if self.chain_delay_path is None:
-            return None
+            sigma = self.chain_delay_sigma_ns
+            if sigma is None:
+                return None
+            return sigma if 0.0 < sigma <= CHAIN_CALIBRATION_MAX_NS else None
         try:
             data = json.loads(self.chain_delay_path.read_text(encoding="utf-8"))
             if not isinstance(data, dict) or data.get("schema") != 1 or "offset_ns" not in data:
@@ -1481,6 +1493,7 @@ class AuthorityManager:
             sigma_ns=None if self._sigma_is_trust_default else state.sigma_ns,
             t4_ptp=self._t4_ptp,
             chain_delay_sigma_ns=self._chain_delay_sigma_ns(),
+            chain_delay_source=self.chain_delay_source,
             coasting_from=self._last_good_tier if active == "T1" else None,
             coast_s=coast_s,
             holdover_rate_ppm=unmeasured_rate_sigma_ppm(state.a_level),

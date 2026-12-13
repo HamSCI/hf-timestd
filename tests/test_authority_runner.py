@@ -198,6 +198,20 @@ class TestBuildAuthorityRunnerFromConfig(unittest.TestCase):
         # The judge's t6_chain_delay.json is a T6-vs-lower-tier plane offset,
         # not the chain-delay calibration study: not wired (final review).
         self.assertIsNone(runner.manager.chain_delay_path)
+        cal = build_authority_runner_from_config(
+            config={"timing": {"t6_pps": {"delay_budget_ns": 32,
+                                           "delay_budget_sigma_ns": 15,
+                                           "delay_budget_source": "model"}}},
+            fusion_status_path=self.tmp / "f2.json",
+            authority_output_path=self.tmp / "a2.json")
+        self.assertEqual((cal.manager.chain_delay_sigma_ns, cal.manager.chain_delay_source),
+                         (15.0, "model"))
+        odd = build_authority_runner_from_config(
+            config={"timing": {"t6_pps": {"delay_budget_sigma_ns": 15,
+                                           "delay_budget_source": "guessed"}}},
+            fusion_status_path=self.tmp / "f3.json",
+            authority_output_path=self.tmp / "a3.json")
+        self.assertIsNone(odd.manager.chain_delay_sigma_ns)   # an unknown source claims nothing
         bare = build_authority_runner_from_config(
             config={}, fusion_status_path=self.tmp / "f.json",
             authority_output_path=self.tmp / "a.json")

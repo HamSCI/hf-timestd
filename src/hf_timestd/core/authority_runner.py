@@ -531,6 +531,22 @@ def build_authority_runner_from_config(
     # chain's calibration the spec means, so T6 publishes the placeholder
     # floor until a per-station chain calibration exists.
     chain_delay_path = None
+    # The station's own chain record, when it has one: [timing.t6_pps]
+    # delay_budget_sigma_ns (u_chain, ns) and delay_budget_source ("measured"
+    # on its own parts, or "model" from typical values plus its reported
+    # cables).  An unknown source claims nothing: the placeholder stands.
+    chain_delay_sigma_ns = None
+    chain_delay_source = str(t6_cfg.get("delay_budget_source") or "measured").strip().lower()
+    if t6_cfg.get("delay_budget_sigma_ns") is not None:
+        if chain_delay_source in ("measured", "model"):
+            try:
+                chain_delay_sigma_ns = float(t6_cfg["delay_budget_sigma_ns"])
+            except (TypeError, ValueError):
+                log.warning("[timing.t6_pps] delay_budget_sigma_ns=%r is not a number; "
+                            "T6 keeps the placeholder floor", t6_cfg["delay_budget_sigma_ns"])
+        else:
+            log.warning("[timing.t6_pps] delay_budget_source=%r is neither 'measured' nor "
+                        "'model'; T6 keeps the placeholder floor", chain_delay_source)
     manager = AuthorityManager(
         probes=probes,
         output_path=authority_output_path,
@@ -564,6 +580,8 @@ def build_authority_runner_from_config(
         t3_policy=t3_policy,
         a_level_provenance_provider=lambda: _a_provenance,
         chain_delay_path=chain_delay_path,
+        chain_delay_sigma_ns=chain_delay_sigma_ns,
+        chain_delay_source=chain_delay_source,
     )
     # Warm start: a restart (a deploy) must not withhold T3 for a whole
     # window.  The seed reads the last STABILITY_HISTORY_MIN minutes of the

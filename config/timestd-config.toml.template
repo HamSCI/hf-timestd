@@ -599,6 +599,15 @@ description = "BPSK_PPS"
 #                                  # timestamp error being absorbed here, so do
 #                                  # NOT widen it; the radiod filter group delay
 #                                  # has its own term below.
+# delay_budget_sigma_ns = 5        # u_chain: the standard uncertainty of
+#                                  # delay_budget_ns, in ns, once the site has a
+#                                  # chain record.  Unset = no record: T6 publishes
+#                                  # time_floor_source "placeholder" with 100 ns.
+#                                  # Values above 1000 ns are refused (placeholder).
+# delay_budget_source = "measured" # "measured": this receiver's own parts on a
+#                                  # bench (time_floor_source "chain-delay");
+#                                  # "model": typical TS-1 values plus the site's
+#                                  # reported cables ("chain-model").
 # labeling_convention = "content"  # What a T6 label MEANS.
 #                                  #   "content" (default) — the antenna
 #                                  #     instant.  Only the µs-class analog

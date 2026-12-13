@@ -164,3 +164,20 @@ def test_a_hamsci_dsp_without_standard_timing_costs_the_fields_not_the_file(tmp_
     _mgr(tmp_path, [FakeProbe(_t6())]).tick()
     d = _read(tmp_path)
     assert "utc_published" in d and "time_uncertainty_ns" not in d
+
+
+# --- the chain record lives in the station's T6 config (12-13) -------------------
+
+def test_a_configured_measured_chain_says_chain_delay(tmp_path):
+    _mgr(tmp_path, [FakeProbe(_t6())], chain_delay_sigma_ns=5.0).tick()
+    d = _read(tmp_path)
+    assert d["time_floor_source"] == "chain-delay"
+    want = standard_timing(t_level="T6", a_level="A1", a_level_provenance="assumed",
+                           sigma_ns=d["sigma_ns"], chain_delay_sigma_ns=5.0)
+    assert d["time_uncertainty_ns"] == want["time_uncertainty_ns"]
+
+
+def test_a_configured_model_chain_says_chain_model(tmp_path):
+    _mgr(tmp_path, [FakeProbe(_t6())], chain_delay_sigma_ns=15.0,
+         chain_delay_source="model").tick()
+    assert _read(tmp_path)["time_floor_source"] == "chain-model"

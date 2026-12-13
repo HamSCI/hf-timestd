@@ -24,7 +24,7 @@ and later the PSWS uploads all say the same thing the same way.  Nothing is remo
 | `time_method` | HamSCI terms (below) | How the time reached the station and how the station took it |
 | `frequency_source` | `GNSS`, `INTERNAL_OSCILLATOR` | What clocks the sample rate (today's A1 / A0) |
 | `frequency_provenance` | `observed`, `attested`, `assumed` | How the station knows `frequency_source` (today's `a_level_provenance`) |
-| `time_floor_source` | `chain-delay`, `placeholder`, `method` | Where the Type B floor came from: the station's own chain-delay record (T6), a placeholder, or the method's table value |
+| `time_floor_source` | `chain-delay`, `chain-model`, `placeholder`, `method` | Where the Type B floor came from: the station's own measured chain record (T6), a chain modelled from typical values plus its reported cables (T6), a placeholder, or the method's table value |
 | `traceability_ref` | string or null | The station-facts record of its timing chain (option D); null until that dataset exists |
 
 ## The mapping from today's labels
@@ -57,7 +57,9 @@ first draft's 5 ns placeholder claimed a calibration no station has.)  u_bias = 
 ≈ 87 ns covers the pulse reader's known sub-sample bias of up to ±150 ns (uniform), whose fix
 (hf-timestd c8f9d03e) has shipped but has not been measured on live data; a live measurement retires
 or resizes the term.  So an unmeasured T6 station publishes u_B ≈ 132 ns, and a measured one about
-90 ns until the reader bias is measured.  A bench method for measuring both terms was proposed 2026-12-13.
+90 ns until the reader bias is measured.  A bench method for measuring both terms was proposed 2026-12-13.  The record lives in `[timing.t6_pps]` as `delay_budget_sigma_ns` and `delay_budget_source`
+("measured" → `chain-delay`, "model" → `chain-model`; added 2026-12-13, Michael: most stations will
+be modelled from a few bench measurements, never measured themselves).
 
 The other floors read the shared doc's "uncertainty today" column as a roughly 95 % bound (the upper end
 where it gives a range) and halve it, so each sits as a standard uncertainty: T6 10 ns, T5 1 ms,
