@@ -34,7 +34,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Protocol, Sequence, Tuple, TYPE_CHECKING
 
+from hamsci_dsp.timing import standard_timing
+
+from hf_timestd.core.chain_delay_store import ChainDelayRecord
 from hf_timestd.core.clock_stability import phase_point_from_summary
+from hf_timestd.core.t6_holdover import unmeasured_rate_sigma_ppm
 from hf_timestd.core.t3_admission import AdmissionMode
 from hf_timestd.core.t3_admission_policy import (
     AdmissionDecision, MinuteEvidence, T3AdmissionPolicy)
@@ -304,8 +308,22 @@ class AuthorityManager:
         registration_store: Optional["RegistrationStore"] = None,
         t3_policy: Optional[T3AdmissionPolicy] = None,
         t3_admitted: Optional[bool] = None,
+        a_level_provenance_provider: Optional[Callable[[], str]] = None,
+        chain_delay_path: Optional[Path] = None,
     ):
         self.probes = list(probes)
+        # Standard timing fields (spec 2026-12-13-standard-timing-fields).
+        # How we know the A-level (observed / attested / assumed; "assumed"
+        # when nobody says), the offset judge's T6 chain-delay record (read
+        # only, never through ChainDelayStore, whose load() moves a corrupt
+        # file aside and rewrites on an identity change: that file is the
+        # judge's), whether T4 rides a PHC refclock, and the last tier held
+        # above T1 with when, for the holdover fields.
+        self.a_level_provenance_provider = a_level_provenance_provider
+        self.chain_delay_path = Path(chain_delay_path) if chain_delay_path else None
+        self._t4_ptp = False
+        self._last_good_tier: Optional[str] = None
+        self._last_good_utc: Optional[datetime] = None
         # Task A6: the admission policy decides each minute whether T3 may
         # hold authority (``[timing.t3] admission``).  While T3 stays
         # unadmitted its probe result reads unavailable with the
@@ -555,6 +573,7 @@ class AuthorityManager:
                 flags = list(flags) + ["TIMING_DISAGREEMENT"]
 
         self._note_transition(active)
+        self._note_standard_inputs(results, active)
         host_clock = self._assess_host_clock(results)
         state = self._build_state(results, active, witnesses, flags, inflate_ns,
                                   host_clock=host_clock)
@@ -1406,6 +1425,51 @@ class AuthorityManager:
         self._t6_battery_blocks = (
             int(blocks) if isinstance(blocks, (int, float)) else None)
 
+    def _note_standard_inputs(self, results: Dict[str, ProbeResult],
+                              active: Optional[str]) -> None:
+        """Inputs the standard timing fields need that the state lacks."""
+        t4 = results.get("T4")
+        detail = getattr(t4, "detail", None) or {}
+        names = [str(detail.get(k) or "") for k in ("reference_id", "name")]
+        self._t4_ptp = any(n.upper().startswith("PHC") or "PTP" in n.upper()
+                           for n in names)
+        if active in ("T2", "T3", "T4", "T5", "T6"):
+            self._last_good_tier = active
+            self._last_good_utc = self.now_fn()
+
+    def _chain_delay_sigma_ns(self) -> Optional[float]:
+        """The judge's T6 chain-delay sigma, or None (no path, no file, no
+        record, anything malformed).  Read only."""
+        if self.chain_delay_path is None:
+            return None
+        try:
+            data = json.loads(self.chain_delay_path.read_text(encoding="utf-8"))
+            if not isinstance(data, dict) or data.get("schema") != 1 or "offset_ns" not in data:
+                return None
+            return float(ChainDelayRecord.from_dict(data).sigma_ns)
+        except Exception:  # noqa: BLE001 -- a bad record means the placeholder
+            return None
+
+    def _standard_fields(self, state: AuthorityState) -> dict:
+        active = state.t_level_active
+        coast_s = 0.0
+        if active == "T1" and self._last_good_utc is not None:
+            coast_s = max(0.0, (self.now_fn() - self._last_good_utc).total_seconds())
+        provenance = "assumed"
+        if self.a_level_provenance_provider is not None:
+            provenance = self.a_level_provenance_provider()
+        return standard_timing(
+            t_level=active,
+            a_level=state.a_level,
+            a_level_provenance=provenance,
+            sigma_ns=state.sigma_ns,
+            t4_ptp=self._t4_ptp,
+            chain_delay_sigma_ns=self._chain_delay_sigma_ns(),
+            coasting_from=self._last_good_tier if active == "T1" else None,
+            coast_s=coast_s,
+            holdover_rate_ppm=unmeasured_rate_sigma_ppm(state.a_level),
+        )
+
     def _write_state(self, state: AuthorityState) -> None:
         payload: dict = {
             "schema": SCHEMA_VERSION,
@@ -1502,6 +1566,13 @@ class AuthorityManager:
             self._published_summary = summary if isinstance(summary, dict) else None
         except Exception as e:
             log.debug("registration_block raised: %s", e)
+
+        # Additive v1 extension (2026-12-13): the nine standard timing
+        # fields beside the T/A labels.  Never costs authority.json.
+        try:
+            payload.update(self._standard_fields(state))
+        except Exception as e:  # noqa: BLE001
+            log.debug("standard timing fields raised: %s", e)
 
         try:
             self.output_path.parent.mkdir(parents=True, exist_ok=True)

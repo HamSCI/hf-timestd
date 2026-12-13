@@ -1,0 +1,128 @@
+"""authority.json publishes the nine standard timing fields beside the T/A labels.
+
+Plan: docs/superpowers/plans/2026-12-13-standard-timing-fields.md, Task 2."""
+import json
+from datetime import datetime, timedelta, timezone
+
+from hamsci_dsp import timing as dsp_timing
+from hamsci_dsp.timing import STANDARD_TIMING_KEYS, standard_timing
+
+from hf_timestd.core import authority_manager as am_mod
+from hf_timestd.core.authority_manager import AuthorityManager, ProbeResult, TRUST_SIGMA_MS
+
+
+class FakeProbe:
+    def __init__(self, result):
+        self.t_level = result.t_level
+        self.result = result
+
+    def poll(self):
+        return self.result
+
+
+class Clock:
+    def __init__(self):
+        self.t = datetime(2026, 12, 13, 12, 0, 0, tzinfo=timezone.utc)
+
+    def __call__(self):
+        return self.t
+
+
+def _t6(sigma_ms=0.00004):
+    return ProbeResult("T6", True, offset_ms=0.0, sigma_ms=sigma_ms, frame="rtp")
+
+
+def _trust(t, detail=None):
+    return ProbeResult(t, True, offset_ms=0.0, sigma_ms=TRUST_SIGMA_MS[t],
+                       frame="sysclock", detail=dict(detail or {}))
+
+
+def _chain_record(path, sigma_ns):
+    path.write_text(json.dumps({
+        "schema": 1, "offset_ns": 310.0, "sigma_ns": sigma_ns, "spread_ns": 20.0,
+        "n": 50, "n_eff": 40.0, "span_s": 3600.0,
+        "learned_from_utc": "2026-12-13T10:00:00Z", "learned_to_utc": "2026-12-13T11:00:00Z",
+        "lower_tier": "T4", "state": "confirmed",
+        "identity": {"pilot_hz": 10e6}, "history": [],
+    }))
+
+
+def _mgr(tmp_path, probes, clock=None, **kw):
+    return AuthorityManager(
+        t3_admitted=True, probes=probes, output_path=tmp_path / "authority.json",
+        a_level_provider=lambda: "A1", upgrade_hysteresis=1,
+        now_fn=clock or Clock(), **kw)
+
+
+def _read(tmp_path):
+    return json.loads((tmp_path / "authority.json").read_text())
+
+
+def test_t6_tick_publishes_chain_delay_floor(tmp_path):
+    rec = tmp_path / "t6_chain_delay.json"
+    _chain_record(rec, 12.0)
+    _mgr(tmp_path, [FakeProbe(_t6())], chain_delay_path=rec,
+         a_level_provenance_provider=lambda: "observed").tick()
+    data = _read(tmp_path)
+    want = standard_timing(t_level="T6", a_level="A1", a_level_provenance="observed",
+                           sigma_ns=data["sigma_ns"], chain_delay_sigma_ns=12.0)
+    assert data["time_floor_source"] == "chain-delay"
+    assert data["time_uncertainty_ns"] == want["time_uncertainty_ns"]
+    assert data["time_method"] == "hamsci:injected-pulse-calibration"
+
+
+def test_unreadable_chain_delay_record_falls_back_and_still_publishes(tmp_path):
+    rec = tmp_path / "t6_chain_delay.json"
+    rec.write_text("not json")
+    _mgr(tmp_path, [FakeProbe(_t6())], chain_delay_path=rec).tick()
+    data = _read(tmp_path)
+    assert data["time_floor_source"] == "placeholder" and "utc_published" in data
+    assert rec.read_text() == "not json"     # the reader never moves the judge's file
+
+
+def test_t4_on_a_phc_refclock_reads_ptp(tmp_path):
+    _mgr(tmp_path, [FakeProbe(_trust("T4", {"reference_id": "PHC0", "stratum": 1}))]).tick()
+    assert _read(tmp_path)["time_method"] == "hamsci:ptp-lan"
+    _mgr(tmp_path, [FakeProbe(_trust("T4", {"reference_id": "C0A800CB (192.168.0.203)"}))]).tick()
+    assert _read(tmp_path)["time_method"] == "hamsci:ntp-lan-stratum1"
+
+
+def test_t1_after_t4_names_t4_and_grows(tmp_path):
+    clock = Clock()
+    t4 = FakeProbe(_trust("T4"))
+    mgr = _mgr(tmp_path, [t4, FakeProbe(_trust("T1"))], clock=clock)
+    mgr.tick()
+    first = _read(tmp_path)
+    assert first["t_level_active"] == "T4"
+    t4.result = ProbeResult("T4", False, reason="down")
+    clock.t += timedelta(seconds=100)
+    mgr.tick()
+    d = _read(tmp_path)
+    assert d["t_level_active"] == "T1"
+    assert (d["time_method"], d["clock_state"]) == ("hamsci:ntp-lan-stratum1", "holdover")
+    assert d["time_uncertainty_ns"] > 2_000_000
+
+
+def test_t1_first_tick_claims_nothing(tmp_path):
+    _mgr(tmp_path, [FakeProbe(_trust("T1"))]).tick()
+    d = _read(tmp_path)
+    assert d["t_level_active"] == "T1"
+    assert (d["time_source"], d["time_uncertainty_ns"]) == ("OTHER", None)
+
+
+def test_provenance_provider_and_default(tmp_path):
+    _mgr(tmp_path, [FakeProbe(_t6())], a_level_provenance_provider=lambda: "attested").tick()
+    assert _read(tmp_path)["frequency_provenance"] == "attested"
+    _mgr(tmp_path, [FakeProbe(_t6())]).tick()
+    assert _read(tmp_path)["frequency_provenance"] == "assumed"
+
+
+def test_a_raising_derivation_omits_the_fields_not_the_file(tmp_path, monkeypatch):
+    def boom(**kw):
+        raise RuntimeError("boom")
+    monkeypatch.setattr(dsp_timing, "standard_timing", boom)
+    monkeypatch.setattr(am_mod, "standard_timing", boom, raising=False)
+    _mgr(tmp_path, [FakeProbe(_t6())]).tick()
+    d = _read(tmp_path)
+    assert "utc_published" in d
+    assert not any(k in d for k in STANDARD_TIMING_KEYS)

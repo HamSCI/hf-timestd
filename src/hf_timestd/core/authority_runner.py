@@ -522,6 +522,14 @@ def build_authority_runner_from_config(
         )
 
     t3_policy = T3AdmissionPolicy(t3_admission_mode(config))
+    # Standard timing fields: how we know the A-level, and the judge's T6
+    # chain-delay record (read only) for the T6 floor.  Deferred import:
+    # cli imports half the package.
+    from hf_timestd.cli import resolve_a_level as _resolve_a_level
+    from hf_timestd.core.offset_judge import DEFAULT_CHAIN_DELAY_PATH
+    _a_provenance = _resolve_a_level(config)[1]
+    chain_delay_path = Path(
+        _judge_cfg.get("chain_delay_path") or DEFAULT_CHAIN_DELAY_PATH)
     manager = AuthorityManager(
         probes=probes,
         output_path=authority_output_path,
@@ -553,6 +561,8 @@ def build_authority_runner_from_config(
         # Task A6: the admission policy, in the mode ``[timing.t3]
         # admission`` names, decides each minute whether T3 holds authority.
         t3_policy=t3_policy,
+        a_level_provenance_provider=lambda: _a_provenance,
+        chain_delay_path=chain_delay_path,
     )
     # Warm start: a restart (a deploy) must not withhold T3 for a whole
     # window.  The seed reads the last STABILITY_HISTORY_MIN minutes of the

@@ -182,6 +182,25 @@ class TestBuildAuthorityRunnerFromConfig(unittest.TestCase):
         self.assertIn("T5", t_levels)
         self.assertEqual(runner.interval_sec, 30.0)
 
+    def test_standard_field_inputs_are_wired(self) -> None:
+        """The manager learns how the A-level is known and where the judge
+        keeps its chain-delay record (standard timing fields, 2026-12-13)."""
+        rec = self.tmp / "chain.json"
+        runner = build_authority_runner_from_config(
+            config={"timing": {
+                "authority_manager": {"a_level": "A1",
+                                      "a_level_attested_by": "remote RX-888 on a GPSDO"},
+                "offset_judge": {"chain_delay_path": str(rec)}}},
+            fusion_status_path=self.tmp / "fusion_status.json",
+            authority_output_path=self.tmp / "authority.json",
+        )
+        self.assertEqual(runner.manager.a_level_provenance_provider(), "attested")
+        self.assertEqual(runner.manager.chain_delay_path, rec)
+        bare = build_authority_runner_from_config(
+            config={}, fusion_status_path=self.tmp / "f.json",
+            authority_output_path=self.tmp / "a.json")
+        self.assertEqual(bare.manager.a_level_provenance_provider(), "assumed")
+
     def test_full_config_registers_all_probes(self) -> None:
         cfg = {
             "timing": {
