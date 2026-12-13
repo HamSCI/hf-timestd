@@ -24,6 +24,8 @@ from pathlib import Path
 
 import pytest
 
+from tests.station_fixture import TEST_LAT, TEST_LON
+
 from hf_timestd.core.fusion_status_writer import FusionStatusWriter
 from hf_timestd.core.multi_broadcast_fusion import (
     CALIBRATION_REFUSAL_LOG_CHANGE_MS,
@@ -57,7 +59,7 @@ def _m(station, freq_mhz, d_clock_ms):
 @pytest.fixture
 def fusion():
     with tempfile.TemporaryDirectory() as td:
-        fu = MultiBroadcastFusion(data_root=Path(td))
+        fu = MultiBroadcastFusion(receiver_lat=TEST_LAT, receiver_lon=TEST_LON, data_root=Path(td))
         fu.kalman_converged = True      # the ±80 ms limit, as on B4
         yield fu
 
@@ -245,7 +247,7 @@ def test_no_outward_walk_in_the_unconverged_window(fusion, stored):
 def test_load_past_the_limit_starts_refused_and_repairs(caplog):
     caplog.set_level(logging.DEBUG, logger=FUSION_LOGGER)
     with tempfile.TemporaryDirectory() as td:
-        first = MultiBroadcastFusion(data_root=Path(td))
+        first = MultiBroadcastFusion(receiver_lat=TEST_LAT, receiver_lon=TEST_LON, data_root=Path(td))
         _store(first, 117.3)
         first.calibration["WWV_10.00"] = BroadcastCalibration(
             station="WWV", frequency_mhz=10.0, offset_ms=1.0,
@@ -254,7 +256,7 @@ def test_load_past_the_limit_starts_refused_and_repairs(caplog):
             hardware_offset_ms=1.0, hardware_converged=True)
         first._save_calibration()
 
-        fu = MultiBroadcastFusion(data_root=Path(td))
+        fu = MultiBroadcastFusion(receiver_lat=TEST_LAT, receiver_lon=TEST_LON, data_root=Path(td))
         fu.kalman_converged = True
         # Kept, not corrected; refused and exposed.
         assert fu.calibration[KEY].hardware_offset_ms == pytest.approx(117.3)
