@@ -195,7 +195,9 @@ class TestBuildAuthorityRunnerFromConfig(unittest.TestCase):
             authority_output_path=self.tmp / "authority.json",
         )
         self.assertEqual(runner.manager.a_level_provenance_provider(), "attested")
-        self.assertEqual(runner.manager.chain_delay_path, rec)
+        # The judge's t6_chain_delay.json is a T6-vs-lower-tier plane offset,
+        # not the chain-delay calibration study: not wired (final review).
+        self.assertIsNone(runner.manager.chain_delay_path)
         bare = build_authority_runner_from_config(
             config={}, fusion_status_path=self.tmp / "f.json",
             authority_output_path=self.tmp / "a.json")

@@ -34,8 +34,6 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Protocol, Sequence, Tuple, TYPE_CHECKING
 
-from hamsci_dsp.timing import standard_timing
-
 from hf_timestd.core.chain_delay_store import ChainDelayRecord
 from hf_timestd.core.clock_stability import phase_point_from_summary
 from hf_timestd.core.t6_holdover import unmeasured_rate_sigma_ppm
@@ -162,6 +160,9 @@ ASYMMETRIC_T3_T2_FORCE_DOWN_MS = 1000.0
 # discipline (T5/T4/T2/T1). Under the RTP-reference invariant these
 # levels do not measure RTP→UTC directly, so we publish offset=0 with
 # a sigma representative of the tier.
+#: Largest u_chain (ns) the T6 floor accepts as a chain-delay calibration.
+CHAIN_CALIBRATION_MAX_NS = 1_000.0
+
 TRUST_SIGMA_MS: Dict[str, float] = {
     # T5 is GPS+PPS *delivered over USB* (LBE-1421 USB-NMEA); its accuracy is
     # USB-bus-jitter floored at µs-to-ms (METROLOGY.md §4.5), not the ~10 µs a
@@ -324,6 +325,9 @@ class AuthorityManager:
         self._t4_ptp = False
         self._last_good_tier: Optional[str] = None
         self._last_good_utc: Optional[datetime] = None
+        # True when the published sigma_ns is the tier's typed trust constant
+        # (TRUST_SIGMA_MS), a Type B figure the method floor already carries.
+        self._sigma_is_trust_default = False
         # Task A6: the admission policy decides each minute whether T3 may
         # hold authority (``[timing.t3] admission``).  While T3 stays
         # unadmitted its probe result reads unavailable with the
@@ -1245,6 +1249,7 @@ class AuthorityManager:
 
         offset_ns: Optional[int] = None
         sigma_ns: Optional[int] = None
+        trust_default = False
         stations: List[str] = []
 
         if active in ("T3", "T6"):
@@ -1299,6 +1304,7 @@ class AuthorityManager:
                 sigma_ns = int(round(a_res.sigma_ms * 1_000_000))
             else:
                 sigma_ns = int(round(TRUST_SIGMA_MS[active] * 1_000_000))
+                trust_default = True
         # active == "T0" or None → offset_ns / sigma_ns remain None
 
         # §4.5 hardening: when the active tier was kept despite an unresolved
@@ -1308,6 +1314,8 @@ class AuthorityManager:
         # itself or the tier selection.
         if offset_ns is not None and inflate_ns > (sigma_ns or 0):
             sigma_ns = inflate_ns
+            trust_default = False
+        self._sigma_is_trust_default = trust_default
 
         return AuthorityState(
             a_level=self.a_level_provider(),
@@ -1446,11 +1454,18 @@ class AuthorityManager:
             data = json.loads(self.chain_delay_path.read_text(encoding="utf-8"))
             if not isinstance(data, dict) or data.get("schema") != 1 or "offset_ns" not in data:
                 return None
-            return float(ChainDelayRecord.from_dict(data).sigma_ns)
+            sigma = float(ChainDelayRecord.from_dict(data).sigma_ns)
         except Exception:  # noqa: BLE001 -- a bad record means the placeholder
             return None
+        # A chain calibration is of order ns.  A sigma above 1 us is some other
+        # quantity (the judge's T6-vs-lower-tier plane sits at ~1 ms), so the
+        # placeholder stands rather than a U in ms.
+        return sigma if 0.0 < sigma <= CHAIN_CALIBRATION_MAX_NS else None
 
     def _standard_fields(self, state: AuthorityState) -> dict:
+        # Imported here: an older hamsci-dsp without standard_timing costs
+        # these fields (the caller catches), never authority.json.
+        from hamsci_dsp.timing import standard_timing
         active = state.t_level_active
         coast_s = 0.0
         if active == "T1" and self._last_good_utc is not None:
@@ -1462,7 +1477,8 @@ class AuthorityManager:
             t_level=active,
             a_level=state.a_level,
             a_level_provenance=provenance,
-            sigma_ns=state.sigma_ns,
+            # A trust tier's sigma IS its Type B floor; count it once (u_A = 0).
+            sigma_ns=None if self._sigma_is_trust_default else state.sigma_ns,
             t4_ptp=self._t4_ptp,
             chain_delay_sigma_ns=self._chain_delay_sigma_ns(),
             coasting_from=self._last_good_tier if active == "T1" else None,

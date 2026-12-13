@@ -126,3 +126,41 @@ def test_a_raising_derivation_omits_the_fields_not_the_file(tmp_path, monkeypatc
     d = _read(tmp_path)
     assert "utc_published" in d
     assert not any(k in d for k in STANDARD_TIMING_KEYS)
+
+
+# --- final-review fixes ---------------------------------------------------------
+
+def test_a_plane_scale_sigma_is_not_a_chain_calibration(tmp_path):
+    """The judge's T6-vs-lower-tier record carries a sigma of order ms (B4 was
+    seeded at 1.1 ms); that is no injection-chain calibration, so T6 keeps the
+    placeholder rather than publishing U in ms."""
+    rec = tmp_path / "t6_chain_delay.json"
+    _chain_record(rec, 1_100_000.0)
+    _mgr(tmp_path, [FakeProbe(_t6())], chain_delay_path=rec).tick()
+    d = _read(tmp_path)
+    assert d["time_floor_source"] == "placeholder"
+    assert d["time_uncertainty_ns"] < 1_000
+
+
+def test_a_trust_tier_counts_its_floor_once(tmp_path):
+    _mgr(tmp_path, [FakeProbe(_trust("T4"))]).tick()
+    assert _read(tmp_path)["time_uncertainty_ns"] == 2_000_000
+    _mgr(tmp_path, [FakeProbe(_trust("T2"))]).tick()
+    assert _read(tmp_path)["time_uncertainty_ns"] == 50_000_000
+
+
+def test_an_anchor_grounded_tier_counts_its_measured_sigma(tmp_path):
+    grounded = ProbeResult("T5", True, offset_ms=0.0, sigma_ms=0.01, frame="rtp",
+                           detail={"rtp_anchor_grounded": True})
+    _mgr(tmp_path, [FakeProbe(grounded)]).tick()
+    d = _read(tmp_path)
+    assert d["sigma_ns"] == 10_000
+    assert d["time_uncertainty_ns"] == round(2 * (10_000**2 + 500_000**2) ** 0.5)
+
+
+def test_a_hamsci_dsp_without_standard_timing_costs_the_fields_not_the_file(tmp_path, monkeypatch):
+    import sys
+    monkeypatch.setitem(sys.modules, "hamsci_dsp.timing", None)   # import raises ImportError
+    _mgr(tmp_path, [FakeProbe(_t6())]).tick()
+    d = _read(tmp_path)
+    assert "utc_published" in d and "time_uncertainty_ns" not in d
