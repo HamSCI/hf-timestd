@@ -45,12 +45,19 @@ and later the PSWS uploads all say the same thing the same way.  Nothing is remo
 | A0 | INTERNAL_OSCILLATOR |
 
 T6's floor comes from each station's own chain-delay record: u_B = sqrt(u_chain² + u_bias²).
-u_chain is that station's chain-delay calibration uncertainty from the chain-delay study; a station
-with no calibration uses the placeholder 5 ns and its snapshot says so (`time_floor_source =
-"placeholder"`, else `"chain-delay"`).  u_bias = 150 ns / sqrt(3) ≈ 87 ns covers the pulse reader's
-known sub-sample bias of up to ±150 ns (uniform), whose fix (hf-timestd c8f9d03e) has shipped but
-has not been measured on live data; a live measurement retires or resizes the term.  So T6 publishes
-about 90 ns until then, not 5 ns.
+u_chain is the uncertainty of the station's analog chain correction, `delay_budget_ns =
+d_mod − d_ant_to_inj` in `[timing.t6_pps]`: d_mod is the TS-1's delay from its PPS to the phase
+flip at the injection point, and d_ant_to_inj the antenna run before injection.  Under the content
+labeling convention only this path enters a T6 label; cable after the injection point is common to
+signal and pulse and cancels, and radiod's filter latency is not part of the label.  A station that
+has not measured its chain runs on the 200 ns default for d_mod (the TS-1 designer's "under 200 ns")
+and subtracts no antenna run, so it uses the placeholder u_chain = 100 ns and its snapshot says so
+(`time_floor_source = "placeholder"`, else `"chain-delay"`).  (Amended 2026-12-13, Michael: the
+first draft's 5 ns placeholder claimed a calibration no station has.)  u_bias = 150 ns / sqrt(3)
+≈ 87 ns covers the pulse reader's known sub-sample bias of up to ±150 ns (uniform), whose fix
+(hf-timestd c8f9d03e) has shipped but has not been measured on live data; a live measurement retires
+or resizes the term.  So an unmeasured T6 station publishes u_B ≈ 132 ns, and a measured one about
+90 ns until the reader bias is measured.  A bench method for measuring both terms was proposed 2026-12-13.
 
 The other floors read the shared doc's "uncertainty today" column as a roughly 95 % bound (the upper end
 where it gives a range) and halve it, so each sits as a standard uncertainty: T6 10 ns, T5 1 ms,
