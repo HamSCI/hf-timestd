@@ -315,6 +315,13 @@ class BpskPpsProbe:
             # judged over.  None on producers older than this change.
             "suspect_criteria": t6.get("suspect_criteria"),
             "battery_blocks": t6.get("battery_blocks"),
+            # The ADC rate the residual walk measured (ppm) and its sigma.
+            # The authority manager latches them while a tier holds, so an
+            # A0 station that loses every source coasts on its own measured
+            # rate rather than the datasheet stand-in.  None below the
+            # recorder's minimum span and on older producers.
+            "residual_rate_ppm": t6.get("residual_rate_ppm"),
+            "residual_rate_sigma_ppm": t6.get("residual_rate_sigma_ppm"),
         }
         # hf-timestd-native (RTP, UTC) anchor — forward into the
         # ProbeResult detail so downstream consumers (authority
