@@ -135,13 +135,19 @@ class TestAuthorityManager(unittest.TestCase):
         self.assertEqual(mgr.tick().t_level_active, "T3")
 
     def test_downgrade_is_immediate(self) -> None:
-        p = FakeProbe("T3", _measure("T3", 0.8, 0.5))
-        mgr = self._mgr([p], upgrade_hysteresis=3)
-        for _ in range(4):
-            mgr.tick()
-        self.assertEqual(mgr._t_active, "T3")
-        p.set(_unavail("T3"))
-        self.assertIsNone(mgr.tick().t_level_active)
+        # With nothing left above T1: an A0 station holds no tier; an A1
+        # station coasts at T1 at once, holding T3's last offset
+        # (METROLOGY §4.5; the manager names T1 itself since 12-14).
+        for a_level, want, offset in (("A0", None, None), ("A1", "T1", 800_000)):
+            p = FakeProbe("T3", _measure("T3", 0.8, 0.5))
+            mgr = self._mgr([p], upgrade_hysteresis=3, a_level=a_level)
+            for _ in range(4):
+                mgr.tick()
+            self.assertEqual(mgr._t_active, "T3")
+            p.set(_unavail("T3"))
+            s = mgr.tick()
+            self.assertEqual(s.t_level_active, want)
+            self.assertEqual(s.rtp_to_utc_offset_ns, offset)
 
     def test_highest_available_level_wins(self) -> None:
         # T4 ranks higher than T3. Both available → T4 active, T3 witness.

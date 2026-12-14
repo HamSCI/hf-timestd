@@ -28,6 +28,15 @@ class Clock:
         return self.t
 
 
+class Mono:
+    """A monotonic clock the test steps by hand."""
+    def __init__(self):
+        self.t = 1000.0
+
+    def __call__(self):
+        return self.t
+
+
 def _t6(sigma_ms=0.00004):
     return ProbeResult("T6", True, offset_ms=0.0, sigma_ms=sigma_ms, frame="rtp")
 
@@ -88,14 +97,15 @@ def test_t4_on_a_phc_refclock_reads_ptp(tmp_path):
 
 
 def test_t1_after_t4_names_t4_and_grows(tmp_path):
-    clock = Clock()
+    clock, mono = Clock(), Mono()
     t4 = FakeProbe(_trust("T4"))
-    mgr = _mgr(tmp_path, [t4, FakeProbe(_trust("T1"))], clock=clock)
+    mgr = _mgr(tmp_path, [t4, FakeProbe(_trust("T1"))], clock=clock, mono_fn=mono)
     mgr.tick()
     first = _read(tmp_path)
     assert first["t_level_active"] == "T4"
     t4.result = ProbeResult("T4", False, reason="down")
     clock.t += timedelta(seconds=100)
+    mono.t += 100.0
     mgr.tick()
     d = _read(tmp_path)
     assert d["t_level_active"] == "T1"
@@ -181,3 +191,123 @@ def test_a_configured_model_chain_says_chain_model(tmp_path):
     _mgr(tmp_path, [FakeProbe(_t6())], chain_delay_sigma_ns=15.0,
          chain_delay_source="model").tick()
     assert _read(tmp_path)["time_floor_source"] == "chain-model"
+
+
+# --- deferred review fixes (12-14) -------------------------------------------
+
+def _coast(tmp_path, a_level="A1", detail=None, **kw):
+    """T4 held for a tick, then T4 down and nothing else up, 100 s later."""
+    clock, mono = Clock(), Mono()
+    t4 = FakeProbe(_trust("T4", detail))
+    mgr = AuthorityManager(
+        t3_admitted=True, probes=[t4], output_path=tmp_path / "authority.json",
+        a_level_provider=lambda: a_level, upgrade_hysteresis=1,
+        now_fn=clock, mono_fn=mono, **kw)
+    mgr.tick()
+    assert _read(tmp_path)["t_level_active"] == "T4"
+    t4.result = ProbeResult("T4", False, reason="down")
+    return mgr, clock, mono
+
+
+def test_t1_is_reachable_without_a_t1_probe(tmp_path):
+    """No probe in production reports T1 (authority_runner builds T6, T5, T4,
+    T3 and T2 probes only), so a coasting station published no tier and the
+    holdover fields never appeared.  METROLOGY §4.5: T1 is "coasting on the
+    GPSDO": A1 holds and a tier at T2 or above held earlier.  The manager now
+    names it itself."""
+    mgr, clock, mono = _coast(tmp_path)
+    clock.t += timedelta(seconds=100)
+    mono.t += 100.0
+    mgr.tick()
+    d = _read(tmp_path)
+    assert d["t_level_active"] == "T1"
+    want = standard_timing(t_level="T1", a_level="A1", a_level_provenance="assumed",
+                           sigma_ns=None, coasting_from="T4", coast_s=100.0,
+                           holdover_rate_ppm=0.01)
+    assert {k: d[k] for k in STANDARD_TIMING_KEYS} == want
+    assert (d["time_source"], d["clock_state"], d["time_method"]) == (
+        "GNSS", "holdover", "hamsci:ntp-lan-stratum1")
+
+
+def test_t1_is_not_claimed_on_a0_or_without_an_earlier_tier(tmp_path):
+    """(A0, T1) is invalid by definition (METROLOGY §4.5), and a station
+    that never held a tier has nothing to coast on: both stay without a tier."""
+    mgr, clock, mono = _coast(tmp_path, a_level="A0")
+    mgr.tick()
+    assert _read(tmp_path)["t_level_active"] is None
+    _mgr(tmp_path, [FakeProbe(ProbeResult("T4", False, reason="down"))]).tick()
+    d = _read(tmp_path)
+    assert d["t_level_active"] is None and d["time_uncertainty_ns"] is None
+
+
+def test_a_manager_named_t1_holds_the_last_offset(tmp_path):
+    """T1 is "const offset at snapshot": a coast after T6 keeps T6's offset
+    rather than the trust tiers' 0."""
+    clock, mono = Clock(), Mono()
+    t6 = FakeProbe(ProbeResult("T6", True, offset_ms=0.25, sigma_ms=0.00004, frame="rtp"))
+    mgr = AuthorityManager(
+        t3_admitted=True, probes=[t6], output_path=tmp_path / "authority.json",
+        a_level_provider=lambda: "A1", upgrade_hysteresis=1, now_fn=clock, mono_fn=mono)
+    mgr.tick()
+    assert _read(tmp_path)["rtp_to_utc_offset_ns"] == 250_000
+    t6.result = ProbeResult("T6", False, reason="down")
+    mono.t += 30.0
+    mgr.tick()
+    d = _read(tmp_path)
+    assert (d["t_level_active"], d["rtp_to_utc_offset_ns"]) == ("T1", 250_000)
+    assert (d["time_method"], d["clock_state"]) == ("hamsci:injected-pulse-calibration", "holdover")
+
+
+def test_t1_ends_when_a_tier_returns(tmp_path):
+    mgr, clock, mono = _coast(tmp_path)
+    mgr.tick()
+    assert _read(tmp_path)["t_level_active"] == "T1"
+    mgr.probes[0].result = _trust("T4")
+    mgr.tick()
+    d = _read(tmp_path)
+    assert (d["t_level_active"], d["clock_state"]) == ("T4", "locked")
+
+
+def test_the_ptp_flag_is_latched_across_the_coast(tmp_path):
+    """T4 rode a PHC refclock, then went down: the coast still came from PTP.
+    The flag was recomputed each tick from the (now empty) T4 detail, so the
+    coast read hamsci:ntp-lan-stratum1."""
+    mgr, clock, mono = _coast(tmp_path, detail={"reference_id": "PHC0", "stratum": 1})
+    mgr.tick()
+    d = _read(tmp_path)
+    assert (d["t_level_active"], d["time_method"]) == ("T1", "hamsci:ptp-lan")
+
+
+def test_the_coast_runs_on_the_monotonic_clock(tmp_path):
+    """A host clock stepped back an hour mid-coast must not shrink the coast
+    to zero (nor a step forward grow it): 100 s passed on the monotonic clock."""
+    mgr, clock, mono = _coast(tmp_path)
+    clock.t -= timedelta(hours=1)
+    mono.t += 100.0
+    mgr.tick()
+    d = _read(tmp_path)
+    want = standard_timing(t_level="T1", a_level="A1", a_level_provenance="assumed",
+                           sigma_ns=None, coasting_from="T4", coast_s=100.0,
+                           holdover_rate_ppm=0.01)
+    assert d["time_uncertainty_ns"] == want["time_uncertainty_ns"]
+    assert d["time_uncertainty_ns"] > 2_000_000
+
+
+def test_a_nan_sigma_keeps_the_file_and_the_fields_with_no_u(tmp_path):
+    """A probe whose sigma is NaN crashed the tick (int(round(nan)) in
+    _build_state), so authority.json went stale; past that, standard_timing
+    raised and the fields vanished.  Now the file and the fields stand, the
+    sigma reads unknown, and U is null."""
+    nan = float("nan")
+    _mgr(tmp_path, [FakeProbe(_t6(sigma_ms=nan))]).tick()
+    d = _read(tmp_path)
+    assert d["t_level_active"] == "T6" and d["sigma_ns"] is None
+    assert set(STANDARD_TIMING_KEYS) <= set(d)
+    assert (d["time_method"], d["clock_state"], d["time_uncertainty_ns"]) == (
+        "hamsci:injected-pulse-calibration", "locked", None)
+    grounded = ProbeResult("T5", True, offset_ms=0.0, sigma_ms=nan, frame="rtp",
+                           detail={"rtp_anchor_grounded": True})
+    _mgr(tmp_path, [FakeProbe(grounded)]).tick()
+    d = _read(tmp_path)
+    assert d["t_level_active"] == "T5"
+    assert (d["time_method"], d["time_uncertainty_ns"]) == ("hamsci:host-pps", None)

@@ -28,6 +28,7 @@ import os
 import re
 import subprocess
 import tempfile
+import time
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -191,6 +192,11 @@ TRUST_SIGMA_MS: Dict[str, float] = {
 GPS_DISCIPLINED_RTP_TIERS = frozenset({"T6", "T5"})
 
 
+def _finite(x) -> bool:
+    """A number that is neither None, NaN nor infinite."""
+    return isinstance(x, (int, float)) and math.isfinite(x)
+
+
 def rtp_to_utc_offset_ms_from_d_clock(d_clock_ms: float) -> float:
     """The T3 rung's offset from a D_clock, in the ruled convention.
 
@@ -294,6 +300,7 @@ class AuthorityManager:
         upgrade_hysteresis: int = 3,
         pair_thresholds_ms: Optional[Dict[frozenset, float]] = None,
         now_fn: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
+        mono_fn: Callable[[], float] = time.monotonic,
         governor_radiod_provider: Optional[Callable[[], Optional[str]]] = None,
         mdns_advertiser: Optional["MdnsFusionAdvertiser"] = None,
         snapshot_store: Optional["AuthoritySnapshotStore"] = None,
@@ -321,7 +328,7 @@ class AuthorityManager:
         # only, never through ChainDelayStore, whose load() moves a corrupt
         # file aside and rewrites on an identity change: that file is the
         # judge's), whether T4 rides a PHC refclock, and the last tier held
-        # above T1 with when, for the holdover fields.
+        # above T1 with when (monotonic), for the holdover fields.
         self.a_level_provenance_provider = a_level_provenance_provider
         self.chain_delay_path = Path(chain_delay_path) if chain_delay_path else None
         # The station's T6 chain record from its config ([timing.t6_pps]
@@ -333,10 +340,14 @@ class AuthorityManager:
         self.chain_delay_source = chain_delay_source
         self._t4_ptp = False
         self._last_good_tier: Optional[str] = None
-        self._last_good_utc: Optional[datetime] = None
+        self._last_good_mono: Optional[float] = None
+        self._last_good_offset_ns: Optional[int] = None
         # True when the published sigma_ns is the tier's typed trust constant
         # (TRUST_SIGMA_MS), a Type B figure the method floor already carries.
         self._sigma_is_trust_default = False
+        # True when the active probe reported a sigma that is NaN or infinite:
+        # the state publishes no sigma (or the trust constant) and U is null.
+        self._sigma_unknown = False
         # Task A6: the admission policy decides each minute whether T3 may
         # hold authority (``[timing.t3] admission``).  While T3 stays
         # unadmitted its probe result reads unavailable with the
@@ -411,6 +422,8 @@ class AuthorityManager:
             else DEFAULT_PAIR_THRESHOLDS_MS
         )
         self.now_fn = now_fn
+        # Elapsed time that must not follow a host-clock step (the T1 coast).
+        self.mono_fn = mono_fn
         self.governor_radiod_provider = governor_radiod_provider
         self.mdns_advertiser = mdns_advertiser
         # V1 fix layer 4 — long-term observability.  When configured,
@@ -908,7 +921,23 @@ class AuthorityManager:
                 and self._avail_counters[lvl] >= self.upgrade_hysteresis
             ):
                 return lvl
+        if self._coasting():
+            return "T1"
         return None
+
+    def _coasting(self) -> bool:
+        """T1 by its definition (METROLOGY §4.5): A1 holds the sample rate and
+        a tier at T2 or above held earlier in this process, so the RTP origin
+        it left still stands.  No probe reports T1 (the runner builds none),
+        so without this the tier, and the holdover fields with it, could never
+        appear.  Asked only when no probe's tier qualifies; (A0, T1) is
+        invalid by definition."""
+        if self._last_good_tier is None:
+            return False
+        try:
+            return str(self.a_level_provider()).strip().upper() == "A1"
+        except Exception:  # noqa: BLE001 -- an unknown A-level claims no coast
+            return False
 
     def _maybe_demote_breached_t6(
         self,
@@ -1259,6 +1288,7 @@ class AuthorityManager:
         offset_ns: Optional[int] = None
         sigma_ns: Optional[int] = None
         trust_default = False
+        sigma_unknown = False
         stations: List[str] = []
 
         if active in ("T3", "T6"):
@@ -1284,8 +1314,10 @@ class AuthorityManager:
                 offset_ns = anchor_offset_ns
             elif a_res.offset_ms is not None:
                 offset_ns = int(round(a_res.offset_ms * 1_000_000))
-            if a_res.sigma_ms is not None:
+            if _finite(a_res.sigma_ms):
                 sigma_ns = int(round(a_res.sigma_ms * 1_000_000))
+            elif a_res.sigma_ms is not None:
+                sigma_unknown = True   # NaN / inf: published as no sigma
             st = a_res.detail.get("stations_used") if a_res.detail else None
             if isinstance(st, list):
                 stations = [str(s) for s in st]
@@ -1309,12 +1341,24 @@ class AuthorityManager:
                 offset_ns = int(round(a_res.offset_ms * 1_000_000))
             else:
                 offset_ns = 0
-            if anchor_grounded and a_res.sigma_ms is not None:
+            if anchor_grounded and _finite(a_res.sigma_ms):
                 sigma_ns = int(round(a_res.sigma_ms * 1_000_000))
             else:
+                # A grounded probe whose sigma is NaN / inf falls back to the
+                # trust constant, as one with none does, but its U is unknown.
+                sigma_unknown = anchor_grounded and a_res.sigma_ms is not None
                 sigma_ns = int(round(TRUST_SIGMA_MS[active] * 1_000_000))
                 trust_default = True
         # active == "T0" or None → offset_ns / sigma_ns remain None
+
+        # T1 named by the manager itself (no T1 probe stands): the coast holds
+        # the last offset a tier at T2 or above published, "const offset at
+        # snapshot" (METROLOGY §4.5), not the trust tiers' 0, which would
+        # throw away a T3 or T6 offset the moment its probe fell.
+        if active in ("T2", "T3", "T4", "T5", "T6"):
+            self._last_good_offset_ns = offset_ns
+        elif active == "T1" and not results["T1"].available:
+            offset_ns = self._last_good_offset_ns
 
         # §4.5 hardening: when the active tier was kept despite an unresolved
         # cross-check disagreement, widen the published uncertainty to cover
@@ -1325,6 +1369,7 @@ class AuthorityManager:
             sigma_ns = inflate_ns
             trust_default = False
         self._sigma_is_trust_default = trust_default
+        self._sigma_unknown = sigma_unknown
 
         return AuthorityState(
             a_level=self.a_level_provider(),
@@ -1444,15 +1489,22 @@ class AuthorityManager:
 
     def _note_standard_inputs(self, results: Dict[str, ProbeResult],
                               active: Optional[str]) -> None:
-        """Inputs the standard timing fields need that the state lacks."""
+        """Inputs the standard timing fields need that the state lacks.
+
+        All three are taken only while a tier above T1 holds, and so stay
+        latched through a coast: a T1 that follows a PTP-fed T4 still names
+        PTP, though the down T4 probe no longer reports its refclock.  The
+        coast's start comes from the monotonic clock, so a host-clock step
+        neither shrinks nor grows it."""
+        if active not in ("T2", "T3", "T4", "T5", "T6"):
+            return
         t4 = results.get("T4")
         detail = getattr(t4, "detail", None) or {}
         names = [str(detail.get(k) or "") for k in ("reference_id", "name")]
         self._t4_ptp = any(n.upper().startswith("PHC") or "PTP" in n.upper()
                            for n in names)
-        if active in ("T2", "T3", "T4", "T5", "T6"):
-            self._last_good_tier = active
-            self._last_good_utc = self.now_fn()
+        self._last_good_tier = active
+        self._last_good_mono = self.mono_fn()
 
     def _chain_delay_sigma_ns(self) -> Optional[float]:
         """The judge's T6 chain-delay sigma, or None (no path, no file, no
@@ -1480,8 +1532,8 @@ class AuthorityManager:
         from hamsci_dsp.timing import standard_timing
         active = state.t_level_active
         coast_s = 0.0
-        if active == "T1" and self._last_good_utc is not None:
-            coast_s = max(0.0, (self.now_fn() - self._last_good_utc).total_seconds())
+        if active == "T1" and self._last_good_mono is not None:
+            coast_s = max(0.0, self.mono_fn() - self._last_good_mono)
         provenance = "assumed"
         if self.a_level_provenance_provider is not None:
             provenance = self.a_level_provenance_provider()
@@ -1490,7 +1542,8 @@ class AuthorityManager:
             a_level=state.a_level,
             a_level_provenance=provenance,
             # A trust tier's sigma IS its Type B floor; count it once (u_A = 0).
-            sigma_ns=None if self._sigma_is_trust_default else state.sigma_ns,
+            sigma_ns=(math.nan if self._sigma_unknown
+                      else None if self._sigma_is_trust_default else state.sigma_ns),
             t4_ptp=self._t4_ptp,
             chain_delay_sigma_ns=self._chain_delay_sigma_ns(),
             chain_delay_source=self.chain_delay_source,
