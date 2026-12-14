@@ -19,9 +19,10 @@
 # reads.  The package copy gets a file only after the package's own driver has run on it
 # (see "The iri2020 package copy" below).
 #
-# IRI_DAT_DIRS and IRI_PKG_DATA_DIRS (space-separated), IRI_SOURCES and IRI_GFZ_URL override
-# discovery and the download sources, for tests (file:// URLs work).  Root ignores
-# IRI_PKG_DATA_DIRS.
+# IRI_DAT_DIRS and IRI_PKG_DATA_DIRS (space-separated), IRI_SOURCES, IRI_GFZ_URL and
+# IRI_FLEET_HOSTS override discovery and the download sources, for tests (file:// URLs work,
+# except for the fleet hosts, which must be https://).  In IRI_SOURCES the word @fleet stands
+# for the fleet copy.  Root ignores IRI_PKG_DATA_DIRS.
 #
 # Sources (in priority order):
 #   1. chain-new.chain-project.net (eCHAIM mirror — updated daily)
@@ -29,7 +30,14 @@
 #      converted by gfz_apf107.py beside this script.  CHAIN returned HTTP 500 for over a day
 #      from 2026-11-29, while irimodel.org served a months-old copy.  GFZ has no IG12, so
 #      ig_rz.dat skips it.
-#   3. irimodel.org (IRI project — slower update cadence)
+#   3. the fleet copy: sigmondb_public.iri_indices on the public hosts (IRI_FLEET_HOSTS, the
+#      hosts chirp-recorder's scout reads), asked anonymously over HTTPS, one host after
+#      another.  wd30 fetches both files from CHAIN once a day and keeps the last copy that
+#      passed these same checks (wsprdaemon-server sigmondb/iri_indices.py), so a station that
+#      missed CHAIN still gets CHAIN's last good file.  iri_fleet_body.py beside this script
+#      takes the body out of the answer and refuses one that does not match its sha256.
+#   4. irimodel.org (IRI project — slower update cadence; since 2026-12 its firewall blocks
+#      automated clients)
 # Every source's file passes the same checks (size, digits, and an age test per file) before
 # install: IRI_MAX_AGE_DAYS for apf107.dat, IG_MAX_AGE_DAYS (default 60) and the month range
 # for ig_rz.dat.
@@ -55,7 +63,11 @@ UA="hf-timestd/update-iri-indices (https://github.com/HamSCI/hf-timestd)"
 
 PRIMARY="https://chain-new.chain-project.net/echaim_downloads"
 FALLBACK="https://irimodel.org/indices"
-SOURCES=${IRI_SOURCES:-"$PRIMARY $FALLBACK"}
+# The fleet copy stands in the source list as this word; fetch_file expands it into one
+# candidate per host in FLEET_HOSTS.
+FLEET_TOKEN="@fleet"
+SOURCES=${IRI_SOURCES:-"$PRIMARY $FLEET_TOKEN $FALLBACK"}
+FLEET_HOSTS=${IRI_FLEET_HOSTS:-"https://db2.wspr.live https://wd1.wsprdaemon.org https://wd2.wsprdaemon.org"}
 GFZ_URL=${IRI_GFZ_URL:-"https://kp.gfz.de/app/files/Kp_ap_Ap_SN_F107_since_1932.txt"}
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 # The package copy hf-timestd reads.  python3.11 matches install.sh (`uv venv --python 3.11`)
@@ -121,6 +133,26 @@ from_gfz() {
         return 1
     fi
     echo "  converted $GFZ_URL to apf107.dat"
+}
+
+# Write file $1 (apf107.dat or ig_rz.dat) from public host $2's sigmondb_public.iri_indices to
+# $3.  Anonymous, https:// only (curl refuses any other protocol, redirects included), 30 s and
+# 20 MB at most.  The name is one of the two constants above, so it goes into the SQL as a
+# literal: the public hosts drop query parameters.
+from_fleet() {
+    local fname="$1" host="$2" dest="$3" raw="$WORK/fleet-$1.json"
+    case "$host" in
+        https://*) ;;
+        *) echo "  skipped fleet host $host (not https)"; return 1 ;;
+    esac
+    rm -f "$raw"
+    download "${host%/}/" "$raw" --proto =https --max-time 30 --max-filesize 20000000 -G \
+        --data-urlencode "query=SELECT name, body, sha256 FROM sigmondb_public.iri_indices WHERE name = '$fname' FORMAT JSONEachRow" \
+        || return 1
+    if ! python3 -I "$SCRIPT_DIR/iri_fleet_body.py" "$fname" "$raw" >"$dest"; then
+        echo "  rejected: $host gave no whole $fname"
+        return 1
+    fi
 }
 
 # Checks every source's file must pass, whatever its origin: size, a digit on the last line and,
@@ -300,6 +332,11 @@ fetch_file() {
     local fname="$1" tmp="$WORK/$1" base url
     local candidates=() first=1
     for base in $SOURCES; do
+        if [ "$base" = "$FLEET_TOKEN" ]; then
+            for h in $FLEET_HOSTS; do candidates+=("$FLEET_TOKEN:$h"); done
+            first=0
+            continue
+        fi
         candidates+=("$base")
         if [ "$first" = 1 ] && [ "$fname" = apf107.dat ]; then
             candidates+=("$GFZ_TOKEN")    # GFZ has no IG12, so ig_rz.dat never comes from it
@@ -312,6 +349,9 @@ fetch_file() {
         if [ "$base" = "$GFZ_TOKEN" ]; then
             url=$GFZ_URL
             from_gfz "$tmp" || continue
+        elif [ "${base#"$FLEET_TOKEN:"}" != "$base" ]; then
+            url="${base#"$FLEET_TOKEN:"} (sigmondb_public.iri_indices)"
+            from_fleet "$fname" "${base#"$FLEET_TOKEN:"}" "$tmp" || continue
         else
             url="$base/$fname"
             download "$url" "$tmp" || continue

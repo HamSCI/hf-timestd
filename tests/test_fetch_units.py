@@ -14,9 +14,9 @@ def test_iri_unit_runs_as_root_and_writes_only_the_two_iri_data_directories():
     u = _unit("timestd-iri-update.service")
     assert "User=root" in u and "ReadWritePaths=-/opt/pharlap_4.7.4/dat/iri2020" in u
     assert "ExecStart=/opt/git/sigmond/hf-timestd/scripts/update-iri-indices.sh" in u
-    # CHAIN 60 + GFZ 180 + irimodel.org 60 s for apf107.dat, CHAIN 60 + irimodel.org 60 s for
-    # ig_rz, plus a 30 s driver test per file
-    assert "TimeoutStartSec=600" in u
+    # CHAIN 60 + GFZ 180 + 3 fleet hosts x 30 + irimodel.org 60 s for apf107.dat (390 s),
+    # CHAIN 60 + 3 x 30 + irimodel.org 60 s for ig_rz (210 s), plus a 30 s driver test per file
+    assert "TimeoutStartSec=900" in u
     # PHaRLAP's directory and the iri2020 package's data directory, nothing else of the venv
     assert [l for l in u.splitlines() if l.startswith("ReadWritePaths=")] == [
         "ReadWritePaths=-/opt/pharlap_4.7.4/dat/iri2020",

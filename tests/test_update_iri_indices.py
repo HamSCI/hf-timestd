@@ -512,3 +512,179 @@ def test_root_always_drops_to_the_verified_owner():
     assert "as+=(--no-new-privs)" in code
     # the uid-0 refusal comes before any exec of the driver
     assert code.index('if [ "$uid" -eq 0 ]; then') < code.index('timeout 30 "${as[@]}" "$drv"')
+
+
+# --- the fleet copy: sigmondb_public.iri_indices on the public hosts ------------------------------
+#
+# wd30 keeps the last good CHAIN copy of each file and publishes it to the public hosts
+# (wsprdaemon-server sigmondb/iri_indices.py).  A station reads it anonymously over HTTPS when
+# CHAIN fails, before irimodel.org.  A fake curl stands in for the hosts: an https:// URL is
+# answered from FLEET_DIR/<host>/<name>.jsonl (exit 22 when absent), anything else goes to the
+# real curl, and every call's arguments land in CURL_LOG.
+
+FAKE_CURL = r"""#!/bin/bash
+printf '%s\x1f' "$@" >>"$CURL_LOG"; echo >>"$CURL_LOG"
+url="${@: -1}" out="" name=""
+args=("$@")
+for ((i = 0; i < ${#args[@]}; i++)); do
+    case "${args[i]}" in
+        -o) out="${args[i+1]}" ;;
+        --data-urlencode) case "${args[i+1]}" in *apf107.dat*) name=apf107.dat ;; *ig_rz.dat*) name=ig_rz.dat ;; esac ;;
+    esac
+done
+case "$url" in
+    https://*)
+        host=${url#https://}; host=${host%%/*}
+        f="$FLEET_DIR/$host/$name.jsonl"
+        [ -n "$name" ] && [ -f "$f" ] || { echo "curl: (22) The requested URL returned error: 404" >&2; exit 22; }
+        cp "$f" "$out" ;;
+    *) exec @REALCURL@ "$@" ;;
+esac
+"""
+
+
+def _fleet_row(name, body, sha=None):
+    import hashlib
+    import json
+    return json.dumps({"name": name, "body": body,
+                       "sha256": sha or hashlib.sha256(body.encode()).hexdigest()}) + "\n"
+
+
+def _fleet_host(tmp_path, host, apf_last=None, igrz=None, rows=None):
+    """A public host serving iri_indices: the two fresh files unless told otherwise."""
+    d = tmp_path / "fleet" / host
+    d.mkdir(parents=True)
+    apf = "y" * 2000 + "\n" + (apf_last or _today() + " fleet") + "\n"
+    (d / "apf107.dat.jsonl").write_text(_fleet_row("apf107.dat", apf))
+    (d / "ig_rz.dat.jsonl").write_text(_fleet_row("ig_rz.dat", igrz or _igrz().replace("end 1", "end 2 fleet")))
+    for name, text in (rows or {}).items():
+        (d / f"{name}.jsonl").write_text(text)
+    return d
+
+
+def _run_fleet(tmp_path, sources, dirs, hosts):
+    import shutil
+    fake = tmp_path / "fakebin"
+    fake.mkdir(exist_ok=True)
+    (fake / "curl").write_text(FAKE_CURL.replace("@REALCURL@", shutil.which("curl")))
+    (fake / "curl").chmod(0o755)
+    log = tmp_path / "curl.log"
+    env = dict(os.environ, IRI_SOURCES=" ".join(s if s == "@fleet" else f"file://{s}" for s in sources),
+               IRI_DAT_DIRS=" ".join(str(d) for d in dirs),
+               IRI_GFZ_URL=f"file://{tmp_path / 'no-gfz.txt'}",
+               IRI_FLEET_HOSTS=" ".join(hosts), FLEET_DIR=str(tmp_path / "fleet"),
+               CURL_LOG=str(log), PATH=f"{fake}:{os.environ['PATH']}")
+    r = subprocess.run(["bash", str(SCRIPT)], env=env, capture_output=True, text=True)
+    calls = [ln.split("\x1f")[:-1] for ln in log.read_text().splitlines()] if log.exists() else []
+    return r, calls
+
+
+def _https_calls(calls):
+    return [c for c in calls if c[-1].startswith("https://")]
+
+
+def test_when_chain_fails_both_files_come_from_the_fleet_before_irimodel(tmp_path):
+    _fleet_host(tmp_path, "wd1.example")
+    later = _source(tmp_path / "irimodel", _today() + " irimodel")
+    d = _stale(tmp_path / "pharlap")
+    r, calls = _run_fleet(tmp_path, [tmp_path / "chain-down", "@fleet", later], [d],
+                          ["https://wd1.example"])
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert _last(d, "apf107.dat") == _today() + " fleet"
+    assert _last(d, "ig_rz.dat") == "end 2 fleet"
+    assert "irimodel" not in r.stdout
+    assert oct((d / "apf107.dat").stat().st_mode & 0o777) == "0o644"
+
+
+def test_the_fleet_read_is_anonymous_https_with_the_identifying_agent(tmp_path):
+    _fleet_host(tmp_path, "wd1.example")
+    d = _stale(tmp_path / "pharlap")
+    r, calls = _run_fleet(tmp_path, [tmp_path / "chain-down", "@fleet"], [d],
+                          ["https://wd1.example"])
+    assert r.returncode == 0, r.stdout + r.stderr
+    fleet = _https_calls(calls)
+    assert len(fleet) == 2
+    for c, name in zip(fleet, ("apf107.dat", "ig_rz.dat")):
+        assert c[-1] == "https://wd1.example/"
+        assert c[c.index("--proto") + 1] == "=https" and "-G" in c
+        q = c[c.index("--data-urlencode") + 1]
+        assert q == ("query=SELECT name, body, sha256 FROM sigmondb_public.iri_indices "
+                     f"WHERE name = '{name}' FORMAT JSONEachRow")
+        assert c[c.index("-A") + 1].startswith("hf-timestd/update-iri-indices")
+        assert "-u" not in c and "--user" not in c
+
+
+def test_a_stale_fleet_copy_goes_through_the_same_checks_and_loses(tmp_path):
+    _fleet_host(tmp_path, "wd1.example", apf_last="26  7 28 old fleet",
+                igrz=_igrz(last=(1, 2026)))
+    later = _source(tmp_path / "irimodel", _today() + " irimodel")
+    d = _stale(tmp_path / "pharlap")
+    r, _ = _run_fleet(tmp_path, [tmp_path / "chain-down", "@fleet", later], [d],
+                      ["https://wd1.example"])
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "days old" in r.stdout and "before this month" in r.stdout
+    assert _last(d, "apf107.dat").endswith(" irimodel")
+    assert _last(d, "ig_rz.dat") == "end 1"
+
+
+def test_a_body_that_does_not_match_its_sha256_is_refused(tmp_path):
+    body = "y" * 2000 + "\n" + _today() + " cut\n"
+    _fleet_host(tmp_path, "wd1.example",
+                rows={"apf107.dat": _fleet_row("apf107.dat", body, sha="0" * 64)})
+    _fleet_host(tmp_path, "wd2.example")
+    d = _stale(tmp_path / "pharlap")
+    r, _ = _run_fleet(tmp_path, [tmp_path / "chain-down", "@fleet"], [d],
+                      ["https://wd1.example", "https://wd2.example"])
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "sha256" in r.stdout + r.stderr
+    assert _last(d, "apf107.dat") == _today() + " fleet"       # from the second host
+
+
+def test_a_host_without_the_row_or_with_two_falls_to_the_next(tmp_path):
+    _fleet_host(tmp_path, "wd1.example", rows={"apf107.dat": "", "ig_rz.dat":
+                _fleet_row("ig_rz.dat", _igrz()) * 2})
+    _fleet_host(tmp_path, "wd2.example")
+    d = _stale(tmp_path / "pharlap")
+    r, calls = _run_fleet(tmp_path, [tmp_path / "chain-down", "@fleet"], [d],
+                          ["https://wd1.example", "https://wd2.example"])
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert _last(d, "apf107.dat") == _today() + " fleet"
+    assert _last(d, "ig_rz.dat") == "end 2 fleet"
+    assert len(_https_calls(calls)) == 4
+
+
+def test_a_down_host_falls_to_the_next(tmp_path):
+    _fleet_host(tmp_path, "wd2.example")
+    d = _stale(tmp_path / "pharlap")
+    r, _ = _run_fleet(tmp_path, [tmp_path / "chain-down", "@fleet"], [d],
+                      ["https://wd1.example", "https://wd2.example"])
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert _last(d, "ig_rz.dat") == "end 2 fleet"
+
+
+def test_a_fleet_host_that_is_not_https_is_never_asked(tmp_path):
+    _fleet_host(tmp_path, "wd1.example")
+    d = _stale(tmp_path / "pharlap")
+    r, calls = _run_fleet(tmp_path, [tmp_path / "chain-down", "@fleet"], [d],
+                          ["http://wd1.example", "file:///etc"])
+    assert r.returncode != 0
+    assert r.stdout.count("not https") == 4
+    assert not [c for c in calls if "wd1.example" in c[-1] or c[-1] == "file:///etc/"]
+    assert _last(d, "apf107.dat") == "23  6 29 stale"
+
+
+def test_a_fresh_chain_means_the_fleet_is_never_asked(tmp_path):
+    chain = _source(tmp_path / "chain", _today() + " chain")
+    _fleet_host(tmp_path, "wd1.example")
+    d = _stale(tmp_path / "pharlap")
+    r, calls = _run_fleet(tmp_path, [chain, "@fleet"], [d], ["https://wd1.example"])
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert not _https_calls(calls)
+    assert _last(d, "apf107.dat").endswith(" chain")
+
+
+def test_the_default_order_is_chain_then_the_fleet_then_irimodel():
+    code = "\n".join(_code_lines())
+    assert 'SOURCES=${IRI_SOURCES:-"$PRIMARY $FLEET_TOKEN $FALLBACK"}' in code
+    assert ('FLEET_HOSTS=${IRI_FLEET_HOSTS:-"https://db2.wspr.live https://wd1.wsprdaemon.org '
+            'https://wd2.wsprdaemon.org"}') in code

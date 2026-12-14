@@ -22,9 +22,10 @@ ExecStart=/opt/git/sigmond/hf-timestd/scripts/update-iri-indices.sh
 Restart=on-failure
 RestartSec=600
 
-# Curl limits: CHAIN 60 + GFZ 180 + irimodel.org 60 s for apf107.dat, CHAIN 60 + irimodel.org 60 s for ig_rz.dat (420 s),
-# plus 30 s per file for the iri2020 driver's test run (480 s), plus slack.
-TimeoutStartSec=600
+# Curl limits: CHAIN 60 + GFZ 180 + three fleet hosts at 30 each + irimodel.org 60 s for apf107.dat
+# (390 s), CHAIN 60 + 90 + irimodel.org 60 s for ig_rz.dat (210 s), plus 30 s per file for the
+# iri2020 driver's test run (660 s), plus slack.
+TimeoutStartSec=900
 
 StandardOutput=journal
 StandardError=journal
