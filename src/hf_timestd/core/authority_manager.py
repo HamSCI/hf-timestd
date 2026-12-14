@@ -357,6 +357,11 @@ class AuthorityManager:
         self._measured_rate_ppm: Optional[float] = None
         self._measured_rate_a_level: Optional[str] = None
         self._a0_coast = False
+        # The rate an A0 coast chose at its start, (ppm, source), held until a
+        # tier at T2 or above returns.  While it stands the coast continues
+        # even if A1 comes back: the RTP origin free-ran, so T1's premise
+        # ("the origin it left still stands") no longer holds.
+        self._a0_coast_rate: Optional[Tuple[float, str]] = None
         # True when the published sigma_ns is the tier's typed trust constant
         # (TRUST_SIGMA_MS), a Type B figure the method floor already carries.
         self._sigma_is_trust_default = False
@@ -948,7 +953,7 @@ class AuthorityManager:
         so without this the tier, and the holdover fields with it, could never
         appear.  Asked only when no probe's tier qualifies; (A0, T1) is
         invalid by definition."""
-        if self._last_good_tier is None:
+        if self._last_good_tier is None or self._a0_coast_rate is not None:
             return False
         try:
             return str(self.a_level_provider()).strip().upper() == "A1"
@@ -966,6 +971,8 @@ class AuthorityManager:
         coast, as in _coasting."""
         if self._last_good_tier is None:
             return False
+        if self._a0_coast_rate is not None:
+            return True   # a coast already under way outlives a returning A1
         try:
             return str(self.a_level_provider()).strip().upper() != "A1"
         except Exception:  # noqa: BLE001
@@ -1540,6 +1547,7 @@ class AuthorityManager:
         self._last_good_tier = active
         self._last_good_mono = self.mono_fn()
         self._last_good_utc = self.now_fn()
+        self._a0_coast_rate = None
         self._note_measured_rate(results.get("T6"))
 
     def _note_measured_rate(self, t6: Optional[ProbeResult]) -> None:
@@ -1552,12 +1560,18 @@ class AuthorityManager:
         detail = getattr(t6, "detail", None) or {}
         ppm = detail.get("residual_rate_ppm")
         sig = detail.get("residual_rate_sigma_ppm")
+        # A sigma of 0 is a rounding artefact (the recorder keeps 4 decimals),
+        # not a perfect oscillator: latched, it froze U for the whole coast.
         if (isinstance(ppm, bool) or isinstance(sig, bool)
-                or not _finite(ppm) or not _finite(sig) or sig < 0):
+                or not _finite(ppm) or not _finite(sig) or sig <= 0):
             return
         try:
             a_level = str(self.a_level_provider()).strip().upper()
         except Exception:  # noqa: BLE001 -- unknown ruler: latch nothing
+            return
+        if a_level != "A0":
+            # Under A1 the walk measured the GPSDO; under an unknown A-level
+            # it may have.  Neither describes a free-running oscillator.
             return
         self._measured_rate_ppm = abs(float(ppm)) + 2.0 * float(sig)
         self._measured_rate_a_level = a_level
@@ -1637,19 +1651,23 @@ class AuthorityManager:
                                  a_level_provenance=provenance, sigma_ns=None)
         last = self._last_good_standard or {}
 
-        a_level = str(state.a_level).strip().upper()
-        if (self._measured_rate_ppm is not None
-                and self._measured_rate_a_level == a_level):
-            rate_ppm, rate_source = self._measured_rate_ppm, "measured"
-        else:
-            rate_ppm = unmeasured_rate_sigma_ppm(state.a_level)
-            rate_source = "unmeasured"
+        # The rate is chosen once, at the coast's start, and held: a GPSDO
+        # that returns mid-coast must not re-price hours of free-running
+        # at its own rate.
+        if self._a0_coast_rate is None:
+            if (self._measured_rate_ppm is not None
+                    and self._measured_rate_a_level == "A0"):
+                self._a0_coast_rate = (self._measured_rate_ppm, "measured")
+            else:
+                self._a0_coast_rate = (
+                    unmeasured_rate_sigma_ppm("A0"), "unmeasured")
+        rate_ppm, rate_source = self._a0_coast_rate
 
         elapsed = math.nan
         if self._last_good_mono is not None:
             try:
                 elapsed = float(self.mono_fn()) - float(self._last_good_mono)
-            except (TypeError, ValueError):
+            except Exception:  # noqa: BLE001 -- a broken clock: U unknown
                 elapsed = math.nan
         elapsed_ok = math.isfinite(elapsed)
         elapsed = max(0.0, elapsed) if elapsed_ok else math.nan
@@ -1660,6 +1678,9 @@ class AuthorityManager:
 
         fields.update(
             clock_state="holdover",
+            # The oscillator that set the drift, whatever the A-level reads
+            # now (unknown, or an A1 that returned mid-coast).
+            frequency_source="INTERNAL_OSCILLATOR",
             time_source=last.get("time_source") or "OTHER",
             time_method=A0_COAST_METHOD,
             time_floor_source=last.get("time_floor_source"),

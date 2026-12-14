@@ -540,3 +540,61 @@ def test_the_t6_probe_forwards_the_measured_residual_rate(tmp_path):
     r = BpskPpsProbe(status_path=status, now_fn=lambda: now).poll()
     assert r.available, r.reason
     assert (r.detail["residual_rate_ppm"], r.detail["residual_rate_sigma_ppm"]) == (0.42, 0.003)
+
+
+# --- review fixes (12-14) -------------------------------------------------------
+
+def test_a_zero_sigma_rate_is_not_a_measurement(tmp_path):
+    """The recorder rounds the rate to 4 decimals, so a tiny rate arrives as
+    (0.0, 0.0).  Latched, it froze U for the whole coast."""
+    mgr, mono, _, u_last = _t6_then_down(tmp_path, 0.0, 0.0)
+    mono.t += 3600.0
+    mgr.tick()
+    d = _read(tmp_path)
+    assert (d["coast"]["rate_ppm"], d["coast"]["rate_source"]) == (2.0, "unmeasured")
+    assert d["time_uncertainty_ns"] == u_last + 7_200_000
+
+
+def test_a_rate_is_latched_only_under_an_explicit_a0(tmp_path):
+    """An unknown A-level coasts as A0, but a rate measured under it may be a
+    GPSDO's: only a rate measured under an explicit A0 serves the coast."""
+    mgr, mono, _, _ = _t6_then_down(tmp_path, 0.0001, 0.0001, a_levels=("unknown",))
+    mono.t += 1000.0
+    mgr.tick()
+    d = _read(tmp_path)
+    assert d["coast"]["rate_source"] == "unmeasured"
+    assert d["frequency_source"] == "INTERNAL_OSCILLATOR"
+
+
+def test_a_gpsdo_returning_mid_coast_does_not_shrink_u(tmp_path):
+    """After an A0 coast the RTP origin has free-run, so T1's premise fails:
+    the coast continues at its own rate when A1 returns, and U never drops."""
+    mgr, mono, levels, u_last = _t6_then_down(tmp_path, 1.0, 0.01)
+    mono.t += 3600.0
+    mgr.tick()
+    u1 = _read(tmp_path)["time_uncertainty_ns"]
+    levels[0] = "A1"
+    mono.t += 3600.0
+    mgr.tick()
+    d = _read(tmp_path)
+    assert d["t_level_active"] is None
+    assert d["time_method"] == A0_COAST_METHOD
+    assert d["time_uncertainty_ns"] == u_last + 2 * (u1 - u_last)
+    # A real tier ends it; a later loss at A1 is an ordinary T1 coast.
+    mgr.probes[0].result = _t6_with_rate(1.0, 0.01)
+    mgr.tick()
+    mgr.probes[0].result = ProbeResult("T6", False, reason="down")
+    mono.t += 10.0
+    mgr.tick()
+    assert _read(tmp_path)["t_level_active"] == "T1"
+
+
+def test_a_failing_coast_computation_does_not_leave_an_undeclared_offset(tmp_path):
+    """mono_fn raising anything mid-coast must still publish the coast state."""
+    mgr, clock, mono = _coast(tmp_path, a_level="A0")
+    def boom():
+        raise RuntimeError("clock gone")
+    mgr.mono_fn = boom
+    mgr.tick()
+    d = _read(tmp_path)
+    assert d["clock_state"] == "holdover" and d["time_uncertainty_ns"] is None

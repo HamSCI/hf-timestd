@@ -82,7 +82,8 @@ G.781 terms the clock lost its reference and runs on what it learned while locke
 it apart from T1's holdover on a GPSDO.  U starts from the last good U and grows linearly:
 U = U_last + rate × (monotonic time since the last good tick).  The rate comes from the station's
 own T6 residual-walk measurement under A0 when one exists (|rate| + 2σ), else the 2 ppm datasheet
-stand-in (7.2 ms an hour).  No timer ends the coast; the growing U carries the limit.  An additive
+stand-in (7.2 ms an hour).  No timer ends the coast; the growing U carries the limit.  Only a tier at T2 or above ends it:
+a GPSDO that returns mid-coast does not make it T1, since the RTP origin ran free meanwhile.  An additive
 `coast` block in `authority.json` gives the tier it coasts from, `since_utc`, the elapsed seconds,
 the rate and whether the station measured it.
 
