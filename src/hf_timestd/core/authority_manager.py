@@ -191,6 +191,11 @@ TRUST_SIGMA_MS: Dict[str, float] = {
 # NOT protected — a sysclock sanity-check on Fusion is wanted.
 GPS_DISCIPLINED_RTP_TIERS = frozenset({"T6", "T5"})
 
+#: time_method of an A0 station coasting on its own oscillator after its last
+#: time source failed (Michael, 2026-12-14, "Option 2").  No T-level names
+#: this state: (A0, T1) is invalid by definition (METROLOGY §4.5).
+A0_COAST_METHOD = "hamsci:internal-oscillator-coast"
+
 
 def _finite(x) -> bool:
     """A number that is neither None, NaN nor infinite."""
@@ -342,6 +347,16 @@ class AuthorityManager:
         self._last_good_tier: Optional[str] = None
         self._last_good_mono: Optional[float] = None
         self._last_good_offset_ns: Optional[int] = None
+        # The A0 coast (Option 2, 2026-12-14): the host-clock time of the
+        # last good tick (display only; the coast's length runs on mono_fn),
+        # the standard fields that tick published (its U is the coast's
+        # starting U), and the ADC rate bound the station measured while a
+        # tier held, with the A-level it was measured under.
+        self._last_good_utc: Optional[datetime] = None
+        self._last_good_standard: Optional[Dict[str, Any]] = None
+        self._measured_rate_ppm: Optional[float] = None
+        self._measured_rate_a_level: Optional[str] = None
+        self._a0_coast = False
         # True when the published sigma_ns is the tier's typed trust constant
         # (TRUST_SIGMA_MS), a Type B figure the method floor already carries.
         self._sigma_is_trust_default = False
@@ -600,6 +615,7 @@ class AuthorityManager:
 
         self._note_transition(active)
         self._note_standard_inputs(results, active)
+        self._a0_coast = active is None and self._free_run_coasting()
         host_clock = self._assess_host_clock(results)
         state = self._build_state(results, active, witnesses, flags, inflate_ns,
                                   host_clock=host_clock)
@@ -937,6 +953,22 @@ class AuthorityManager:
         try:
             return str(self.a_level_provider()).strip().upper() == "A1"
         except Exception:  # noqa: BLE001 -- an unknown A-level claims no coast
+            return False
+
+    def _free_run_coasting(self) -> bool:
+        """The A0 coast (Michael, 2026-12-14, "Option 2"): no tier qualifies,
+        the ADC runs on its own oscillator, and a tier at T2 or above held
+        earlier in this process.  No T-level is named ((A0, T1) is invalid),
+        but the station does not go silent: it holds the last offset and
+        publishes a U that grows at the oscillator's rate.  Any A-level other
+        than an explicit A1 counts as A0, the refuse-to-claim direction of
+        unmeasured_rate_sigma_ppm; an A-level provider that raises claims no
+        coast, as in _coasting."""
+        if self._last_good_tier is None:
+            return False
+        try:
+            return str(self.a_level_provider()).strip().upper() != "A1"
+        except Exception:  # noqa: BLE001
             return False
 
     def _maybe_demote_breached_t6(
@@ -1357,7 +1389,9 @@ class AuthorityManager:
         # throw away a T3 or T6 offset the moment its probe fell.
         if active in ("T2", "T3", "T4", "T5", "T6"):
             self._last_good_offset_ns = offset_ns
-        elif active == "T1" and not results["T1"].available:
+        elif ((active == "T1" and not results["T1"].available)
+              or (active is None and self._a0_coast)):
+            # The A0 coast holds it too: its labels are not corrected.
             offset_ns = self._last_good_offset_ns
 
         # §4.5 hardening: when the active tier was kept despite an unresolved
@@ -1505,6 +1539,28 @@ class AuthorityManager:
                            for n in names)
         self._last_good_tier = active
         self._last_good_mono = self.mono_fn()
+        self._last_good_utc = self.now_fn()
+        self._note_measured_rate(results.get("T6"))
+
+    def _note_measured_rate(self, t6: Optional[ProbeResult]) -> None:
+        """Latch the ADC rate bound the T6 residual walk measured, with the
+        A-level it was measured under.  The A0 coast holds its labels
+        uncorrected, so they drift at the rate itself: the bound is |rate|
+        plus 2 sigma (k = 2, as U).  A reading that is missing, NaN,
+        infinite, not a number or with a negative sigma leaves the last
+        latch standing (or none, and the datasheet stand-in serves)."""
+        detail = getattr(t6, "detail", None) or {}
+        ppm = detail.get("residual_rate_ppm")
+        sig = detail.get("residual_rate_sigma_ppm")
+        if (isinstance(ppm, bool) or isinstance(sig, bool)
+                or not _finite(ppm) or not _finite(sig) or sig < 0):
+            return
+        try:
+            a_level = str(self.a_level_provider()).strip().upper()
+        except Exception:  # noqa: BLE001 -- unknown ruler: latch nothing
+            return
+        self._measured_rate_ppm = abs(float(ppm)) + 2.0 * float(sig)
+        self._measured_rate_a_level = a_level
 
     def _chain_delay_sigma_ns(self) -> Optional[float]:
         """The judge's T6 chain-delay sigma, or None (no path, no file, no
@@ -1530,6 +1586,8 @@ class AuthorityManager:
         # Imported here: an older hamsci-dsp without standard_timing costs
         # these fields (the caller catches), never authority.json.
         from hamsci_dsp.timing import standard_timing
+        if self._a0_coast:
+            return self._a0_coast_fields(state)
         active = state.t_level_active
         coast_s = 0.0
         if active == "T1" and self._last_good_mono is not None:
@@ -1537,7 +1595,7 @@ class AuthorityManager:
         provenance = "assumed"
         if self.a_level_provenance_provider is not None:
             provenance = self.a_level_provenance_provider()
-        return standard_timing(
+        fields = standard_timing(
             t_level=active,
             a_level=state.a_level,
             a_level_provenance=provenance,
@@ -1551,6 +1609,72 @@ class AuthorityManager:
             coast_s=coast_s,
             holdover_rate_ppm=unmeasured_rate_sigma_ppm(state.a_level),
         )
+        if active in ("T2", "T3", "T4", "T5", "T6"):
+            self._last_good_standard = dict(fields)
+        return fields
+
+    def _a0_coast_fields(self, state: AuthorityState) -> dict:
+        """The standard fields of the A0 coast, plus its ``coast`` block.
+
+        clock_state is ``holdover`` (ITU-T G.8275 / G.781): the clock lost
+        its reference and runs on what it learned while locked, here the
+        last offset.  ``free-run`` means no stored data at all, which is T0.
+        frequency_source says INTERNAL_OSCILLATOR, which is what sets this
+        coast apart from T1's holdover on a GPSDO.  time_source names the
+        source of the last good tier; time_method names the coast.
+
+        U = U_last_good + rate x (monotonic time since the last good tick),
+        rate being the bound the station measured under A0 while a tier
+        held, else the datasheet stand-in (2 ppm, 7.2 ms an hour).  No time
+        limit: the growing U is the limit.  A last good U that was unknown,
+        or a coast whose length is not finite, gives U null."""
+        from hamsci_dsp.timing import standard_timing
+        provenance = "assumed"
+        if self.a_level_provenance_provider is not None:
+            provenance = self.a_level_provenance_provider()
+        # The frequency fields and the null shape, from the shared function.
+        fields = standard_timing(t_level=None, a_level=state.a_level,
+                                 a_level_provenance=provenance, sigma_ns=None)
+        last = self._last_good_standard or {}
+
+        a_level = str(state.a_level).strip().upper()
+        if (self._measured_rate_ppm is not None
+                and self._measured_rate_a_level == a_level):
+            rate_ppm, rate_source = self._measured_rate_ppm, "measured"
+        else:
+            rate_ppm = unmeasured_rate_sigma_ppm(state.a_level)
+            rate_source = "unmeasured"
+
+        elapsed = math.nan
+        if self._last_good_mono is not None:
+            try:
+                elapsed = float(self.mono_fn()) - float(self._last_good_mono)
+            except (TypeError, ValueError):
+                elapsed = math.nan
+        elapsed_ok = math.isfinite(elapsed)
+        elapsed = max(0.0, elapsed) if elapsed_ok else math.nan
+        u_last = last.get("time_uncertainty_ns")
+        growth = rate_ppm * 1e-6 * elapsed * 1e9
+        u = (int(math.floor(float(u_last) + growth + 0.5))
+             if _finite(u_last) and math.isfinite(growth) else None)
+
+        fields.update(
+            clock_state="holdover",
+            time_source=last.get("time_source") or "OTHER",
+            time_method=A0_COAST_METHOD,
+            time_floor_source=last.get("time_floor_source"),
+            time_uncertainty_ns=u,
+        )
+        fields["coast"] = {
+            "from_tier": self._last_good_tier,
+            "since_utc": (_iso_z(self._last_good_utc)
+                          if self._last_good_utc is not None else None),
+            "elapsed_s": round(elapsed, 3) if elapsed_ok else None,
+            "rate_ppm": rate_ppm,
+            "rate_source": rate_source,
+            "u_at_loss_ns": u_last if _finite(u_last) else None,
+        }
+        return fields
 
     def _write_state(self, state: AuthorityState) -> None:
         payload: dict = {

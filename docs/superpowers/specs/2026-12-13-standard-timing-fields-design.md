@@ -37,6 +37,7 @@ and later the PSWS uploads all say the same thing the same way.  Nothing is remo
 | T3 | TERRESTRIAL_RADIO | locked | `hamsci:broadcast-time-signal` | 1 ms |
 | T2 | NTP | locked | `hamsci:ntp-internet` | 25 ms |
 | T1 | the source it coasts on | holdover | the method it coasts on | grows: floor + drift × time since last good |
+| none at A0, coasting (2026-12-14) | the source of the last good tier | holdover | `hamsci:internal-oscillator-coast` | grows: U_last + rate × time since last good |
 | T0 | INTERNAL_OSCILLATOR | free-run | `hamsci:none` | null (no uncertainty claimed) |
 
 | A-level | `frequency_source` |
@@ -70,7 +71,20 @@ budget is written down (option D's per-link GUM budget replaces them).
 
 u_c = sqrt(u_A² + u_B²), where u_A is the statistical part hf-timestd already estimates (`sigma_ns`,
 which it widens on a witness disagreement) and u_B is the method's floor above.  U = 2 · u_c.  A
-snapshot with no adjudicated tier publishes `time_uncertainty_ns = null`, never a number.
+snapshot with no adjudicated tier publishes `time_uncertainty_ns = null`, never a number, with one
+exception: the A0 coast below.
+
+**The A0 coast (Michael, 2026-12-14, "Option 2").**  (A0, T1) stays invalid, so an A0 station
+whose last source fails names no tier.  It still publishes, once a tier at T2 or above has held in
+this process.  The offset holds at its last value.  `clock_state` reads `holdover`: in G.8275 /
+G.781 terms the clock lost its reference and runs on what it learned while locked, while
+`free-run` means it learned nothing, which fits T0.  `frequency_source = INTERNAL_OSCILLATOR` sets
+it apart from T1's holdover on a GPSDO.  U starts from the last good U and grows linearly:
+U = U_last + rate × (monotonic time since the last good tick).  The rate comes from the station's
+own T6 residual-walk measurement under A0 when one exists (|rate| + 2σ), else the 2 ppm datasheet
+stand-in (7.2 ms an hour).  No timer ends the coast; the growing U carries the limit.  An additive
+`coast` block in `authority.json` gives the tier it coasts from, `since_utc`, the elapsed seconds,
+the rate and whether the station measured it.
 
 Caution recorded for the review: `sigma_ns` at T6 has measured pulse-arrival scatter, which is not the
 whole uncertainty of the label (MEASUREMENT_MODEL notes this).  The floor term is what covers the

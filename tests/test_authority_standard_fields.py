@@ -311,3 +311,232 @@ def test_a_nan_sigma_keeps_the_file_and_the_fields_with_no_u(tmp_path):
     d = _read(tmp_path)
     assert d["t_level_active"] == "T5"
     assert (d["time_method"], d["time_uncertainty_ns"]) == ("hamsci:host-pps", None)
+
+
+# --- A0 free-running coast (Michael, 2026-12-14, "Option 2") -------------------
+#
+# A station with no GPSDO whose last time source fails must not go silent.
+# (A0, T1) stays invalid, so no tier is named; the standard fields say
+# "holdover on the internal oscillator", the offset holds, and U grows from
+# the last good U at the oscillator's rate: 2 ppm unmeasured, 7.2 ms an hour.
+
+A0_COAST_METHOD = "hamsci:internal-oscillator-coast"
+
+
+def _u(tier, a_level="A0", sigma_ns=None, **kw):
+    return standard_timing(t_level=tier, a_level=a_level, a_level_provenance="assumed",
+                           sigma_ns=sigma_ns, **kw)["time_uncertainty_ns"]
+
+
+def test_a0_coast_publishes_a_holdover_on_the_internal_oscillator(tmp_path):
+    mgr, clock, mono = _coast(tmp_path, a_level="A0")
+    since = clock.t
+    clock.t += timedelta(hours=1)
+    mono.t += 3600.0
+    mgr.tick()
+    d = _read(tmp_path)
+    assert d["t_level_active"] is None            # (A0, T1) stays invalid
+    assert d["rtp_to_utc_offset_ns"] == 0          # T4's offset, held
+    assert (d["clock_state"], d["time_source"], d["time_method"]) == (
+        "holdover", "GNSS", A0_COAST_METHOD)
+    assert (d["frequency_source"], d["time_coverage_factor"]) == ("INTERNAL_OSCILLATOR", 2)
+    # U = U_last_good + 2 ppm x 3600 s = 2 ms + 7.2 ms
+    assert d["time_uncertainty_ns"] == _u("T4") + 7_200_000
+    assert d["coast"] == {
+        "from_tier": "T4",
+        "since_utc": am_mod._iso_z(since),
+        "elapsed_s": 3600.0,
+        "rate_ppm": 2.0,
+        "rate_source": "unmeasured",
+        "u_at_loss_ns": _u("T4"),
+    }
+
+
+def test_a0_coast_u_grows_linearly_with_monotonic_time(tmp_path):
+    mgr, clock, mono = _coast(tmp_path, a_level="A0")
+    seen = []
+    for step in (0.0, 100.0, 900.0, 9000.0):
+        mono.t += step
+        mgr.tick()
+        seen.append(_read(tmp_path)["time_uncertainty_ns"])
+    base = _u("T4")
+    assert seen == [base, base + 200_000, base + 2_000_000, base + 20_000_000]
+
+
+def test_a0_coast_holds_a_t3_offset(tmp_path):
+    clock, mono = Clock(), Mono()
+    t3 = FakeProbe(ProbeResult("T3", True, offset_ms=0.8, sigma_ms=0.5, frame="rtp"))
+    mgr = AuthorityManager(
+        t3_admitted=True, probes=[t3], output_path=tmp_path / "authority.json",
+        a_level_provider=lambda: "A0", upgrade_hysteresis=1, now_fn=clock, mono_fn=mono)
+    mgr.tick()
+    u_last = _read(tmp_path)["time_uncertainty_ns"]
+    t3.result = ProbeResult("T3", False, reason="down")
+    mono.t += 60.0
+    mgr.tick()
+    d = _read(tmp_path)
+    assert (d["t_level_active"], d["rtp_to_utc_offset_ns"]) == (None, 800_000)
+    assert d["time_source"] == "TERRESTRIAL_RADIO"
+    assert d["time_uncertainty_ns"] == u_last + 120_000
+
+
+def _t6_with_rate(ppm, sigma_ppm):
+    return ProbeResult("T6", True, offset_ms=0.0, sigma_ms=0.00004, frame="rtp",
+                       detail={"residual_rate_ppm": ppm, "residual_rate_sigma_ppm": sigma_ppm})
+
+
+def _t6_then_down(tmp_path, ppm, sigma_ppm, a_levels=("A0",)):
+    clock, mono = Clock(), Mono()
+    levels = list(a_levels)
+    t6 = FakeProbe(_t6_with_rate(ppm, sigma_ppm))
+    mgr = AuthorityManager(
+        t3_admitted=True, probes=[t6], output_path=tmp_path / "authority.json",
+        a_level_provider=lambda: levels[0], upgrade_hysteresis=1,
+        now_fn=clock, mono_fn=mono)
+    mgr.tick()
+    u_last = _read(tmp_path)["time_uncertainty_ns"]
+    t6.result = ProbeResult("T6", False, reason="down")
+    return mgr, mono, levels, u_last
+
+
+def test_a0_coast_uses_the_rate_the_station_measured(tmp_path):
+    """The T6 residual walk measured the ADC's rate while T6 held.  The labels
+    are not rate-corrected, so the coast drifts at the measured rate itself:
+    the bound is |rate| + 2 sigma (k = 2), here 0.5 + 0.02 ppm."""
+    mgr, mono, _, u_last = _t6_then_down(tmp_path, 0.5, 0.01)
+    mono.t += 1000.0
+    mgr.tick()
+    d = _read(tmp_path)
+    assert d["coast"]["rate_source"] == "measured"
+    assert abs(d["coast"]["rate_ppm"] - 0.52) < 1e-12
+    assert d["time_uncertainty_ns"] == u_last + 520_000
+    assert d["time_method"] == A0_COAST_METHOD
+
+
+def test_a_rate_measured_under_a1_is_not_used_at_a0(tmp_path):
+    """A rate measured while a GPSDO governed the ADC describes the GPSDO, not
+    the free-running oscillator the station now coasts on."""
+    mgr, mono, levels, _ = _t6_then_down(tmp_path, 0.0, 0.0004, a_levels=("A1",))
+    levels[0] = "A0"
+    mono.t += 1000.0
+    mgr.tick()
+    d = _read(tmp_path)
+    assert d["t_level_active"] is None
+    assert (d["coast"]["rate_ppm"], d["coast"]["rate_source"]) == (2.0, "unmeasured")
+
+
+def test_a0_coast_ignores_a_host_clock_step(tmp_path):
+    mgr, clock, mono = _coast(tmp_path, a_level="A0")
+    mono.t += 100.0
+    clock.t -= timedelta(hours=1)
+    mgr.tick()
+    d = _read(tmp_path)
+    assert d["time_uncertainty_ns"] == _u("T4") + 200_000
+    assert d["coast"]["elapsed_s"] == 100.0
+    clock.t += timedelta(hours=5)
+    mono.t += 100.0
+    mgr.tick()
+    d2 = _read(tmp_path)
+    assert d2["time_uncertainty_ns"] == _u("T4") + 400_000
+    assert d2["coast"]["since_utc"] == d["coast"]["since_utc"]
+
+
+def test_a0_never_held_a_tier_stays_silent(tmp_path):
+    mgr = AuthorityManager(
+        t3_admitted=True, probes=[FakeProbe(ProbeResult("T4", False, reason="down"))],
+        output_path=tmp_path / "authority.json", a_level_provider=lambda: "A0",
+        upgrade_hysteresis=1, now_fn=Clock(), mono_fn=Mono())
+    mgr.tick()
+    d = _read(tmp_path)
+    assert d["t_level_active"] is None and d["rtp_to_utc_offset_ns"] is None
+    assert d["time_uncertainty_ns"] is None and d["clock_state"] is None
+    assert "coast" not in d
+
+
+def test_a1_coast_is_unchanged_and_carries_no_a0_block(tmp_path):
+    mgr, clock, mono = _coast(tmp_path, a_level="A1")
+    mono.t += 100.0
+    mgr.tick()
+    d = _read(tmp_path)
+    assert d["t_level_active"] == "T1"
+    assert d["time_method"] == "hamsci:ntp-lan-stratum1"
+    assert "coast" not in d
+
+
+def test_a0_coast_ends_when_a_tier_returns(tmp_path):
+    mgr, clock, mono = _coast(tmp_path, a_level="A0")
+    mono.t += 100.0
+    mgr.tick()
+    assert _read(tmp_path)["clock_state"] == "holdover"
+    mgr.probes[0].result = _trust("T4")
+    mono.t += 100.0
+    mgr.tick()
+    d = _read(tmp_path)
+    assert (d["t_level_active"], d["clock_state"], d["time_method"]) == (
+        "T4", "locked", "hamsci:ntp-lan-stratum1")
+    assert d["time_uncertainty_ns"] == _u("T4")
+    assert "coast" not in d
+    # A second loss starts a fresh coast from the new last good tick.
+    mgr.probes[0].result = ProbeResult("T4", False, reason="down")
+    mono.t += 50.0
+    mgr.tick()
+    d = _read(tmp_path)
+    assert d["coast"]["elapsed_s"] == 50.0
+    assert d["time_uncertainty_ns"] == _u("T4") + 100_000
+
+
+def test_a_nan_or_infinite_measured_rate_falls_back_to_the_stand_in(tmp_path):
+    for ppm, sig in ((float("nan"), 0.01), (0.5, float("inf")), (0.5, -0.01),
+                     ("0.5", 0.01), (True, 0.01)):
+        mgr, mono, _, u_last = _t6_then_down(tmp_path, ppm, sig)
+        mono.t += 1000.0
+        mgr.tick()
+        d = _read(tmp_path)
+        assert (d["coast"]["rate_ppm"], d["coast"]["rate_source"]) == (2.0, "unmeasured")
+        assert d["time_uncertainty_ns"] == u_last + 2_000_000
+
+
+def test_a0_coast_after_a_nan_sigma_publishes_the_state_with_no_u(tmp_path):
+    """A last good tick whose U was unknown leaves the coast's U unknown, but
+    the file and the coast state still stand."""
+    clock, mono = Clock(), Mono()
+    t6 = FakeProbe(_t6(sigma_ms=float("nan")))
+    mgr = AuthorityManager(
+        t3_admitted=True, probes=[t6], output_path=tmp_path / "authority.json",
+        a_level_provider=lambda: "A0", upgrade_hysteresis=1, now_fn=clock, mono_fn=mono)
+    mgr.tick()
+    t6.result = ProbeResult("T6", False, reason="down")
+    mono.t += 100.0
+    clock.t += timedelta(seconds=100)
+    mgr.tick()
+    d = _read(tmp_path)
+    assert d["utc_published"] == "2026-12-13T12:01:40.000000Z"
+    assert (d["clock_state"], d["time_method"], d["time_uncertainty_ns"]) == (
+        "holdover", A0_COAST_METHOD, None)
+    assert d["coast"]["u_at_loss_ns"] is None
+
+
+def test_a0_coast_with_a_broken_monotonic_clock_keeps_the_file(tmp_path):
+    mgr, clock, mono = _coast(tmp_path, a_level="A0")
+    mono.t = float("nan")
+    mgr.tick()
+    d = _read(tmp_path)
+    assert d["clock_state"] == "holdover" and d["time_uncertainty_ns"] is None
+
+
+def test_the_t6_probe_forwards_the_measured_residual_rate(tmp_path):
+    """The recorder publishes its residual-rate estimate in t6_pps; the probe
+    must carry it to the manager, or the measured rate never reaches the coast."""
+    from hf_timestd.core.bpsk_pps_probe import BpskPpsProbe
+    now = datetime(2026, 12, 13, 12, 0, 0, tzinfo=timezone.utc)
+    status = tmp_path / "core-recorder-status.json"
+    status.write_text(json.dumps({
+        "timestamp": now.isoformat(),
+        "t6_pps": {"enabled": True, "locked": True, "pps_consecutive": 30,
+                   "pps_ok": 1, "pps_noise": 0, "chain_delay_ns": 43_000_000,
+                   "local_minus_source_ns": 1_000,
+                   "residual_rate_ppm": 0.42, "residual_rate_sigma_ppm": 0.003},
+    }))
+    r = BpskPpsProbe(status_path=status, now_fn=lambda: now).poll()
+    assert r.available, r.reason
+    assert (r.detail["residual_rate_ppm"], r.detail["residual_rate_sigma_ppm"]) == (0.42, 0.003)

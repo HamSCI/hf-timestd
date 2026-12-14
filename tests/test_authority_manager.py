@@ -135,10 +135,11 @@ class TestAuthorityManager(unittest.TestCase):
         self.assertEqual(mgr.tick().t_level_active, "T3")
 
     def test_downgrade_is_immediate(self) -> None:
-        # With nothing left above T1: an A0 station holds no tier; an A1
-        # station coasts at T1 at once, holding T3's last offset
+        # With nothing left above T1: an A0 station holds no tier but
+        # coasts on its own oscillator, holding T3's last offset (Option 2,
+        # 12-14); an A1 station coasts at T1 at once, holding it too
         # (METROLOGY §4.5; the manager names T1 itself since 12-14).
-        for a_level, want, offset in (("A0", None, None), ("A1", "T1", 800_000)):
+        for a_level, want, offset in (("A0", None, 800_000), ("A1", "T1", 800_000)):
             p = FakeProbe("T3", _measure("T3", 0.8, 0.5))
             mgr = self._mgr([p], upgrade_hysteresis=3, a_level=a_level)
             for _ in range(4):
