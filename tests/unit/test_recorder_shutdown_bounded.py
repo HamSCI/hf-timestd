@@ -227,3 +227,44 @@ def test_shutdown_with_a_wedged_channel_ends_by_the_budget(tmp_path):
         assert flushed == ["ok"], "the healthy channel's chunk must still land"
     finally:
         release.set()
+
+
+def test_shutdown_does_not_pay_each_busy_channel_in_series(tmp_path):
+    """After a radiod restart every legacy health monitor may sit in
+    ensure_channel holding its lock at once.  The stop must pay that wait
+    once, not once per channel."""
+    release = threading.Event()
+    recs = {}
+    for i in range(4):
+        sr = _recorder(tmp_path, f"busy{i}", None)
+        held = threading.Event()
+
+        def monitor(sr=sr, held=held):
+            with sr._lock:
+                held.set()
+                release.wait(60)
+        threading.Thread(target=monitor, daemon=True).start()
+        held.wait(5)
+        recs[f"busy{i}"] = sr
+    cr = _bare_core(tmp_path, recs)
+    try:
+        finished, elapsed = _run_with_limit(cr._shutdown, 30.0)
+        assert finished
+        assert elapsed < 5.0, f"busy channels paid in series ({elapsed:.1f} s)"
+    finally:
+        release.set()
+
+
+def test_stop_wakes_a_sleeping_health_monitor(tmp_path):
+    """The legacy monitor sleeps 5 s between checks; stop must not wait
+    out that sleep on every channel."""
+    sr = _recorder(tmp_path, "SLEEPER", None)
+    sr._health_check_interval = 30.0
+    t = threading.Thread(target=sr._health_monitor_loop, daemon=True)
+    sr._health_monitor_thread = t
+    t.start()
+    time.sleep(0.1)
+    finished, elapsed = _run_with_limit(sr.stop, 10.0)
+    assert finished
+    assert elapsed < 1.0, f"stop waited out the monitor's sleep ({elapsed:.1f} s)"
+    assert not t.is_alive()

@@ -7894,13 +7894,34 @@ class CoreRecorderV2:
         budget = float(getattr(self, 'SHUTDOWN_FLUSH_BUDGET_S',
                                CoreRecorderV2.SHUTDOWN_FLUSH_BUDGET_S))
         deadline = _t_stop + budget
+        # Pass 1 runs each channel's begin_stop on its own thread: after a
+        # radiod restart every legacy health monitor may hold its lock in
+        # ensure_channel at once, and the stop must pay that wait once, not
+        # once per channel.
         begun = []
-        for key, recorder in self.recorders.items():
+        _begun_lock = threading.Lock()
+
+        def _begin(key, recorder):
             try:
                 if recorder.begin_stop():
-                    begun.append((key, recorder))
+                    with _begun_lock:
+                        begun.append((key, recorder))
             except Exception as e:
                 logger.error(f"Error stopping recorder for channel {key}: {e}")
+        _threads = [threading.Thread(target=_begin, args=(k, r), daemon=True,
+                                     name=f"stop-{k}")
+                    for k, r in self.recorders.items()]
+        for _t in _threads:
+            _t.start()
+        for _t in _threads:
+            _t.join(timeout=max(deadline - time.monotonic(), 0.0))
+        _stuck = [t.name for t in _threads if t.is_alive()]
+        if _stuck:
+            logger.error(f"Shutdown: begin_stop still running at the deadline "
+                         f"for {_stuck}; continuing without them")
+        _order = list(self.recorders)
+        with _begun_lock:
+            begun = sorted(begun, key=lambda kr: _order.index(kr[0]))
         for key, recorder in begun:
             try:
                 final_quality = recorder.finish_stop(deadline)

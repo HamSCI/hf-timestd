@@ -263,6 +263,9 @@ class StreamRecorderV2:
         # Health monitoring
         self._health_monitor_thread: Optional[threading.Thread] = None
         self._running = False
+        # Set by begin_stop: wakes the health monitor out of its sleep, so a
+        # stop does not wait out _health_check_interval on every channel.
+        self._stop_event = threading.Event()
         self._last_sample_time = 0.0
         self._health_check_interval = 5.0  # Check every 5 seconds (fast detection)
         self._silence_threshold = 10.0  # Recreate if silent for 10 seconds
@@ -360,6 +363,7 @@ class StreamRecorderV2:
             
             self.state = StreamRecorderState.STARTING
             self._running = True
+            self._stop_event.clear()
         
         try:
             # BinaryArchiveWriter doesn't need explicit start - it's ready on init
@@ -1457,7 +1461,7 @@ class StreamRecorderV2:
         """Monitor stream health and recreate channel if needed (e.g., after radiod restart)."""
         while self._running:
             try:
-                time.sleep(self._health_check_interval)
+                self._stop_event.wait(self._health_check_interval)
                 
                 if not self._running:
                     break
@@ -1578,11 +1582,12 @@ class StreamRecorderV2:
     #: must not queue behind that.
     STOP_LOCK_WAIT_S = 2.0
 
-    def _set_state_bounded(self, state) -> bool:
+    def _set_state_bounded(self, state, wait_s: Optional[float] = None) -> bool:
         """Set ``state`` under ``_lock`` if the lock comes free within
-        STOP_LOCK_WAIT_S, else set it anyway (a plain attribute store) and
-        say so.  Returns False when the lock was busy."""
-        got = self._lock.acquire(timeout=self.STOP_LOCK_WAIT_S)
+        ``wait_s`` (default STOP_LOCK_WAIT_S), else set it anyway (a plain
+        attribute store).  Returns False when the lock was busy."""
+        got = self._lock.acquire(
+            timeout=self.STOP_LOCK_WAIT_S if wait_s is None else wait_s)
         try:
             self.state = state
         finally:
@@ -1603,6 +1608,7 @@ class StreamRecorderV2:
         # A plain store: the health monitor and the stream read it without
         # the lock, and it must take effect even when the lock is busy.
         self._running = False
+        self._stop_event.set()
         if not self._set_state_bounded(StreamRecorderState.STOPPING):
             logger.warning(
                 f"{self.config.description}: stop did not get the recorder lock "
@@ -1667,7 +1673,8 @@ class StreamRecorderV2:
         except Exception as e:
             logger.error(f"{self.config.description}: Error during stop: {e}")
 
-        self._set_state_bounded(StreamRecorderState.IDLE)
+        # begin_stop already waited once for a busy lock; do not again.
+        self._set_state_bounded(StreamRecorderState.IDLE, wait_s=0.1)
 
         logger.info(f"{self.config.description}: Stream recorder stopped")
         logger.info(f"  Samples received: {self.samples_received}")
