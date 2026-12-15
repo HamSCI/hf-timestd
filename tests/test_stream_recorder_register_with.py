@@ -240,7 +240,10 @@ class TestSharedModeLifecycle(unittest.TestCase):
         fake_stream = MagicMock()
         fake_quality = MagicMock(spec=StreamQuality)
         fake_quality.completeness_pct = 99.5  # for stop()'s log line
-        fake_stream.get_quality.return_value = fake_quality
+        # stop() must STOP the RadiodStream (2026-12-15: it used to read
+        # get_quality() only, leaving the receive thread feeding a writer
+        # that was closing) and return the quality stop() reports.
+        fake_stream.stop.return_value = fake_quality
         self.sr.stream = fake_stream
         # Force into RECORDING so stop()'s state guard lets us through.
         with self.sr._lock:
@@ -248,7 +251,7 @@ class TestSharedModeLifecycle(unittest.TestCase):
 
         result = self.sr.stop()
 
-        fake_stream.get_quality.assert_called_once()
+        fake_stream.stop.assert_called_once()
         self.assertIs(result, fake_quality)
         self.assertIsNone(self.sr.stream)
 

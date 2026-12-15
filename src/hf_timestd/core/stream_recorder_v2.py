@@ -463,6 +463,14 @@ class StreamRecorderV2:
         logger.info(f"{self.config.description}: Channel ready SSRC {self.channel_info.ssrc:08x} "
                    f"at {self.channel_info.multicast_address}:{getattr(self.channel_info, 'port', 5004)}")
         
+        # A stop that began while ensure_channel waited on radiod (the
+        # health monitor re-creating a channel) must not get a fresh stream
+        # started behind it.
+        if not self._running:
+            logger.info(f"{self.config.description}: stopping; channel re-created "
+                        f"but no stream started")
+            return
+
         # Create RadiodStream to receive data
         # Stop existing stream if any
         if self.stream:
@@ -1564,66 +1572,84 @@ class StreamRecorderV2:
             except Exception as e:
                 logger.error(f"{self.config.description}: Timing poll loop error: {e}")
 
-    def stop(self) -> Optional[StreamQuality]:
-        """
-        Stop the stream recorder gracefully.
-        
-        Returns:
-            Final StreamQuality metrics, or None if not recording
-        """
-        with self._lock:
-            if self.state == StreamRecorderState.IDLE:
-                return None
-            
-            self.state = StreamRecorderState.STOPPING
-            self._running = False  # Stop health monitor
-        
-        final_quality = None
-        
+    #: How long stop() waits for ``_lock``.  The legacy health monitor holds
+    #: it across ``ensure_channel`` (up to _CHANNEL_VERIFY_TIMEOUT_S per
+    #: attempt) while it re-creates a channel after a radiod restart; a stop
+    #: must not queue behind that.
+    STOP_LOCK_WAIT_S = 2.0
+
+    def _set_state_bounded(self, state) -> bool:
+        """Set ``state`` under ``_lock`` if the lock comes free within
+        STOP_LOCK_WAIT_S, else set it anyway (a plain attribute store) and
+        say so.  Returns False when the lock was busy."""
+        got = self._lock.acquire(timeout=self.STOP_LOCK_WAIT_S)
         try:
-            # Stop health monitor
+            self.state = state
+        finally:
+            if got:
+                self._lock.release()
+        return got
+
+    def begin_stop(self) -> bool:
+        """First half of stop(): end the input and hand the pending chunk to
+        the flush worker, without waiting for it to reach disk.
+
+        CoreRecorderV2._shutdown calls this on every channel before it waits
+        on any, so the channels' flush workers compress in parallel.  Returns
+        False when the recorder was not running (nothing to finish).
+        """
+        if self.state == StreamRecorderState.IDLE:
+            return False
+        # A plain store: the health monitor and the stream read it without
+        # the lock, and it must take effect even when the lock is busy.
+        self._running = False
+        if not self._set_state_bounded(StreamRecorderState.STOPPING):
+            logger.warning(
+                f"{self.config.description}: stop did not get the recorder lock "
+                f"within {self.STOP_LOCK_WAIT_S:.0f} s (the health monitor is "
+                f"probably re-creating the channel); stopping without it")
+        self._final_quality = None
+        try:
             if self._health_monitor_thread:
                 self._health_monitor_thread.join(timeout=2.0)
                 self._health_monitor_thread = None
-            
-            # Stop timing poll thread
             if self._timing_poll_thread:
                 self._timing_poll_thread.join(timeout=2.0)
                 self._timing_poll_thread = None
-            
-            # In shared-MultiStream mode the parent CoreRecorderV2 owns
-            # the socket and stops the MultiStream itself; this recorder
-            # never opened a per-channel RadiodStream.  Use the most
-            # recent StreamQuality observed via _handle_samples as the
-            # final stats — it's continually updated and persists after
-            # callbacks stop firing.
+
+            # In shared-MultiStream mode the parent CoreRecorderV2 owns the
+            # socket and stops the MultiStream itself; the most recent
+            # StreamQuality seen in _handle_samples is the final one.
             if self._parent_multi is not None:
-                final_quality = self.last_quality
-            elif self.stream:
-                # Legacy: stop the per-channel RadiodStream.
-                if hasattr(self.stream, 'get_quality'):
-                    final_quality = self.stream.get_quality()
-                else:
-                    final_quality = self.stream.stop()
+                self._final_quality = self.last_quality
+            elif self.stream is not None:
+                # Legacy: stop the per-channel RadiodStream.  stop() joins
+                # its receive thread (bounded), flushes its resequencer into
+                # the writer, and returns the final quality.  Until
+                # 2026-12-15 this read get_quality() and never stopped the
+                # stream, so it kept feeding a writer that was closing.
+                stream, self.stream = self.stream, None
+                try:
+                    self._final_quality = stream.stop()
+                except Exception as e:
+                    logger.error(f"{self.config.description}: stream stop failed: {e}")
 
-                if hasattr(self.stream, 'stop') and final_quality is not None:
-                    # If it's RadiodStream, stop() already returned final_quality
-                    # Defensive: stop() after get_quality() in case of unexpected type
-                    if not isinstance(final_quality, StreamQuality):
-                        # This shouldn't happen with RadiodStream, but just in case
-                        self.stream.stop()
-                    else:
-                        # RadiodStream already stopped if final_quality is StreamQuality
-                        pass
-                else:
-                    # Ensure it's stopped
-                    self.stream.stop()
-
-                self.stream = None
-            
-            # Close the archive writer (flushes pending data)
             if self.archive_writer is not None:
-                self.archive_writer.close()
+                self.archive_writer.request_flush(timeout=self.STOP_LOCK_WAIT_S)
+        except Exception as e:
+            logger.error(f"{self.config.description}: Error during stop: {e}")
+        return True
+
+    def finish_stop(self, deadline: Optional[float] = None) -> Optional[StreamQuality]:
+        """Second half of stop(): wait (until the monotonic ``deadline``, or
+        without bound when None) for the writer to land what begin_stop
+        handed it, then release the ring."""
+        final_quality = getattr(self, '_final_quality', None)
+        try:
+            if self.archive_writer is not None:
+                timeout = (None if deadline is None
+                           else max(deadline - time.monotonic(), 0.0))
+                self.archive_writer.close(timeout=timeout)
 
             # Destroy the ring buffer LAST so any late callback from the
             # stream has already been drained.  Consumers attached to the
@@ -1640,21 +1666,34 @@ class StreamRecorderV2:
 
         except Exception as e:
             logger.error(f"{self.config.description}: Error during stop: {e}")
-        
-        with self._lock:
-            self.state = StreamRecorderState.IDLE
-        
+
+        self._set_state_bounded(StreamRecorderState.IDLE)
+
         logger.info(f"{self.config.description}: Stream recorder stopped")
         logger.info(f"  Samples received: {self.samples_received}")
         logger.info(f"  Samples written: {self.samples_written}")
         logger.info(f"  Batches: {self.batches_received}")
-        
+
         if final_quality:
             logger.info(f"  Completeness: {final_quality.completeness_pct:.2f}%")
             logger.info(f"  Gaps filled: {final_quality.total_gaps_filled}")
             logger.info(f"  Packets lost: {final_quality.rtp_packets_lost}")
-        
+
         return final_quality
+
+    def stop(self, timeout: Optional[float] = None) -> Optional[StreamQuality]:
+        """
+        Stop the stream recorder gracefully.
+
+        ``timeout`` bounds the wait for buffered data to reach disk.
+
+        Returns:
+            Final StreamQuality metrics, or None if not recording
+        """
+        deadline = None if timeout is None else time.monotonic() + timeout
+        if not self.begin_stop():
+            return None
+        return self.finish_stop(deadline)
     
     def add_tap(self, callback) -> None:
         """Register an additional on_samples consumer.

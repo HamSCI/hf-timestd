@@ -169,17 +169,23 @@ class TestSharedMultiShutdown(unittest.TestCase):
         recorder = MagicMock()
         recorder.config.ssrc = 0xC0FFEE
         recorder.config.description = 'TEST'
-        recorder.stop.return_value = None
+        recorder.finish_stop.return_value = None
         cr.recorders = {'TEST': recorder}
 
         sequence: list = []
         cr._multi.stop.side_effect = lambda: sequence.append('multi.stop')
-        recorder.stop.side_effect = lambda: sequence.append('recorder.stop')
+
+        def begin():
+            sequence.append('recorder.begin_stop')
+            return True
+        recorder.begin_stop.side_effect = begin
+        recorder.finish_stop.side_effect = (
+            lambda deadline: sequence.append('recorder.finish_stop'))
 
         cr._shutdown()
 
-        self.assertEqual(sequence[0], 'multi.stop')
-        self.assertEqual(sequence[1], 'recorder.stop')
+        self.assertEqual(sequence, ['multi.stop', 'recorder.begin_stop',
+                                    'recorder.finish_stop'])
 
 
 if __name__ == '__main__':

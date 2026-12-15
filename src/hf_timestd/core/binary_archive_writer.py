@@ -2345,32 +2345,92 @@ class BinaryArchiveWriter:
 
         return samples_to_write
 
-    def flush(self):
+    def request_flush(self, timeout: Optional[float] = None) -> None:
+        """Hand the pending buffer to the flush worker; do not wait for it.
+
+        Shutdown calls this on every channel first, so the workers compress
+        in parallel, and only then waits on each (``close``).  Unlike the
+        receive path's ``_try_flush``, a full queue here waits up to
+        ``timeout`` for room: at shutdown nothing reads packets any more,
+        and a chunk dropped for want of a queue slot would be lost.
+        """
+        with self._lock:
+            if self._hold_active:
+                self._drop_held("flush")
+            buffer = self.current_buffer
+            if buffer is None or buffer.write_pos <= 0:
+                return
+            self.current_buffer = None
+        try:
+            self._flush_queue.put(buffer, timeout=timeout)
+        except queue.Full:
+            logger.error(
+                f"{self.config.channel_name}: flush queue still full after "
+                f"{timeout} s at shutdown -- ABANDONING minute "
+                f"{buffer.minute_boundary} ({buffer.write_pos} samples LOST)")
+            self._count_abandoned(buffer)
+            self._release_scratch(buffer)
+
+    def _wait_drained(self, timeout: Optional[float]) -> bool:
+        """``Queue.join`` with a deadline: True once every buffer enqueued
+        so far has been flushed, False if ``timeout`` ran out first."""
+        q = self._flush_queue
+        if timeout is None:
+            q.join()
+            return True
+        deadline = time.monotonic() + max(timeout, 0.0)
+        with q.all_tasks_done:
+            while q.unfinished_tasks:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    return False
+                q.all_tasks_done.wait(left)
+        return True
+
+    def flush(self, timeout: Optional[float] = None) -> bool:
         """Enqueue any pending buffer + wait for the worker to drain.
 
         Use this when you need durability — e.g. on shutdown or before
         a downstream consumer must see the latest chunk.  In the steady
         state the worker drains asynchronously and you don't need to
         call this.
-        """
-        with self._lock:
-            if self._hold_active:
-                self._drop_held("flush")
-            if self.current_buffer and self.current_buffer.write_pos > 0:
-                self._try_flush(self.current_buffer)
-                self.current_buffer = None
-        # Block until the worker has processed everything enqueued so far.
-        # join() returns when every put() has been task_done()-d, which is
-        # how we know zstd+fsync has finished on the last buffer.
-        self._flush_queue.join()
 
-    def close(self):
-        """Close the writer, flushing any pending data."""
-        self.flush()
+        ``timeout`` bounds the wait (None waits as long as it takes).
+        Returns True when everything enqueued reached the worker's end.
+        """
+        self.request_flush(timeout=timeout)
+        # join() semantics: done when every put() has been task_done()-d,
+        # which is how we know zstd+fsync has finished on the last buffer.
+        return self._wait_drained(timeout)
+
+    def close(self, timeout: Optional[float] = None) -> bool:
+        """Close the writer, flushing any pending data.
+
+        ``timeout`` bounds the whole close.  A flush worker that has not
+        drained by then is left behind (it is a daemon thread) and the
+        chunks still queued are reported as lost: the process must exit
+        inside systemd's stop timeout, or SIGKILL loses everything.
+        Returns True when every pending chunk reached disk.
+        """
+        deadline = None if timeout is None else time.monotonic() + timeout
+
+        def left(cap: Optional[float] = None) -> Optional[float]:
+            if deadline is None:
+                return cap
+            rem = max(deadline - time.monotonic(), 0.0)
+            return rem if cap is None else min(rem, cap)
+
+        drained = self.flush(timeout=left())
+        if not drained:
+            pending = self._flush_queue.unfinished_tasks
+            logger.error(
+                f"{self.config.channel_name}: close deadline ({timeout} s) passed "
+                f"with {pending} chunk(s) still in the flush worker -- those "
+                f"samples are LOST; exiting anyway")
         # Give an in-flight watchdog capture (a diagnostic) ~2 s to finish.
         try:
             from . import radiod_timing_watchdog
-            radiod_timing_watchdog.close_watchdog(timeout=2.0)
+            radiod_timing_watchdog.close_watchdog(timeout=left(2.0))
         except Exception:  # noqa: BLE001 -- never block or fail a close
             pass
         # Stop the worker — send sentinel, then signal stop so the
@@ -2380,12 +2440,13 @@ class BinaryArchiveWriter:
             self._flush_queue.put_nowait(None)
         except queue.Full:
             pass  # sentinel optional; the stop event covers it
-        self._flush_thread.join(timeout=10.0)
+        self._flush_thread.join(timeout=left(10.0))
         logger.info(
             f"BinaryArchiveWriter closed: {self.minutes_written} minutes, "
             f"{self.samples_written} samples, {self.write_errors} errors"
         )
-    
+        return drained
+
     def get_stats(self) -> Dict[str, Any]:
         """Get writer statistics."""
         return {

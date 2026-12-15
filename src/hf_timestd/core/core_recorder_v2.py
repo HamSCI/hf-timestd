@@ -1413,6 +1413,15 @@ class CoreRecorderV2:
     
     COUNTER_REFRESH_BUDGET_S = 5.0
 
+    #: Upper bound on the shutdown's wait for every channel's buffered chunk
+    #: to reach disk.  systemd SIGKILLs the unit TimeoutStopSec (default
+    #: 90 s) after SIGTERM; the main loop's current tick, the T6 and WWVB
+    #: stream stops (5 s joins each) and the rest of the teardown need room
+    #: inside that, so the flush gets 45 s.  A chunk still compressing then
+    #: is reported lost; a SIGKILL would lose it and every other one.
+    SHUTDOWN_FLUSH_BUDGET_S = float(
+        os.environ.get("TIMESTD_SHUTDOWN_FLUSH_BUDGET_S", "45"))
+
     def _refresh_counter_maps(self) -> None:
         """Re-learn every channel's counter map and publish it to its ring.
 
@@ -7869,30 +7878,42 @@ class CoreRecorderV2:
             except Exception as e:
                 logger.error(f"Error stopping shared MultiStream: {e}", exc_info=True)
 
-        # Stop all recorders
+        # Stop all recorders, in two passes against one deadline.  Pass 1
+        # ends each channel's input and hands its pending chunk to that
+        # channel's flush worker; pass 2 waits for them.  The workers thus
+        # compress in parallel, as they do in steady state.  Before
+        # 2026-12-15 one pass stopped the channels in series, each waiting
+        # without bound for its own niced zstd+fsync: on AC0G-B4 that
+        # outlived TimeoutStopSec after a radiod restart and systemd's
+        # SIGKILL lost the buffered chunks it was protecting.
+        #
+        # User request: "The client need not manage radiod in any way" --
+        # so channels are NOT removed from radiod on shutdown; they stay for
+        # radiod/ka9q-python to manage, or for reuse on the next start.
+        _t_stop = time.monotonic()
+        budget = float(getattr(self, 'SHUTDOWN_FLUSH_BUDGET_S',
+                               CoreRecorderV2.SHUTDOWN_FLUSH_BUDGET_S))
+        deadline = _t_stop + budget
+        begun = []
         for key, recorder in self.recorders.items():
             try:
-                ssrc = recorder.config.ssrc
-                final_quality = recorder.stop()
+                if recorder.begin_stop():
+                    begun.append((key, recorder))
+            except Exception as e:
+                logger.error(f"Error stopping recorder for channel {key}: {e}")
+        for key, recorder in begun:
+            try:
+                final_quality = recorder.finish_stop(deadline)
                 if final_quality:
                     logger.info(
                         f"{recorder.config.description}: Final completeness "
                         f"{final_quality.completeness_pct:.2f}%"
                     )
-                
-                # User request: "The client need not manage radiod in any way"
-                # So we DO NOT remove channels on shutdown. We leave them for radiod/ka9q-python 
-                # to manage, or for reuse on next start.
-                # if ssrc and ssrc != 0:
-                #     try:
-                #         self.control.remove_channel(ssrc)
-                #         logger.info(f"Released channel {ssrc:x} from radiod")
-                #     except Exception as e:
-                #         logger.debug(f"Failed to remove channel {ssrc:x}: {e}")
-                        
             except Exception as e:
                 logger.error(f"Error stopping recorder for channel {key}: {e}")
-        
+        logger.info(
+            f"Recorders stopped in {time.monotonic() - _t_stop:.1f} s "
+            f"({len(begun)} channel(s); flush budget {budget:.0f} s)")
 
         # Stop the Offset Judge publication thread
         if _offset_judge is not None:
