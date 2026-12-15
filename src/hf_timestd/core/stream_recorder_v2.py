@@ -266,6 +266,10 @@ class StreamRecorderV2:
         # Set by begin_stop: wakes the health monitor out of its sleep, so a
         # stop does not wait out _health_check_interval on every channel.
         self._stop_event = threading.Event()
+        # Guards every swap of self.stream between _create_channel and
+        # begin_stop, so exactly one of them stops a stream created while a
+        # stop began (second review, 2026-12-15).
+        self._stream_lock = threading.Lock()
         self._last_sample_time = 0.0
         self._health_check_interval = 5.0  # Check every 5 seconds (fast detection)
         self._silence_threshold = 10.0  # Recreate if silent for 10 seconds
@@ -404,11 +408,14 @@ class StreamRecorderV2:
                 self._running = False
             raise
     
-    def _create_channel(self):
+    def _create_channel(self) -> bool:
         """Create channel and start RadiodStream.
         
         Uses ka9q-python's ensure_channel which handles all SSRC management,
         channel reuse, and verification internally.
+
+        Returns True when a stream runs at the end, False when a stop that
+        began meanwhile aborted the create (no stream is left running).
         """
         logger.info(f"{self.config.description}: Requesting channel at {self.config.frequency_hz/1e6:.3f} MHz")
         logger.info(f"  Parameters: preset={self.config.preset}, rate={self.config.sample_rate}, "
@@ -473,7 +480,7 @@ class StreamRecorderV2:
         if not self._running:
             logger.info(f"{self.config.description}: stopping; channel re-created "
                         f"but no stream started")
-            return
+            return False
 
         # Create RadiodStream to receive data
         # Stop existing stream if any
@@ -485,14 +492,34 @@ class StreamRecorderV2:
         
         samples_per_packet = 200  # Average timestamp delta per packet
         
-        self.stream = RadiodStream(
+        new_stream = RadiodStream(
             channel=self.channel_info,
             on_samples=self._handle_samples,
             samples_per_packet=samples_per_packet,
             resequence_buffer_size=128
         )
-        
-        self.stream.start()
+        with self._stream_lock:
+            self.stream = new_stream
+        new_stream.start()
+
+        # Re-check AFTER publishing the stream.  begin_stop clears _running
+        # before it swaps self.stream out under _stream_lock, so either it
+        # sees new_stream and stops it, or we see _running False here and
+        # take the stream back ourselves -- never neither.
+        if not self._running:
+            with self._stream_lock:
+                mine = self.stream is new_stream
+                if mine:
+                    self.stream = None
+            if mine:
+                try:
+                    new_stream.stop()
+                except Exception as e:
+                    logger.debug(f"{self.config.description}: stop of aborted stream: {e}")
+            logger.info(f"{self.config.description}: stop began during channel "
+                        f"re-create; the new stream was stopped")
+            return False
+
         self._last_sample_time = time.time()  # Reset silence timer
         logger.info(f"{self.config.description}: RadiodStream started")
 
@@ -536,6 +563,7 @@ class StreamRecorderV2:
                 f"{self.config.description}: channel_info missing timing — "
                 f"gps_time={gps_time}, rtp_timesnap={rtp_snap}"
             )
+        return True
 
     def register_with(self, multi):
         """Register this channel on a shared ``MultiStream`` instead of opening a per-channel ``RadiodStream``.
@@ -1479,7 +1507,10 @@ class StreamRecorderV2:
                         # Recreate channel — acquire lock to prevent concurrent
                         # access to self.stream / self.channel_info / self.config.ssrc
                         with self._lock:
-                            self._create_channel()
+                            started = self._create_channel()
+                        if not started:
+                            # A stop aborted the re-create: no restore.
+                            break
                         logger.info(f"{self.config.description}: Channel recreated successfully")
                         
                         if self._on_stream_restored and self.channel_info:
@@ -1595,7 +1626,7 @@ class StreamRecorderV2:
                 self._lock.release()
         return got
 
-    def begin_stop(self) -> bool:
+    def begin_stop(self, deadline: Optional[float] = None) -> bool:
         """First half of stop(): end the input and hand the pending chunk to
         the flush worker, without waiting for it to reach disk.
 
@@ -1628,20 +1659,28 @@ class StreamRecorderV2:
             # StreamQuality seen in _handle_samples is the final one.
             if self._parent_multi is not None:
                 self._final_quality = self.last_quality
-            elif self.stream is not None:
+            else:
                 # Legacy: stop the per-channel RadiodStream.  stop() joins
                 # its receive thread (bounded), flushes its resequencer into
                 # the writer, and returns the final quality.  Until
                 # 2026-12-15 this read get_quality() and never stopped the
                 # stream, so it kept feeding a writer that was closing.
-                stream, self.stream = self.stream, None
-                try:
-                    self._final_quality = stream.stop()
-                except Exception as e:
-                    logger.error(f"{self.config.description}: stream stop failed: {e}")
+                with self._stream_lock:
+                    stream, self.stream = self.stream, None
+                if stream is not None:
+                    try:
+                        self._final_quality = stream.stop()
+                    except Exception as e:
+                        logger.error(f"{self.config.description}: stream stop failed: {e}")
 
             if self.archive_writer is not None:
-                self.archive_writer.request_flush(timeout=self.STOP_LOCK_WAIT_S)
+                # Wait for queue room as long as the shutdown budget lasts
+                # (after a radiod restart the 4-deep queue can be full);
+                # abandoning the final chunk early would throw away data
+                # there was time to write.
+                self.archive_writer.request_flush(
+                    timeout=None if deadline is None
+                    else max(deadline - time.monotonic(), 0.0))
         except Exception as e:
             logger.error(f"{self.config.description}: Error during stop: {e}")
         return True
@@ -1698,7 +1737,7 @@ class StreamRecorderV2:
             Final StreamQuality metrics, or None if not recording
         """
         deadline = None if timeout is None else time.monotonic() + timeout
-        if not self.begin_stop():
+        if not self.begin_stop(deadline):
             return None
         return self.finish_stop(deadline)
     

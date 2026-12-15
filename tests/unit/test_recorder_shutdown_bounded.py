@@ -268,3 +268,119 @@ def test_stop_wakes_a_sleeping_health_monitor(tmp_path):
     assert finished
     assert elapsed < 1.0, f"stop waited out the monitor's sleep ({elapsed:.1f} s)"
     assert not t.is_alive()
+
+
+# ── Second review (2026-12-15) ──────────────────────────────────────────
+
+def test_final_chunk_waits_for_a_full_queue_while_budget_remains(tmp_path):
+    """Finding 4: after a radiod restart the 4-deep flush queue can be full.
+    The final partial chunk must wait for room while the shutdown budget
+    lasts, not be abandoned after a fixed 2 s."""
+    flushed = []
+    w = _writer(tmp_path, "full")
+    gate = threading.Event()
+    real = w._flush_one_buffer
+
+    def gated(buffer):
+        gate.wait(30)                       # no slot frees for 3 s
+        flushed.append(buffer.minute_boundary)
+        return real(buffer)
+    w._flush_one_buffer = gated
+    threading.Timer(3.0, gate.set).start()
+    boundary = (int(w._gps_time_unix) // w.file_duration_sec) * w.file_duration_sec
+    for k in range(5):                     # one in the worker, four queued
+        buf = w._start_new_minute(float(boundary + 2 * k), 0)
+        buf.write_pos = 10
+        w._flush_queue.put(buf, timeout=5)
+        if k == 0:
+            time.sleep(0.2)
+    w._gps_time_unix += 20                 # the pending chunk is a later one
+    _give_pending_chunk(w)
+    cr = _bare_core(tmp_path, {"full": _recorder(tmp_path, "full", w)})
+    cr.SHUTDOWN_FLUSH_BUDGET_S = 20.0
+
+    finished, _ = _run_with_limit(cr._shutdown, 30.0)
+
+    assert finished
+    assert w.abandoned_chunks == 0, "the final chunk was abandoned with budget left"
+    assert len(flushed) == 6
+
+
+class _FakeStream:
+    instances: list = []
+
+    def __init__(self, *a, **k):
+        self.started = False
+        self.stopped = False
+        _FakeStream.instances.append(self)
+        hook = getattr(_FakeStream, "on_init", None)
+        if hook:
+            hook()
+
+    def start(self):
+        self.started = True
+
+    def stop(self):
+        self.stopped = True
+        return StreamQuality()
+
+
+def _channel_info():
+    ci = MagicMock()
+    ci.ssrc = 0x1234
+    ci.multicast_address = "239.1.2.3"
+    ci.port = 5004
+    ci.gps_time = 1_777_293_000_000_000_000
+    ci.rtp_timesnap = 42
+    ci.sample_rate = 100
+    return ci
+
+
+def test_stream_created_after_stop_began_is_stopped(tmp_path, monkeypatch):
+    """Finding 10: begin_stop can run whole between _create_channel's
+    _running check and the new stream's assignment.  The stream created
+    then must be stopped, not left receiving with nobody to stop it."""
+    import hf_timestd.core.stream_recorder_v2 as srm
+    _FakeStream.instances = []
+    sr = _recorder(tmp_path, "RACE", None)
+    sr._control.ensure_channel.return_value = _channel_info()
+    sr._control.get_capabilities.return_value = {}
+    _FakeStream.on_init = sr.begin_stop      # stop runs in the window
+    monkeypatch.setattr(srm, "RadiodStream", _FakeStream)
+    try:
+        started = sr._create_channel()
+    finally:
+        _FakeStream.on_init = None
+
+    assert started is False
+    assert len(_FakeStream.instances) == 1
+    assert _FakeStream.instances[0].stopped, "a stream started after stop runs on"
+    assert sr.stream is None
+
+
+def test_aborted_recreate_does_not_report_a_restore(tmp_path, monkeypatch):
+    """Finding 10: a re-create that stop aborted must not fire
+    _on_stream_restored."""
+    import hf_timestd.core.stream_recorder_v2 as srm
+    _FakeStream.instances = []
+    monkeypatch.setattr(srm, "RadiodStream", _FakeStream)
+    restored = MagicMock()
+    sr = _recorder(tmp_path, "ABORT", None)
+    sr._on_stream_restored = restored
+    sr._control.get_capabilities.return_value = {}
+    sr._health_check_interval = 0.01
+    sr._last_sample_time = 0.0
+
+    def ensure_channel(**kw):
+        sr._running = False                   # stop began during ensure_channel
+        sr._stop_event.set()
+        return _channel_info()
+    sr._control.ensure_channel.side_effect = ensure_channel
+
+    t = threading.Thread(target=sr._health_monitor_loop, daemon=True)
+    t.start()
+    t.join(5)
+
+    assert not t.is_alive()
+    assert _FakeStream.instances == []
+    restored.assert_not_called()

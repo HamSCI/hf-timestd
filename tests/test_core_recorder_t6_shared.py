@@ -175,7 +175,7 @@ class TestSharedMultiShutdown(unittest.TestCase):
         sequence: list = []
         cr._multi.stop.side_effect = lambda: sequence.append('multi.stop')
 
-        def begin():
+        def begin(deadline=None):
             sequence.append('recorder.begin_stop')
             return True
         recorder.begin_stop.side_effect = begin

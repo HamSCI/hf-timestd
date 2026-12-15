@@ -7903,7 +7903,7 @@ class CoreRecorderV2:
 
         def _begin(key, recorder):
             try:
-                if recorder.begin_stop():
+                if recorder.begin_stop(deadline):
                     with _begun_lock:
                         begun.append((key, recorder))
             except Exception as e:
