@@ -273,3 +273,20 @@ parser_attr     = "parse_receiver_channels"
 # twice — sigmond's manifest renderer would then emit the same pipeline from
 # two clients.
 # ---------------------------------------------------------------------------
+
+# ---------------------------------------------------------------------------
+# Identity keys (CLIENT-CONTRACT §14.7).  `smd config reconcile` keeps these
+# keys in step with the station identity (site-profile.toml and
+# coordination.toml) after a move or a wizard re-run.  Keep this block the
+# same as sigmond's FALLBACK table in lib/sigmond/client_identity.py.
+# ---------------------------------------------------------------------------
+
+[[contract.identity]]
+file    = "/etc/hf-timestd/timestd-config.toml"
+restart = []
+[contract.identity.keys]
+"station.callsign"    = "call"
+"station.grid_square" = "grid"
+"station.latitude"    = "lat"
+"station.longitude"   = "lon"
+"ka9q.status"         = "radiod_status"
