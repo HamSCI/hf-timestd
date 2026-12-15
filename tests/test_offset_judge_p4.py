@@ -169,7 +169,7 @@ def wedge(judge: OffsetJudge, clock: FakeClock, error_s: float = -2.0,
     (bench-truth minus radiod => offset = -error_s ... i.e. error_s=-2
     yields a +2 s judged offset)."""
     judge.register_radiod_pair(
-        key, unix_to_gps_ns(clock.wall + error_s), snap, rate)
+        key, unix_to_gps_ns(clock.wall + error_s), snap, rate, pair_age_s=0.0)
 
 
 def read_json(path: Path):

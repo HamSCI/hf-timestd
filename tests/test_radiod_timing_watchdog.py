@@ -182,8 +182,8 @@ def test_archive_writer_passes_its_sample_rate(tmp_path, monkeypatch):
         output_dir=tmp_path / "raw", compression="none"))
     try:
         now = _time.time()
-        w.add_timing_snapshot(gps_time_ns=gps_ns(now - 2562.0), rtp_timesnap=12000)
-        w.add_timing_snapshot(gps_time_ns=gps_ns(now), rtp_timesnap=12240)
+        w.add_timing_snapshot(gps_time_ns=gps_ns(now - 2562.0), rtp_timesnap=12000, pair_age_s=0.0)
+        w.add_timing_snapshot(gps_time_ns=gps_ns(now), rtp_timesnap=12240, pair_age_s=0.0)
     finally:
         w.close()
     assert len(calls) == 1

@@ -68,7 +68,7 @@ def _judge(tmp_path, readings, ticks=6):
         time_fn=lambda: WALL0,
         mono_fn=lambda: 1000.0,
     )
-    judge.register_radiod_pair(KEY, _unix_to_gps_ns(WALL0), 0, SR)
+    judge.register_radiod_pair(KEY, _unix_to_gps_ns(WALL0), 0, SR, pair_age_s=0.0)
     for _ in range(ticks):
         judge.tick()
     return judge

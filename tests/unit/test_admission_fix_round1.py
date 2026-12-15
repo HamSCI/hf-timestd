@@ -191,7 +191,7 @@ def test_the_witness_block_holds_no_unadmitted_t3_with_the_closure_off(
         time_fn=lambda: WALL0, mono_fn=lambda: 1000.0,
         t3_admitted=admitted)
     judge.register_radiod_pair(
-        KEY, unix_ns_to_gps_time_ns(int(round(WALL0 * 1e9))), 0, SR)
+        KEY, unix_ns_to_gps_time_ns(int(round(WALL0 * 1e9))), 0, SR, pair_age_s=0.0)
     judge.tick()
     published = json.loads((tmp_path / "offset_judge.json").read_text())
     assert published["label_plane_anchor"] is None          # closure off

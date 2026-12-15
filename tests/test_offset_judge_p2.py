@@ -183,7 +183,7 @@ class StubJudge:
         self.verdict = verdict
         self.registered = []
 
-    def register_radiod_pair(self, key, gps_ns, snap, rate):
+    def register_radiod_pair(self, key, gps_ns, snap, rate, *, pair_age_s):
         self.registered.append((key, int(gps_ns), int(snap), int(rate)))
 
     def offset_for(self, key, rtp):
@@ -378,7 +378,7 @@ class TestNativeAnchorBench:
             time_fn=clock.time, mono_fn=clock.mono,
         )
         judge.register_radiod_pair(
-            KEY, unix_to_gps_ns(clock.wall - 1203.0), 9000, SR)
+            KEY, unix_to_gps_ns(clock.wall - 1203.0), 9000, SR, pair_age_s=0.0)
         for _ in range(4):
             judge.tick()
             clock.advance(10.0)
@@ -440,7 +440,7 @@ class TestCascadeT6T5T4:
         # P2 wiring path: substrate benches join via add_bench().
         judge.add_bench(t6)
         judge.add_bench(t5)
-        judge.register_radiod_pair(KEY, unix_to_gps_ns(clock.wall), 0, SR)
+        judge.register_radiod_pair(KEY, unix_to_gps_ns(clock.wall), 0, SR, pair_age_s=0.0)
 
         judge.tick()
         assert judge.offset_for(KEY, 0).tier == "T6"
@@ -484,7 +484,7 @@ class TestRevalidation:
         w = make_writer(tmp_path, judge=judge, key=KEY)
         try:
             gps_ns = unix_to_gps_ns(clock.wall - 1203.0)
-            w.add_timing_snapshot(gps_time_ns=gps_ns, rtp_timesnap=5000)
+            w.add_timing_snapshot(gps_time_ns=gps_ns, rtp_timesnap=5000, pair_age_s=0.0)
             judge.tick()  # one 10 s tick
             v = judge.offset_for((KEY[0], KEY[1]), 5000)
             assert v is not None
@@ -500,7 +500,7 @@ class TestRevalidation:
         w = make_writer(tmp_path, judge=judge, key=KEY)
         try:
             gps0 = unix_to_gps_ns(clock.wall - 100.0)   # wedged seed
-            w.add_timing_snapshot(gps_time_ns=gps0, rtp_timesnap=5000)
+            w.add_timing_snapshot(gps_time_ns=gps0, rtp_timesnap=5000, pair_age_s=0.0)
             # Listener-refreshed channel_info now shows the healed pair.
             gps1 = unix_to_gps_ns(clock.wall)
             ci = types.SimpleNamespace(gps_time=gps1, rtp_timesnap=777_000,
@@ -519,6 +519,7 @@ class TestRevalidation:
             # distinct read (PairStepArbiter.CONFIRM_MIN_SPAN_S).
             gps2, snap2 = gps1 + 60 * 10**9, 777_000 + 60 * 100
             ci.gps_time, ci.rtp_timesnap = gps2, snap2
+            rec._note_status_pair(ci)   # the listener's receipt callback
             rec.revalidate_radiod_pair()
             # Writer mapping now consistent with the fresh pair...
             assert abs(w.evaluate_pair(gps2, snap2)) < 1e-6
@@ -537,7 +538,7 @@ class TestRevalidation:
         w = make_writer(tmp_path, judge=judge, key=KEY)
         try:
             gps0 = unix_to_gps_ns(clock.wall)
-            w.add_timing_snapshot(gps_time_ns=gps0, rtp_timesnap=5000)
+            w.add_timing_snapshot(gps_time_ns=gps0, rtp_timesnap=5000, pair_age_s=0.0)
             n_registered = len(judge.registered)
             # Fresh pair 0.3 s off (< 0.75 s threshold), 10 s later on
             # the counter.
@@ -592,7 +593,7 @@ class TestRingUnification:
             raw_utc = WALL0 - 1203.0
             gps_ns = unix_to_gps_ns(raw_utc)
             snap = 5000
-            w.add_timing_snapshot(gps_time_ns=gps_ns, rtp_timesnap=snap)
+            w.add_timing_snapshot(gps_time_ns=gps_ns, rtp_timesnap=snap, pair_age_s=0.0)
             ring = FakeRing()
             rec = make_recorder(writer=w, judge=judge, ring=ring)
             rec._update_ring_anchor(gps_ns, snap)

@@ -35,7 +35,7 @@ class StubJudge:
         self.verdict = verdict
         self.registered = []
 
-    def register_radiod_pair(self, key, gps_ns, snap, rate):
+    def register_radiod_pair(self, key, gps_ns, snap, rate, *, pair_age_s):
         self.registered.append((key, int(gps_ns), int(snap), int(rate)))
 
     def offset_for(self, key, rtp):
@@ -102,7 +102,7 @@ def test_the_correction_carries_radiods_plane_onto_the_anchors(tmp_path):
     w = make_writer(tmp_path, judge=StubJudge(verdict), provider=lambda: la)
     try:
         w.add_timing_snapshot(
-            gps_time_ns=host_stamped_pair(WALL0 + 0.150), rtp_timesnap=RTP_SNAP
+            gps_time_ns=host_stamped_pair(WALL0 + 0.150), rtp_timesnap=RTP_SNAP, pair_age_s=0.0
         )
         assert w._label_correction_s(verdict) == pytest.approx(-0.150, abs=1e-6)
     finally:
@@ -114,7 +114,7 @@ def test_without_an_anchor_the_correction_is_the_judges_offset(tmp_path):
     w = make_writer(tmp_path, judge=StubJudge(verdict), provider=lambda: None)
     try:
         w.add_timing_snapshot(
-            gps_time_ns=host_stamped_pair(WALL0), rtp_timesnap=RTP_SNAP
+            gps_time_ns=host_stamped_pair(WALL0), rtp_timesnap=RTP_SNAP, pair_age_s=0.0
         )
         assert w._label_correction_s(verdict) == pytest.approx(0.042, abs=1e-9)
         assert w._label_correction_s(None) == 0.0
@@ -139,7 +139,7 @@ def test_a_foreign_counter_domain_is_refused(tmp_path):
     )
     try:
         w.add_timing_snapshot(
-            gps_time_ns=host_stamped_pair(WALL0), rtp_timesnap=RTP_SNAP
+            gps_time_ns=host_stamped_pair(WALL0), rtp_timesnap=RTP_SNAP, pair_age_s=0.0
         )
         assert w._label_anchor() is None
     finally:
@@ -154,7 +154,7 @@ def test_a_raising_provider_never_disturbs_the_writer(tmp_path):
     w = make_writer(tmp_path, judge=StubJudge(verdict), provider=boom)
     try:
         w.add_timing_snapshot(
-            gps_time_ns=host_stamped_pair(WALL0), rtp_timesnap=RTP_SNAP
+            gps_time_ns=host_stamped_pair(WALL0), rtp_timesnap=RTP_SNAP, pair_age_s=0.0
         )
         assert w._label_anchor() is None
         assert w._label_correction_s(verdict) == pytest.approx(0.042, abs=1e-9)
@@ -192,7 +192,7 @@ def test_sidecar_ring_and_registration_agree_at_the_same_rtp(tmp_path):
     w = make_writer(tmp_path, judge=StubJudge(verdict), provider=lambda: la)
     try:
         w.add_timing_snapshot(
-            gps_time_ns=host_stamped_pair(WALL0 + 0.150), rtp_timesnap=RTP_SNAP
+            gps_time_ns=host_stamped_pair(WALL0 + 0.150), rtp_timesnap=RTP_SNAP, pair_age_s=0.0
         )
         md = _sidecar(w, verdict)
         # The ring's own pair (StreamRecorderV2._anchor_ring_from_label_plane).
@@ -222,7 +222,7 @@ def test_the_reapplied_offset_is_zero_so_nothing_is_counted_twice(tmp_path):
     w = make_writer(tmp_path, judge=StubJudge(verdict), provider=lambda: la)
     try:
         w.add_timing_snapshot(
-            gps_time_ns=host_stamped_pair(WALL0 + 0.150), rtp_timesnap=RTP_SNAP
+            gps_time_ns=host_stamped_pair(WALL0 + 0.150), rtp_timesnap=RTP_SNAP, pair_age_s=0.0
         )
         md = _sidecar(w, verdict)
         assert md["timing"]["offset_ns"] == 0.0
@@ -244,7 +244,7 @@ def test_the_block_records_the_plane_and_keeps_the_judge_as_witness(tmp_path):
     w = make_writer(tmp_path, judge=StubJudge(verdict), provider=lambda: la)
     try:
         w.add_timing_snapshot(
-            gps_time_ns=host_stamped_pair(WALL0 + 0.150), rtp_timesnap=RTP_SNAP
+            gps_time_ns=host_stamped_pair(WALL0 + 0.150), rtp_timesnap=RTP_SNAP, pair_age_s=0.0
         )
         block = _sidecar(w, verdict)["timing"]
         assert block["plane_source"] == "t3_registration"
@@ -271,7 +271,7 @@ def test_a_t6_anchor_names_itself(tmp_path):
     w = make_writer(tmp_path, judge=StubJudge(verdict), provider=lambda: la)
     try:
         w.add_timing_snapshot(
-            gps_time_ns=host_stamped_pair(WALL0), rtp_timesnap=RTP_SNAP
+            gps_time_ns=host_stamped_pair(WALL0), rtp_timesnap=RTP_SNAP, pair_age_s=0.0
         )
         block = _sidecar(w, verdict)["timing"]
         assert block["plane_source"] == "t6_native"
@@ -287,7 +287,7 @@ def test_without_an_anchor_the_sidecar_is_the_judged_pair(tmp_path):
     w = make_writer(tmp_path, judge=StubJudge(verdict), provider=lambda: None)
     try:
         raw_gps = host_stamped_pair(WALL0 - 1203.0)
-        w.add_timing_snapshot(gps_time_ns=raw_gps, rtp_timesnap=RTP_SNAP)
+        w.add_timing_snapshot(gps_time_ns=raw_gps, rtp_timesnap=RTP_SNAP, pair_age_s=0.0)
         md = _sidecar(w, verdict)
         assert md["gps_time_ns"] == raw_gps
         assert md["rtp_timesnap"] == RTP_SNAP
@@ -309,7 +309,7 @@ def test_the_sidecar_records_the_chain_delay_in_force(tmp_path):
     w = make_writer(tmp_path, judge=StubJudge(verdict), provider=lambda: None)
     try:
         w.add_timing_snapshot(
-            gps_time_ns=host_stamped_pair(WALL0), rtp_timesnap=RTP_SNAP
+            gps_time_ns=host_stamped_pair(WALL0), rtp_timesnap=RTP_SNAP, pair_age_s=0.0
         )
         block = _sidecar(w, verdict)["timing"]
         assert block["chain_delay_ns"] == pytest.approx(-16.35e6)
@@ -323,7 +323,7 @@ def test_a_verdict_without_a_record_writes_none(tmp_path):
     w = make_writer(tmp_path, judge=StubJudge(verdict), provider=lambda: None)
     try:
         w.add_timing_snapshot(
-            gps_time_ns=host_stamped_pair(WALL0), rtp_timesnap=RTP_SNAP
+            gps_time_ns=host_stamped_pair(WALL0), rtp_timesnap=RTP_SNAP, pair_age_s=0.0
         )
         block = _sidecar(w, verdict)["timing"]
         assert block["chain_delay_ns"] is None

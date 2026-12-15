@@ -132,10 +132,13 @@ class TestRegisterWith(unittest.TestCase):
         # case by attribute injection).
         self.sr.archive_writer = MagicMock()
         self.sr.register_with(self.multi)
-        self.sr.archive_writer.add_timing_snapshot.assert_called_once_with(
-            gps_time_ns=1_777_293_000_000_000_000,
-            rtp_timesnap=42_424_242,
-        )
+        self.sr.archive_writer.add_timing_snapshot.assert_called_once()
+        kw = self.sr.archive_writer.add_timing_snapshot.call_args.kwargs
+        self.assertEqual(kw['gps_time_ns'], 1_777_293_000_000_000_000)
+        self.assertEqual(kw['rtp_timesnap'], 42_424_242)
+        # Received at ensure_channel's return, moments before the seed.
+        self.assertGreaterEqual(kw['pair_age_s'], 0.0)
+        self.assertLess(kw['pair_age_s'], 5.0)
 
     def test_ring_buffer_anchor_updated_with_gps_rtp(self):
         self.sr.ring_buffer = MagicMock()

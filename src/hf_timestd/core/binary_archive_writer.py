@@ -493,6 +493,10 @@ class BinaryArchiveWriter:
         # offset correction is needed — the timestamps are authoritative.
         self._gps_time_unix: Optional[float] = None  # GPS_TIME converted to Unix time
         self._gps_time_ns_raw: Optional[int] = None   # GPS_TIME in original ns (for metadata)
+        # Monotonic moment the counter stood at the adopted pair's
+        # rtp_timesnap: a judge bound later learns the pair's age from it.
+        self._mono = time.monotonic
+        self._pair_mono_at: Optional[float] = None
         self._rtp_timesnap: Optional[int] = None     # RTP timestamp at GPS_TIME
         self._timing_locked: bool = False
 
@@ -690,8 +694,12 @@ class BinaryArchiveWriter:
             self._judge_source_key = source_key
             gps_ns = self._gps_time_ns_raw
             rtp_snap = self._rtp_timesnap
-        if gps_ns is not None and rtp_snap is not None:
-            self._judge_register_pair(gps_ns, rtp_snap)
+            pair_mono_at = self._pair_mono_at
+        if gps_ns is not None and rtp_snap is not None and pair_mono_at is not None:
+            # The pair was adopted earlier; it has aged since.
+            self._judge_register_pair(
+                gps_ns, rtp_snap,
+                pair_age_s=max(0.0, self._mono() - pair_mono_at))
 
 
     @property
@@ -870,24 +878,17 @@ class BinaryArchiveWriter:
         return block
 
     def _judge_register_pair(self, gps_time_ns: int, rtp_timesnap: int,
-                             pair_age_s: float = 0.0) -> None:
-        """Forward an adopted radiod pair to the judge (never raises).
-
-        ``pair_age_s`` > 0 tells the judge the pair is not fresh (a
-        round-trip restore); 0 keeps the judge's fresh-pair reading."""
+                             *, pair_age_s: float) -> None:
+        """Forward an adopted radiod pair, and how long ago the counter
+        stood at its snap, to the judge (never raises)."""
         judge, key = self._offset_judge, self._judge_source_key
         if judge is None or key is None:
             return
         try:
-            if pair_age_s > 0:
-                judge.register_radiod_pair(
-                    key, gps_time_ns, rtp_timesnap, self.config.sample_rate,
-                    pair_age_s=pair_age_s,
-                )
-            else:
-                judge.register_radiod_pair(
-                    key, gps_time_ns, rtp_timesnap, self.config.sample_rate
-                )
+            judge.register_radiod_pair(
+                key, gps_time_ns, rtp_timesnap, self.config.sample_rate,
+                pair_age_s=pair_age_s,
+            )
         except Exception as e:  # noqa: BLE001 — judge trouble must never disturb recording
             logger.warning(
                 f"{self.config.channel_name}: offset-judge pair registration "
@@ -950,7 +951,8 @@ class BinaryArchiveWriter:
         )
         return fresh_utc - implied_utc
 
-    def add_timing_snapshot(self, gps_time_ns: int, rtp_timesnap: int) -> bool:
+    def add_timing_snapshot(self, gps_time_ns: int, rtp_timesnap: int,
+                            *, pair_age_s: float) -> bool:
         """
         Record a GPS_TIME/RTP_TIMESNAP pair from radiod status.
         
@@ -964,12 +966,16 @@ class BinaryArchiveWriter:
         Args:
             gps_time_ns: radiod's GPS_TIME (ns since GPS epoch)
             rtp_timesnap: RTP timestamp at the moment GPS_TIME was sampled
+            pair_age_s: seconds since the pair reached this host (no
+                default: the judge would read a stale pair's age as
+                radiod's offset)
             
         Returns:
             True if snapshot was stored (new), False if deduplicated
         """
         with self._lock:
-            return self._adopt_pair_locked(gps_time_ns, rtp_timesnap)
+            return self._adopt_pair_locked(gps_time_ns, rtp_timesnap,
+                                           pair_age_s=pair_age_s)
 
     def current_mapping(self) -> Optional[tuple]:
         """The adopted ``(gps_time_ns, rtp_timesnap)`` exactly as
@@ -995,10 +1001,13 @@ class BinaryArchiveWriter:
                     self.current_buffer = None
             self._last_rtp_timesnap = None
             self._anchor_restored_pending = True
-            return self._adopt_pair_locked(gps_time_ns, rtp_timesnap,
-                                           restoring=True)
+            return self._adopt_pair_locked(
+                gps_time_ns, rtp_timesnap,
+                pair_age_s=self._restored_pair_age_s(rtp_timesnap),
+                restoring=True)
 
     def _adopt_pair_locked(self, gps_time_ns: int, rtp_timesnap: int,
+                           *, pair_age_s: float,
                            restoring: bool = False) -> bool:
         """Body of ``add_timing_snapshot``; the caller holds ``_lock``.
 
@@ -1103,9 +1112,12 @@ class BinaryArchiveWriter:
         # Judge (spec §3 — estimated "at every radiod anchor
         # adoption").  The judge dedupes identical pairs and
         # fractures its segment on implausible steps / RTP wraps.
-        # A restored pair is old: tell the judge how old, or it reads the
-        # pair's age as radiod's offset (AB4EJ 2026-11-19).
-        age_s = self._restored_pair_age_s(rtp_timesnap) if restoring else 0.0
+        # Tell the judge how old the pair is, or it reads the age as
+        # radiod's offset: a restored pair (AB4EJ 2026-11-19, aged on the
+        # sample clock) or a status pair received a while ago (Firebat
+        # 2026-12-15, aged from its receipt).
+        age_s = max(0.0, float(pair_age_s))
+        self._pair_mono_at = self._mono() - age_s
         self._judge_register_pair(gps_time_ns, rtp_timesnap, pair_age_s=age_s)
         if not self._timing_locked:
             self._timing_locked = True

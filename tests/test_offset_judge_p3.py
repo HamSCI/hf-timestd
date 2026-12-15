@@ -216,7 +216,7 @@ class TestOffsetSlope:
         clock = FakeClock()
         bench = DriftingBench(clock, drift_ppm=0.5)
         judge = make_judge(clock, tmp_path, bench, rate_min_span_s=60.0)
-        judge.register_radiod_pair(KEY, unix_to_gps_ns(clock.wall), 5000, 24000)
+        judge.register_radiod_pair(KEY, unix_to_gps_ns(clock.wall), 5000, 24000, pair_age_s=0.0)
         run_ticks(judge, clock, 30)
         v = judge.offset_for(KEY, 5000)
         assert v.rate_ppm == pytest.approx(0.5, abs=0.05)
@@ -227,7 +227,7 @@ class TestOffsetSlope:
         clock = FakeClock()
         bench = DriftingBench(clock, drift_ppm=0.5, noise_ns=2000.0)
         judge = make_judge(clock, tmp_path, bench, rate_min_span_s=60.0)
-        judge.register_radiod_pair(KEY, unix_to_gps_ns(clock.wall), 5000, 24000)
+        judge.register_radiod_pair(KEY, unix_to_gps_ns(clock.wall), 5000, 24000, pair_age_s=0.0)
         run_ticks(judge, clock, 60)
         v = judge.offset_for(KEY, 5000)
         assert v.rate_ppm == pytest.approx(0.5, abs=0.05)
@@ -236,7 +236,7 @@ class TestOffsetSlope:
         clock = FakeClock()
         bench = DriftingBench(clock, drift_ppm=0.5)
         judge = make_judge(clock, tmp_path, bench, rate_min_span_s=120.0)
-        judge.register_radiod_pair(KEY, unix_to_gps_ns(clock.wall), 5000, 24000)
+        judge.register_radiod_pair(KEY, unix_to_gps_ns(clock.wall), 5000, 24000, pair_age_s=0.0)
         run_ticks(judge, clock, 5)          # 40 s of history < 120 s span
         v = judge.offset_for(KEY, 5000)
         assert v is not None
@@ -247,7 +247,7 @@ class TestOffsetSlope:
         clock = FakeClock()
         bench = DriftingBench(clock, drift_ppm=0.5)
         judge = make_judge(clock, tmp_path, bench, rate_min_span_s=60.0)
-        judge.register_radiod_pair(KEY, unix_to_gps_ns(clock.wall), 5000, 24000)
+        judge.register_radiod_pair(KEY, unix_to_gps_ns(clock.wall), 5000, 24000, pair_age_s=0.0)
         run_ticks(judge, clock, 20)
         assert judge.offset_for(KEY, 5000).rate_ppm is not None
         judge.mark_fracture(KEY, "usb_sample_loss")
@@ -264,7 +264,7 @@ class TestOffsetSlope:
         clock = FakeClock()
         bench = DriftingBench(clock, drift_ppm=0.0)
         judge = make_judge(clock, tmp_path, bench, rate_min_span_s=60.0)
-        judge.register_radiod_pair(KEY, unix_to_gps_ns(clock.wall), 5000, 24000)
+        judge.register_radiod_pair(KEY, unix_to_gps_ns(clock.wall), 5000, 24000, pair_age_s=0.0)
         run_ticks(judge, clock, 30)
         v = judge.offset_for(KEY, 5000)
         assert v.rate_ppm == pytest.approx(0.0, abs=0.01)
@@ -381,7 +381,7 @@ class TestJudgeCombination:
         judge = make_judge(clock, tmp_path, bench, rate_min_span_s=60.0)
         judge.set_t6_rate_provider(
             lambda: RateEstimate(0.48, 0.02, 200, 199.0, "t6-residual"))
-        judge.register_radiod_pair(KEY, unix_to_gps_ns(clock.wall), 5000, 24000)
+        judge.register_radiod_pair(KEY, unix_to_gps_ns(clock.wall), 5000, 24000, pair_age_s=0.0)
         run_ticks(judge, clock, 30)
         v = judge.offset_for(KEY, 5000)
         assert v.rate_source == "combined"
@@ -393,7 +393,7 @@ class TestJudgeCombination:
         judge = make_judge(clock, tmp_path, bench, rate_min_span_s=300.0)
         judge.set_t6_rate_provider(
             lambda: RateEstimate(0.51, 0.02, 200, 199.0, "t6-residual"))
-        judge.register_radiod_pair(KEY, unix_to_gps_ns(clock.wall), 5000, 24000)
+        judge.register_radiod_pair(KEY, unix_to_gps_ns(clock.wall), 5000, 24000, pair_age_s=0.0)
         run_ticks(judge, clock, 3)                # slope far below span
         v = judge.offset_for(KEY, 5000)
         assert v.rate_source == "t6-residual"
@@ -408,7 +408,7 @@ class TestJudgeCombination:
             raise RuntimeError("estimator exploded")
 
         judge.set_t6_rate_provider(bad_provider)
-        judge.register_radiod_pair(KEY, unix_to_gps_ns(clock.wall), 5000, 24000)
+        judge.register_radiod_pair(KEY, unix_to_gps_ns(clock.wall), 5000, 24000, pair_age_s=0.0)
         run_ticks(judge, clock, 12)               # must not raise
         v = judge.offset_for(KEY, 5000)
         assert v.rate_source == "offset-slope"    # falls back to slope alone
@@ -425,7 +425,7 @@ class TestPublicationP3:
         judge = make_judge(clock, tmp_path, bench, rate_min_span_s=60.0)
         judge.set_t6_rate_provider(
             lambda: RateEstimate(0.52, 0.03, 150, 149.0, "t6-residual"))
-        judge.register_radiod_pair(KEY, unix_to_gps_ns(clock.wall), 5000, 24000)
+        judge.register_radiod_pair(KEY, unix_to_gps_ns(clock.wall), 5000, 24000, pair_age_s=0.0)
         run_ticks(judge, clock, 30)
         data = json.loads((tmp_path / "offset_judge.json").read_text())
         src = data["sources"][f"{KEY[0]}/{KEY[1]:08x}"]
@@ -443,7 +443,7 @@ class TestPublicationP3:
         clock = FakeClock()
         bench = DriftingBench(clock, drift_ppm=0.5)
         judge = make_judge(clock, tmp_path, bench, rate_min_span_s=600.0)
-        judge.register_radiod_pair(KEY, unix_to_gps_ns(clock.wall), 5000, 24000)
+        judge.register_radiod_pair(KEY, unix_to_gps_ns(clock.wall), 5000, 24000, pair_age_s=0.0)
         run_ticks(judge, clock, 5)
         data = json.loads((tmp_path / "offset_judge.json").read_text())
         src = data["sources"][f"{KEY[0]}/{KEY[1]:08x}"]
@@ -466,7 +466,7 @@ class TestPublicationP3:
         now = time.time()
         gps_ns = unix_to_gps_ns(now)
         snap = 10_000
-        w.add_timing_snapshot(gps_time_ns=gps_ns, rtp_timesnap=snap)
+        w.add_timing_snapshot(gps_time_ns=gps_ns, rtp_timesnap=snap, pair_age_s=0.0)
         for i in range(6):
             w.write_samples(np.ones(100, dtype=np.complex64),
                             rtp_timestamp=(snap + i * 100) & 0xFFFFFFFF)
@@ -529,7 +529,7 @@ class TestRateAlarm:
                            rate_min_span_s=60.0, rate_sustain_window_s=60.0)
         judge.set_t6_rate_provider(
             lambda: RateEstimate(2.9, 0.05, 300, 299.0, "t6-residual"))
-        judge.register_radiod_pair(KEY, unix_to_gps_ns(clock.wall), 5000, 24000)
+        judge.register_radiod_pair(KEY, unix_to_gps_ns(clock.wall), 5000, 24000, pair_age_s=0.0)
         with caplog.at_level(logging.CRITICAL, logger=oj.__name__):
             run_ticks(judge, clock, 30)
         msgs = [r.message for r in caplog.records
@@ -547,7 +547,7 @@ class TestRateAlarm:
         clock = FakeClock()
         bench = DriftingBench(clock, drift_ppm=0.8)   # under the 1.0 default
         judge = make_judge(clock, tmp_path, bench, rate_min_span_s=60.0)
-        judge.register_radiod_pair(KEY, unix_to_gps_ns(clock.wall), 5000, 24000)
+        judge.register_radiod_pair(KEY, unix_to_gps_ns(clock.wall), 5000, 24000, pair_age_s=0.0)
         with caplog.at_level(logging.CRITICAL, logger=oj.__name__):
             run_ticks(judge, clock, 30)
         assert not [r for r in caplog.records if "RATE VIOLATION" in r.message]
@@ -560,7 +560,7 @@ class TestRateAlarm:
         judge = make_judge(clock, tmp_path, bench,
                            rate_min_span_s=60.0,
                            rate_sustain_window_s=10_000.0)  # never sustained
-        judge.register_radiod_pair(KEY, unix_to_gps_ns(clock.wall), 5000, 24000)
+        judge.register_radiod_pair(KEY, unix_to_gps_ns(clock.wall), 5000, 24000, pair_age_s=0.0)
         with caplog.at_level(logging.CRITICAL, logger=oj.__name__):
             run_ticks(judge, clock, 30)
         assert not [r for r in caplog.records if "RATE VIOLATION" in r.message]
@@ -570,7 +570,7 @@ class TestRateAlarm:
         bench = DriftingBench(clock, drift_ppm=0.5)
         judge = make_judge(clock, tmp_path, bench,
                            rate_min_span_s=60.0, rate_alarm_ppm=0.2)
-        judge.register_radiod_pair(KEY, unix_to_gps_ns(clock.wall), 5000, 24000)
+        judge.register_radiod_pair(KEY, unix_to_gps_ns(clock.wall), 5000, 24000, pair_age_s=0.0)
         with caplog.at_level(logging.CRITICAL, logger=oj.__name__):
             run_ticks(judge, clock, 30)
         assert [r for r in caplog.records if "RATE VIOLATION" in r.message]
@@ -659,7 +659,7 @@ class TestGpsdoDiscipline:
         judge = make_judge(clock, tmp_path, bench,
                            gpsdo_enabled=True,
                            gpsdo_run_dir=str(tmp_path / "gpsdo"))
-        judge.register_radiod_pair(KEY, unix_to_gps_ns(clock.wall), 5000, 24000)
+        judge.register_radiod_pair(KEY, unix_to_gps_ns(clock.wall), 5000, 24000, pair_age_s=0.0)
         judge.tick()
         data = json.loads((tmp_path / "offset_judge.json").read_text())
         assert data["gpsdo_discipline"] == "holdover"

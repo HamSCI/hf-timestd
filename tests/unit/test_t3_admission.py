@@ -144,7 +144,7 @@ def _judge(tmp_path, clock, benches, *, ticks=12, **kw):
                         publish_path=tmp_path / "offset_judge.json",
                         time_fn=clock.wall, mono_fn=lambda: clock.mono, **kw)
     judge.register_radiod_pair(
-        KEY, unix_ns_to_gps_time_ns(int(round(WALL0 * 1e9))), 0, SR)
+        KEY, unix_ns_to_gps_time_ns(int(round(WALL0 * 1e9))), 0, SR, pair_age_s=0.0)
     for _ in range(ticks):
         judge.tick()
         clock.mono += 10.0
@@ -488,7 +488,7 @@ def test_admitted_t3_dissents_only_when_authoritative(tmp_path, authoritative):
                         time_fn=clock.wall, mono_fn=lambda: clock.mono,
                         t3_admitted=True)
     judge.register_radiod_pair(
-        KEY, unix_ns_to_gps_time_ns(int(round(WALL0 * 1e9))), 0, SR)
+        KEY, unix_ns_to_gps_time_ns(int(round(WALL0 * 1e9))), 0, SR, pair_age_s=0.0)
     for _ in range(3):
         judge.tick()
         clock.mono += 10.0

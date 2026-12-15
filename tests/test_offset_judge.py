@@ -142,7 +142,7 @@ class StubJudge:
         self.registered = []
         self.flags = []
 
-    def register_radiod_pair(self, key, gps_ns, snap, rate, pair_age_s=0.0):
+    def register_radiod_pair(self, key, gps_ns, snap, rate, *, pair_age_s):
         self.registered.append((key, int(gps_ns), int(snap), int(rate)))
 
     def offset_for(self, key, rtp):
@@ -181,7 +181,7 @@ class TestOffsetMath:
         bench = FakeBench(clock, tier="T4", sigma_ns=1e5)
         judge = make_judge(clock, tmp_path, bench)
         # radiod pair agrees with truth (co-located GPS)
-        judge.register_radiod_pair(KEY, unix_to_gps_ns(clock.wall), 5000, 24000)
+        judge.register_radiod_pair(KEY, unix_to_gps_ns(clock.wall), 5000, 24000, pair_age_s=0.0)
         for _ in range(5):
             judge.tick()
             clock.advance(10.0)
@@ -198,7 +198,7 @@ class TestOffsetMath:
         bench = FakeBench(clock, tier="T4", sigma_ns=1e5)
         judge = make_judge(clock, tmp_path, bench)
         judge.register_radiod_pair(
-            KEY, unix_to_gps_ns(clock.wall - 1203.0), 5000, 24000)
+            KEY, unix_to_gps_ns(clock.wall - 1203.0), 5000, 24000, pair_age_s=0.0)
         for _ in range(3):
             judge.tick()
             clock.advance(10.0)
@@ -215,7 +215,7 @@ class TestOffsetMath:
     def test_disabled_judge_returns_none(self, tmp_path):
         clock = FakeClock()
         judge = make_judge(clock, tmp_path, FakeBench(clock), enabled=False)
-        judge.register_radiod_pair(KEY, unix_to_gps_ns(clock.wall), 0, 24000)
+        judge.register_radiod_pair(KEY, unix_to_gps_ns(clock.wall), 0, 24000, pair_age_s=0.0)
         judge.tick()
         assert judge.offset_for(KEY, 0) is None
 
@@ -228,7 +228,7 @@ class TestSegments:
     def _converged_judge(self, clock, tmp_path):
         bench = FakeBench(clock, tier="T4", sigma_ns=1e5)
         judge = make_judge(clock, tmp_path, bench)
-        judge.register_radiod_pair(KEY, unix_to_gps_ns(clock.wall), 5000, 24000)
+        judge.register_radiod_pair(KEY, unix_to_gps_ns(clock.wall), 5000, 24000, pair_age_s=0.0)
         for _ in range(3):
             judge.tick()
             clock.advance(10.0)
@@ -241,7 +241,7 @@ class TestSegments:
         # radiod re-announces an epoch 1203 s away at a plausible snap
         new_snap = 5000 + 24000 * 40  # 40 s later on the counter
         judge.register_radiod_pair(
-            KEY, unix_to_gps_ns(clock.wall - 1203.0), new_snap, 24000)
+            KEY, unix_to_gps_ns(clock.wall - 1203.0), new_snap, 24000, pair_age_s=0.0)
         for _ in range(3):
             judge.tick()
             clock.advance(10.0)
@@ -253,7 +253,7 @@ class TestSegments:
         clock = FakeClock()
         judge, _ = self._converged_judge(clock, tmp_path)
         gps_ns = judge._sources[(KEY[0], KEY[1])].gps_time_ns
-        judge.register_radiod_pair(KEY, gps_ns, 5000, 24000)  # same pair
+        judge.register_radiod_pair(KEY, gps_ns, 5000, 24000, pair_age_s=0.0)  # same pair
         assert judge.offset_for(KEY, 5000).segment_id == 1
 
     def test_bench_step_beyond_band_opens_segment(self, tmp_path):
@@ -287,13 +287,13 @@ class TestSegments:
         bench = FakeBench(clock)
         judge = make_judge(clock, tmp_path, bench)
         snap0 = 0xFFFFF000
-        judge.register_radiod_pair(KEY, unix_to_gps_ns(clock.wall), snap0, 24000)
+        judge.register_radiod_pair(KEY, unix_to_gps_ns(clock.wall), snap0, 24000, pair_age_s=0.0)
         judge.tick()
         clock.advance(1.0)
         # Counter wrapped; epoch still consistent (elapsed = delta/rate)
         elapsed = ((0x2000 - snap0) & 0xFFFFFFFF) / 24000.0
         judge.register_radiod_pair(
-            KEY, unix_to_gps_ns(clock.wall - 1.0 + elapsed), 0x2000, 24000)
+            KEY, unix_to_gps_ns(clock.wall - 1.0 + elapsed), 0x2000, 24000, pair_age_s=0.0)
         st = judge._sources[(KEY[0], KEY[1])]
         assert st.segment_id == 2
         assert st.segment_cause == "rtp_wrap"
@@ -318,7 +318,7 @@ class TestViolation:
         bench = FakeBench(clock, sigma_ns=1e6)  # 1 ms sigma, k=5 -> 5 ms bound
         judge = make_judge(clock, tmp_path, bench, k=5.0, sustain_window_s=60.0)
         judge.register_radiod_pair(
-            KEY, unix_to_gps_ns(clock.wall - 0.05), 0, 24000)  # 50 ms off
+            KEY, unix_to_gps_ns(clock.wall - 0.05), 0, 24000, pair_age_s=0.0)  # 50 ms off
         judge.tick()
         assert judge.offset_for(KEY, 0).in_violation is False  # not sustained yet
         for _ in range(7):  # 70 s of sustained excess
@@ -331,7 +331,7 @@ class TestViolation:
         bench = FakeBench(clock, sigma_ns=1e9)  # 1 s sigma -> 5 s bound
         judge = make_judge(clock, tmp_path, bench, k=5.0)
         judge.register_radiod_pair(
-            KEY, unix_to_gps_ns(clock.wall - 0.05), 0, 24000)  # 50 ms off
+            KEY, unix_to_gps_ns(clock.wall - 0.05), 0, 24000, pair_age_s=0.0)  # 50 ms off
         for _ in range(10):
             judge.tick()
             clock.advance(10.0)
@@ -342,13 +342,13 @@ class TestViolation:
         bench = FakeBench(clock, sigma_ns=1e6)
         judge = make_judge(clock, tmp_path, bench, k=5.0, sustain_window_s=60.0)
         judge.register_radiod_pair(
-            KEY, unix_to_gps_ns(clock.wall - 0.05), 0, 24000)
+            KEY, unix_to_gps_ns(clock.wall - 0.05), 0, 24000, pair_age_s=0.0)
         for _ in range(8):
             judge.tick()
             clock.advance(10.0)
         assert judge.offset_for(KEY, 0).in_violation is True
         # radiod fixed (restart re-announces a correct pair) -> new segment
-        judge.register_radiod_pair(KEY, unix_to_gps_ns(clock.wall), 10**6, 24000)
+        judge.register_radiod_pair(KEY, unix_to_gps_ns(clock.wall), 10**6, 24000, pair_age_s=0.0)
         judge.tick()
         assert judge.offset_for(KEY, 10**6).in_violation is False
 
@@ -363,7 +363,7 @@ class TestPublication:
         bench = FakeBench(clock, tier="T4", sigma_ns=1e5)
         judge = make_judge(clock, tmp_path, bench)
         judge.register_radiod_pair(
-            KEY, unix_to_gps_ns(clock.wall - 1203.0), 5000, 24000)
+            KEY, unix_to_gps_ns(clock.wall - 1203.0), 5000, 24000, pair_age_s=0.0)
         judge.tick()
         data = json.loads((tmp_path / "offset_judge.json").read_text())
         assert data["schema"] == "offset-judge-v1"
@@ -495,7 +495,7 @@ class TestTierCascade:
             publish_path=tmp_path / "offset_judge.json",
             time_fn=clock.time, mono_fn=clock.mono,
         )
-        judge.register_radiod_pair(KEY, unix_to_gps_ns(clock.wall), 0, 24000)
+        judge.register_radiod_pair(KEY, unix_to_gps_ns(clock.wall), 0, 24000, pair_age_s=0.0)
         judge.tick()
         assert judge.offset_for(KEY, 0).tier == "T4"
         t4.available = False  # T4 dies -> immediate degrade
@@ -599,7 +599,7 @@ def _drive_writer(writer, *, raw_epoch_offset_s: float = 0.0,
     raw_utc = now - raw_epoch_offset_s
     gps_ns = unix_to_gps_ns(raw_utc)
     snap = 10_000
-    writer.add_timing_snapshot(gps_time_ns=gps_ns, rtp_timesnap=snap)
+    writer.add_timing_snapshot(gps_time_ns=gps_ns, rtp_timesnap=snap, pair_age_s=0.0)
     n = sample_rate  # one second per batch
     for i in range(seconds):
         samples = np.ones(n, dtype=np.complex64) * (i + 1)
@@ -706,7 +706,7 @@ class TestWriterIntegration:
         w = make_writer(tmp_path)
         try:
             gps_ns = unix_to_gps_ns(time.time())
-            w.add_timing_snapshot(gps_time_ns=gps_ns, rtp_timesnap=777)
+            w.add_timing_snapshot(gps_time_ns=gps_ns, rtp_timesnap=777, pair_age_s=0.0)
             judge = StubJudge()
             w.set_offset_judge(judge, KEY)
             assert judge.registered == [(KEY, gps_ns, 777, 100)]
@@ -733,7 +733,7 @@ class TestEndToEnd:
             gps_ns = unix_to_gps_ns(raw_utc)
             snap = 10_000
             # Anchor adoption flows writer -> judge automatically:
-            w.add_timing_snapshot(gps_time_ns=gps_ns, rtp_timesnap=snap)
+            w.add_timing_snapshot(gps_time_ns=gps_ns, rtp_timesnap=snap, pair_age_s=0.0)
             assert (KEY[0], KEY[1]) in judge._sources
             judge.tick()  # bench measurement -> verdict available
 
@@ -789,7 +789,7 @@ class TestRestoredPairAge:
             # Pair A: truthful, adopted at t0.
             t0 = clock.wall
             snap_a, gps_a = 10_000, unix_to_gps_ns(t0)
-            w.add_timing_snapshot(gps_time_ns=gps_a, rtp_timesnap=snap_a)
+            w.add_timing_snapshot(gps_time_ns=gps_a, rtp_timesnap=snap_a, pair_age_s=0.0)
             judge.tick()
             # AGE_S later the stream has advanced by AGE_S of samples.  A
             # batch arrives when its NEWEST sample does, so the one-second
@@ -801,7 +801,7 @@ class TestRestoredPairAge:
             # Pair B: radiod's pair steps +0.9 s; the recorder adopts it ...
             w.add_timing_snapshot(
                 gps_time_ns=unix_to_gps_ns(clock.wall + 0.9),
-                rtp_timesnap=rtp_now)
+                rtp_timesnap=rtp_now, pair_age_s=0.0)
             judge.tick()
             # ... then radiod lands back on A and the recorder restores it.
             clock.advance(60.0)

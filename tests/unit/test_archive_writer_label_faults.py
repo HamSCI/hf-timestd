@@ -80,7 +80,7 @@ def _pair(w, k=1, near=None):
         k = ((near - w._rtp_timesnap) & 0xFFFFFFFF) // SR
     snap = (w._rtp_timesnap + k * SR) & 0xFFFFFFFF
     gps_ns = (int(w._gps_time_unix) + k - GPS_MINUS_UNIX_S) * 10**9
-    assert w.add_timing_snapshot(gps_ns, snap)
+    assert w.add_timing_snapshot(gps_ns, snap, pair_age_s=0.0)
 
 
 def _ramp(n, start=1):
@@ -227,7 +227,7 @@ def test_mapping_nudge_at_the_seam_conserves_every_sample(tmp_path):
     # Same GPS_TIME, timesnap 3 samples later: the mapping moves the next
     # boundary 3 samples later on the counter, so the remainder's first 3
     # samples fall before the new chunk's start.
-    w.add_timing_snapshot(_gps_ns(w._gps_time_unix), w._rtp_timesnap + 3)
+    w.add_timing_snapshot(_gps_ns(w._gps_time_unix), w._rtp_timesnap + 3, pair_age_s=0.0)
     w.write_samples(_ramp(300, start=spc - 99), base + spc - 100)
     chunks = _drain(w)
     kept = sum(s["samples_covered"] for _, _, s in chunks)
@@ -330,7 +330,7 @@ def test_rebase_before_the_new_pair_opens_no_chunk_at_a_wrong_boundary(tmp_path)
     assert w.take_step_request() is None               # the old pair is off the line
     # The new pair: the new line resumes half a second after the old one
     # stopped, so counter new_line + 600 stands at t_resume + 6.5 s.
-    w.add_timing_snapshot(_gps_ns(t_resume + 6.5), new_line + 600)
+    w.add_timing_snapshot(_gps_ns(t_resume + 6.5), new_line + 600, pair_age_s=0.0)
     w.write_samples(_ramp(300, start=1600), new_line + 600)
     stats = w.get_stats()
     assert stats["unplaced_samples"] == 0 and stats["held_samples"] == 0
@@ -363,7 +363,7 @@ def test_the_pair_in_force_releases_a_line_it_lies_on_despite_the_dedupe(tmp_pat
     w.write_samples(_ramp(50, start=51), 49)           # backward one: a break
     assert w.get_stats()["held_samples"] == 50
     gps_ns = (int(w._gps_time_unix) - GPS_MINUS_UNIX_S) * 10**9
-    assert not w.add_timing_snapshot(gps_ns, w._rtp_timesnap)   # deduped ...
+    assert not w.add_timing_snapshot(gps_ns, w._rtp_timesnap, pair_age_s=0.0)   # deduped ...
     assert w.get_stats()["held_samples"] == 0                   # ... yet released
     assert w.get_stats()["overlap_samples"] == 1
 
@@ -424,11 +424,14 @@ class _ChannelInfo:
     """The listener-refreshed ChannelInfo: one atomic (gps_time, rtp_timesnap)."""
 
     def __init__(self, pair):
+        self.on_set = None
         self.set(pair)
 
     def set(self, pair):
         self._pair = pair
         self.gps_time, self.rtp_timesnap = pair
+        if self.on_set is not None:
+            self.on_set(self)    # the listener's per-SSRC callback: receipt stamp
 
     def get_anchor(self):
         return self._pair
@@ -452,7 +455,8 @@ def _recorder(tmp_path):
     # The seed, as _create_channel does it: radiod's pair at channel create.
     t0 = float((int(time.time()) // 10) * 10 - 50)
     r.channel_info = _ChannelInfo((_gps_ns(t0), 0))
-    w.add_timing_snapshot(*r.channel_info.get_anchor())
+    r.channel_info.on_set = r._note_status_pair
+    w.add_timing_snapshot(*r.channel_info.get_anchor(), pair_age_s=0.0)
     return r, w
 
 
@@ -572,7 +576,7 @@ def test_reopened_boundary_never_replaces_the_earlier_file(tmp_path):
     w.write_samples(_ramp(300), base)
     t_next = w._rtp_to_unix_time(base + 300)
     # A 0.5 s step (over the 0.25 s threshold): same counter, new time.
-    w.add_timing_snapshot(_gps_ns(t_next + 0.5), base + 300)
+    w.add_timing_snapshot(_gps_ns(t_next + 0.5), base + 300, pair_age_s=0.0)
     w.write_samples(_ramp(300, start=5000), base + 300)
     chunks = _drain(w)
     assert len(chunks) == 2
@@ -590,7 +594,7 @@ def test_reopened_boundary_keeps_its_own_scratch_file(tmp_path):
     base = 30 * SR
     w.write_samples(_ramp(300), base)
     first = w.current_buffer
-    w.add_timing_snapshot(_gps_ns(w._rtp_to_unix_time(base + 300) + 0.5), base + 300)
+    w.add_timing_snapshot(_gps_ns(w._rtp_to_unix_time(base + 300) + 0.5), base + 300, pair_age_s=0.0)
     w.write_samples(_ramp(300), base + 300)
     second = w.current_buffer
     assert first.scratch_path != second.scratch_path
@@ -706,7 +710,7 @@ def test_watchdog_capture_does_not_block_the_write_path(tmp_path, monkeypatch):
     try:
         t0 = time.monotonic()
         # A 2562 s jump: radiod restarted, well past the watchdog's 2 s floor.
-        w.add_timing_snapshot(_gps_ns(w._gps_time_unix + 2562.0), 12_000)
+        w.add_timing_snapshot(_gps_ns(w._gps_time_unix + 2562.0), 12_000, pair_age_s=0.0)
         took = time.monotonic() - t0
         assert started.wait(5)                         # the capture did run ...
         assert took < 1.0, f"the pair adoption waited {took:.1f}s on the capture"
@@ -726,7 +730,7 @@ def test_watchdog_capture_gets_a_bounded_join_at_close(tmp_path, monkeypatch):
     monkeypatch.setattr(wd, "_WATCHDOG", None)
     w = _writer(tmp_path)
     w.write_samples(_ramp(100), 30 * SR)
-    w.add_timing_snapshot(_gps_ns(w._gps_time_unix + 2562.0), 12_000)
+    w.add_timing_snapshot(_gps_ns(w._gps_time_unix + 2562.0), 12_000, pair_age_s=0.0)
     capture = wd.get_watchdog().last_capture_thread
     assert capture is not None and capture.is_alive()
     try:

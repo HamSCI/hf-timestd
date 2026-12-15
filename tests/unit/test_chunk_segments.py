@@ -67,7 +67,7 @@ def _two_segments(tmp_path):
     w = _writer(tmp_path)
     base = 30 * SR
     w.write_samples(_ramp(300), base)
-    w.add_timing_snapshot(_gps_ns(w._rtp_to_unix_time(base + 300) + 0.5), base + 300)
+    w.add_timing_snapshot(_gps_ns(w._rtp_to_unix_time(base + 300) + 0.5), base + 300, pair_age_s=0.0)
     w.write_samples(_ramp(300, start=5000), base + 300)
     _drain(w)
     sides = sorted(w.archive_dir.rglob("*.json"))

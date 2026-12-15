@@ -240,10 +240,10 @@ def test_restore_flushes_like_adopt(tmp_path: Path):
     w._gps_time_unix = w._gps_time_ns_raw = w._rtp_timesnap = None
     try:
         saved = (1_450_000_000 * 10**9, 0)
-        assert w.add_timing_snapshot(*saved)
+        assert w.add_timing_snapshot(*saved, pair_age_s=0.0)
         assert w.current_mapping() == saved
         bad = (saved[0] + 60_998_000_000, 60 * w.config.sample_rate)
-        assert w.add_timing_snapshot(*bad)
+        assert w.add_timing_snapshot(*bad, pair_age_s=0.0)
         assert w.current_mapping() == bad
 
         # A half-filled chunk under the bad mapping.
@@ -296,9 +296,9 @@ def test_restore_is_not_reported_as_radiod_restart(tmp_path: Path, caplog):
                    return_value=watchdog), \
                 caplog.at_level(logging.WARNING):
             saved = (1_450_000_000 * 10**9, 0)
-            assert w.add_timing_snapshot(*saved)
+            assert w.add_timing_snapshot(*saved, pair_age_s=0.0)
             bad = (saved[0] + 60_998_000_000, 60 * w.config.sample_rate)
-            assert w.add_timing_snapshot(*bad)
+            assert w.add_timing_snapshot(*bad, pair_age_s=0.0)
             changed = [r for r in caplog.records
                        if 'RTP counter space CHANGED' in r.getMessage()]
             assert len(changed) == 1

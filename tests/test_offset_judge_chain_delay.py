@@ -860,14 +860,14 @@ def test_the_verdict_carries_the_record_in_force(tmp_path):
     j = seeded_judge(tmp_path)
     clock = j._test_clock
     j.add_bench(StubBench(lambda: t4_reading(clock)))
-    j.register_radiod_pair(("s", 1), 1, 0, 24000)
+    j.register_radiod_pair(("s", 1), 1, 0, 24000, pair_age_s=0.0)
     for _ in range(3):
         tick_once(j)
     v = j.offset_for(("s", 1), 0)
     assert (v.chain_delay_ns, v.chain_delay_state) == (-16_350_000.0, "seeded")
     off = make_judge(tmp_path, chain_delay_learn=False)
     off.add_bench(StubBench(lambda: t4_reading(clock)))
-    off.register_radiod_pair(("s", 1), 1, 0, 24000)
+    off.register_radiod_pair(("s", 1), 1, 0, 24000, pair_age_s=0.0)
     for _ in range(3):
         tick_once(off)
     v = off.offset_for(("s", 1), 0)

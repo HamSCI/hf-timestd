@@ -74,7 +74,7 @@ def _run(tmp_path, witnesses, seconds=200, step=10.0):
         time_fn=clock.wall,
         mono_fn=lambda: clock.mono,
     )
-    judge.register_radiod_pair(KEY, _unix_to_gps_ns(WALL0), 0, SR)
+    judge.register_radiod_pair(KEY, _unix_to_gps_ns(WALL0), 0, SR, pair_age_s=0.0)
     for _ in range(3):              # every witness agrees: T6 adopted
         judge.tick()
         clock.mono += step

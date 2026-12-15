@@ -47,7 +47,9 @@ RADIOD_LIFETIME_FRAMES = 6000
 _CHANNEL_VERIFY_TIMEOUT_S = float(os.environ.get("TIMESTD_CHANNEL_VERIFY_TIMEOUT_S", "20"))
 
 from ka9q import RadiodStream, ChannelInfo, StreamQuality, RadiodControl
-from .anchor_pair import read_anchor_pair, read_legacy_pair
+from .anchor_pair import (
+    MAX_STATUS_PAIR_AGE_S, PairReceipts, read_anchor_pair, read_legacy_pair,
+)
 from .batch_rtp import batch_label_source, resolve_batch_rtp
 from .pair_step_arbiter import (
     STEADY_LIMIT_S, T6_AGREE_S, PairStepArbiter, T6Reference, Verdict,
@@ -523,46 +525,7 @@ class StreamRecorderV2:
         self._last_sample_time = time.time()  # Reset silence timer
         logger.info(f"{self.config.description}: RadiodStream started")
 
-        # Seed archive writer with GPS/RTP mapping from the channel's own
-        # ChannelInfo.  ensure_channel() returns timing from our dedicated
-        # multicast group — not the global status multicast, which mixes
-        # status packets from ALL decoders and can return the wrong
-        # rtp_timesnap for our SSRC.
-        gps_time, rtp_snap = read_anchor_pair(self.channel_info) or (None, None)
-        if gps_time is not None and rtp_snap is not None:
-            if self.archive_writer is not None:
-                # The writer relays the pair to the Offset Judge at this
-                # anchor-adoption point (see BinaryArchiveWriter.add_timing_snapshot).
-                self.archive_writer.add_timing_snapshot(
-                    gps_time_ns=gps_time,
-                    rtp_timesnap=rtp_snap
-                )
-            elif self._offset_judge is not None and self._judge_source_key:
-                # archive=False channels have no writer to relay the pair;
-                # register directly so the judge still tracks this source.
-                try:
-                    self._offset_judge.register_radiod_pair(
-                        self._judge_source_key, gps_time, rtp_snap,
-                        self.config.sample_rate,
-                    )
-                except Exception as exc:
-                    logger.debug(
-                        f"{self.config.description}: judge pair "
-                        f"registration failed: {exc}"
-                    )
-            # Ring anchor follows the same judged/corrected mapping the
-            # writer uses (P2 item 4 — audit G6: archive and ring must
-            # not silently diverge).
-            self._update_ring_anchor(gps_time, rtp_snap)
-            logger.info(
-                f"{self.config.description}: Seeded timing from channel_info — "
-                f"GPS_TIME={gps_time}, RTP_TIMESNAP={rtp_snap}"
-            )
-        else:
-            logger.warning(
-                f"{self.config.description}: channel_info missing timing — "
-                f"gps_time={gps_time}, rtp_timesnap={rtp_snap}"
-            )
+        self._seed_timing_from_channel_info()
         return True
 
     def register_with(self, multi):
@@ -686,47 +649,7 @@ class StreamRecorderV2:
             f"{self.config.description}: Registered on shared MultiStream"
         )
 
-        # Seed archive writer with GPS/RTP mapping from the channel's own
-        # ChannelInfo.  ensure_channel() returns timing from our dedicated
-        # multicast group — not the global status multicast, which mixes
-        # status packets from ALL decoders and can return the wrong
-        # rtp_timesnap for our SSRC.  This block is intentionally identical
-        # to the seeding at the end of _create_channel().
-        gps_time, rtp_snap = read_anchor_pair(self.channel_info) or (None, None)
-        if gps_time is not None and rtp_snap is not None:
-            if self.archive_writer is not None:
-                # The writer relays the pair to the Offset Judge at this
-                # anchor-adoption point (see BinaryArchiveWriter.add_timing_snapshot).
-                self.archive_writer.add_timing_snapshot(
-                    gps_time_ns=gps_time,
-                    rtp_timesnap=rtp_snap
-                )
-            elif self._offset_judge is not None and self._judge_source_key:
-                # archive=False channels have no writer to relay the pair;
-                # register directly so the judge still tracks this source.
-                try:
-                    self._offset_judge.register_radiod_pair(
-                        self._judge_source_key, gps_time, rtp_snap,
-                        self.config.sample_rate,
-                    )
-                except Exception as exc:
-                    logger.debug(
-                        f"{self.config.description}: judge pair "
-                        f"registration failed: {exc}"
-                    )
-            # Ring anchor follows the same judged/corrected mapping the
-            # writer uses (P2 item 4 — audit G6: archive and ring must
-            # not silently diverge).
-            self._update_ring_anchor(gps_time, rtp_snap)
-            logger.info(
-                f"{self.config.description}: Seeded timing from channel_info — "
-                f"GPS_TIME={gps_time}, RTP_TIMESNAP={rtp_snap}"
-            )
-        else:
-            logger.warning(
-                f"{self.config.description}: channel_info missing timing — "
-                f"gps_time={gps_time}, rtp_timesnap={rtp_snap}"
-            )
+        self._seed_timing_from_channel_info()
 
     def _wire_offset_judge(self) -> None:
         """Bind the Offset Judge to this channel's (status_stream, ssrc).
@@ -787,6 +710,121 @@ class StreamRecorderV2:
             logger.warning(f"{self.config.description}: time map wiring failed "
                            f"(legacy timing block stays): {exc}")
 
+    # ── status-pair receipt (course-check G1, 2026-12-15) ─────────────
+    #
+    # The Offset Judge reads radiod's clock forward from the moment the
+    # counter stood at a pair's rtp_timesnap, so every registration says
+    # how old its pair is.  ka9q-python records no receipt time; the
+    # recorder stamps one: on assignment of ``channel_info`` (ensure_channel
+    # has just returned it, or a stream restore just delivered it), and
+    # from the STATUS listener's per-SSRC callback on every in-place
+    # refresh.
+
+    @property
+    def channel_info(self) -> Optional[ChannelInfo]:
+        return self.__dict__.get('_channel_info')
+
+    @channel_info.setter
+    def channel_info(self, ci: Optional[ChannelInfo]) -> None:
+        self.__dict__['_channel_info'] = ci
+        if ci is not None:
+            self._receipts().note(ci)
+
+    def _receipts(self) -> PairReceipts:
+        receipts = self.__dict__.get('_pair_receipts')
+        if receipts is None:
+            receipts = self.__dict__['_pair_receipts'] = PairReceipts()
+        return receipts
+
+    def _note_status_pair(self, ci) -> None:
+        """STATUS-listener callback: the listener has just refreshed
+        ``ci``'s pair in place; stamp its receipt.  Never raises."""
+        try:
+            if ci is self.channel_info:
+                self._receipts().note(ci)
+        except Exception:  # noqa: BLE001 - runs on the listener thread
+            pass
+
+    #: Seconds between repeats of the stale/unknown-pair log line.
+    STALE_PAIR_LOG_INTERVAL_S = 600.0
+
+    def _status_pair(self) -> Optional[tuple]:
+        """radiod's current pair and its age, as ``(gps_time_ns,
+        rtp_timesnap, age_s)``, or None.
+
+        None when there is no pair, when its receipt is unknown (the
+        listener changed it in place before its callback ran, or no
+        callback is wired), or when it is older than
+        MAX_STATUS_PAIR_AGE_S: radiod let a keepalive go unanswered.  The
+        judge then keeps the pair it holds, which it measures every tick.
+        """
+        pair = read_anchor_pair(self.channel_info)
+        if pair is None:
+            return None
+        age = self._receipts().age_s(pair)
+        if age is not None and age <= MAX_STATUS_PAIR_AGE_S:
+            return pair[0], pair[1], age
+        now = time.monotonic()
+        last = getattr(self, '_stale_pair_last_log', None)
+        if last is None or now - last >= self.STALE_PAIR_LOG_INTERVAL_S:
+            self._stale_pair_last_log = now
+            why = ("no receipt on record" if age is None
+                   else f"received {age:.1f}s ago, beyond "
+                        f"{MAX_STATUS_PAIR_AGE_S:.0f}s")
+            logger.warning(
+                f"{self.config.description}: radiod pair "
+                f"(gps_time={pair[0]}, rtp_timesnap={pair[1]}) not used: "
+                f"{why}"
+            )
+        return None
+
+    def _seed_timing_from_channel_info(self) -> None:
+        """Seed the archive writer (or, archive=False, the judge) and the
+        ring with radiod's pair from the channel's own ChannelInfo.
+
+        ensure_channel() returns timing from our dedicated multicast
+        group -- not the global status multicast, which mixes status
+        packets from ALL decoders and can return the wrong rtp_timesnap
+        for our SSRC.  Shared by _create_channel() and register_with().
+        """
+        fresh = self._status_pair()
+        if fresh is None:
+            logger.warning(
+                f"{self.config.description}: channel_info offers no usable "
+                f"timing pair -- pair={read_anchor_pair(self.channel_info)}"
+            )
+            return
+        gps_time, rtp_snap, age_s = fresh
+        if self.archive_writer is not None:
+            # The writer relays the pair to the Offset Judge at this
+            # anchor-adoption point (see BinaryArchiveWriter.add_timing_snapshot).
+            self.archive_writer.add_timing_snapshot(
+                gps_time_ns=gps_time, rtp_timesnap=rtp_snap,
+                pair_age_s=age_s,
+            )
+        elif self._offset_judge is not None and self._judge_source_key:
+            # archive=False channels have no writer to relay the pair;
+            # register directly so the judge still tracks this source.
+            try:
+                self._offset_judge.register_radiod_pair(
+                    self._judge_source_key, gps_time, rtp_snap,
+                    self.config.sample_rate, pair_age_s=age_s,
+                )
+            except Exception as exc:
+                logger.debug(
+                    f"{self.config.description}: judge pair "
+                    f"registration failed: {exc}"
+                )
+        # Ring anchor follows the same judged/corrected mapping the
+        # writer uses (P2 item 4 -- audit G6: archive and ring must
+        # not silently diverge).
+        self._update_ring_anchor(gps_time, rtp_snap)
+        logger.info(
+            f"{self.config.description}: Seeded timing from channel_info — "
+            f"GPS_TIME={gps_time}, RTP_TIMESNAP={rtp_snap}, "
+            f"received {age_s:.2f}s before"
+        )
+
     def _register_with_status_listener(self) -> None:
         """Wire this channel into ka9q-python's continuous STATUS listener.
 
@@ -822,7 +860,9 @@ class StreamRecorderV2:
                 self._listener_absent_logged = True
             return
         try:
-            start_fn().register_channel(ci)
+            listener = start_fn()
+            listener.register_channel(ci)
+            self._wire_receipt_callback(listener, int(ci.ssrc))
             logger.info(
                 f"{self.config.description}: SSRC "
                 f"{getattr(ci, 'ssrc', 0):08x} wired to own-stream STATUS "
@@ -833,6 +873,30 @@ class StreamRecorderV2:
                 f"{self.config.description}: STATUS-listener wiring failed "
                 f"(revalidation degraded to creation-time snapshot): {exc}"
             )
+
+    def _wire_receipt_callback(self, listener, ssrc: int) -> None:
+        """Have the listener stamp each in-place pair refresh, once per
+        SSRC (a re-created channel re-runs the wiring)."""
+        wired = getattr(self, '_receipt_cb_wired', None)
+        if wired is not None and wired[0] is listener and wired[1] == ssrc:
+            return
+        add = getattr(listener, 'add_callback', None)
+        if add is None:
+            logger.warning(
+                f"{self.config.description}: STATUS listener has no "
+                f"add_callback; refreshed pairs carry no receipt time and "
+                f"the judge keeps the seeded pair"
+            )
+            return
+        if wired is not None:
+            remove = getattr(wired[0], 'remove_callback', None)
+            if remove is not None:
+                try:
+                    remove(wired[1], self._note_status_pair)
+                except Exception:  # noqa: BLE001
+                    pass
+        add(ssrc, self._note_status_pair)
+        self._receipt_cb_wired = (listener, ssrc)
 
     # Ring re-anchor hysteresis: the ring's anchor is refreshed when the
     # judge's correction has moved at least this far since the last ring
@@ -1185,11 +1249,13 @@ class StreamRecorderV2:
         # Both sides UTC: NativeAnchor.anchor_utc_ns is UTC.
         return t6_predicted_utc_s(rtp_snap, cmap, ref)
 
-    def _adopt_pair_step(self, gps_time: int, rtp_snap: int, how: str) -> None:
+    def _adopt_pair_step(self, gps_time: int, rtp_snap: int, how: str,
+                         *, pair_age_s: float) -> None:
         """Adopt an arbitrated pair step, keeping the mapping it replaces.
 
         ``how`` names the evidence: ``t6`` (the GPSDO confirmed it) or
         ``persistent`` (two checks saw the same counter offset).
+        ``pair_age_s``: seconds since the pair reached this host.
         """
         writer = self.archive_writer
         self._prev_mapping = (
@@ -1205,7 +1271,8 @@ class StreamRecorderV2:
         )
         # add_timing_snapshot flushes the in-progress chunk and relays the
         # new pair to the judge (segment fracture).
-        writer.add_timing_snapshot(gps_time_ns=gps_time, rtp_timesnap=rtp_snap)
+        writer.add_timing_snapshot(gps_time_ns=gps_time, rtp_timesnap=rtp_snap,
+                                   pair_age_s=pair_age_s)
         self._update_ring_anchor(gps_time, rtp_snap)
 
     def _restore_on_round_trip(self, gps_time: int, rtp_snap: int,
@@ -1334,9 +1401,10 @@ class StreamRecorderV2:
         ci = self.channel_info
         if ci is None:
             return
-        gps_time, rtp_snap = read_anchor_pair(ci) or (None, None)
-        if gps_time is None or rtp_snap is None:
+        fresh = self._status_pair()
+        if fresh is None:
             return
+        gps_time, rtp_snap, age_s = fresh
         self._probe_legacy_pair(ci, gps_time, rtp_snap)
 
         adopted = False      # seeded: the ring follows the new pair
@@ -1347,20 +1415,22 @@ class StreamRecorderV2:
                 # No mapping adopted yet (writer still waiting for
                 # timing) — seed it now.
                 self.archive_writer.add_timing_snapshot(
-                    gps_time_ns=gps_time, rtp_timesnap=rtp_snap
+                    gps_time_ns=gps_time, rtp_timesnap=rtp_snap,
+                    pair_age_s=age_s,
                 )
                 adopted = True
             elif self._restore_on_round_trip(gps_time, rtp_snap, diff):
                 ring_done = True
             else:
-                ring_done = self._arbitrate_pair(gps_time, rtp_snap, diff)
+                ring_done = self._arbitrate_pair(gps_time, rtp_snap, diff,
+                                                 pair_age_s=age_s)
         elif self._offset_judge is not None and self._judge_source_key:
             # archive=False: the judge holds the only mapping for this
             # source.  Its own dedupe / pair_step_threshold machinery
             # filters status jitter vs genuine fractures.
             self._offset_judge.register_radiod_pair(
                 self._judge_source_key, gps_time, rtp_snap,
-                self.config.sample_rate,
+                self.config.sample_rate, pair_age_s=age_s,
             )
 
         # Ring/metrology unification (P2 item 4): the ring re-anchors at
@@ -1401,7 +1471,8 @@ class StreamRecorderV2:
         except Exception:  # noqa: BLE001 - the probe must never disturb a tick
             pass
 
-    def _arbitrate_pair(self, gps_time: int, rtp_snap: int, diff: float) -> bool:
+    def _arbitrate_pair(self, gps_time: int, rtp_snap: int, diff: float,
+                        *, pair_age_s: float) -> bool:
         """Ask the PairStepArbiter about a pair ``diff`` seconds from the
         mapping, and act on its verdict.  True when it adopted.
 
@@ -1433,7 +1504,7 @@ class StreamRecorderV2:
             self._adopt_pair_step(
                 gps_time, rtp_snap,
                 't6' if t6_utc_s is not None and not contradicted
-                else 'persistent')
+                else 'persistent', pair_age_s=pair_age_s)
             return True
         if verdict is Verdict.HOLD:
             now = time.monotonic()
@@ -1522,90 +1593,6 @@ class StreamRecorderV2:
                         
             except Exception as e:
                 logger.error(f"{self.config.description}: Health monitor error: {e}")
-
-    def _timing_poll_loop(self):
-        """
-        Capture GPS_TIME/RTP_TIMESNAP pairs by re-discovering channel status.
-        
-        IMPORTANT: ChannelInfo from ka9q-python is a SNAPSHOT from discovery time.
-        The gps_time/rtp_timesnap values do NOT update dynamically. We must
-        re-discover the channel to get fresh timing values from radiod status.
-        
-        Metrological justification:
-        - With GPSDO, the RTP-to-UTC relationship is stable (sub-ppm drift)
-        - We capture periodically to document the relationship
-        - Fresh discovery ensures we get current GPS_TIME/RTP_TIMESNAP
-        
-        In L4/L5 (GPS+PPS): The relationship is stable to ±1μs
-        In L3/L2/L1 (NTP): Captures the NTP-derived relationship
-        
-        Storage overhead: ~120 snapshots/minute × ~50 bytes = ~6 KB/minute (negligible)
-        """
-        from ka9q import discover_channels
-        
-        last_captured_rtp = None
-        status_address = getattr(self._control, 'status_address', None) if self._control else None
-        
-        if not status_address:
-            logger.warning(f"{self.config.description}: No status_address for timing poll")
-            return
-        
-        logger.info(f"{self.config.description}: Timing poll using status_address={status_address}")
-        
-        while self._running:
-            try:
-                time.sleep(self._timing_poll_interval)
-                
-                if not self._running:
-                    break
-                
-                if self.channel_info is None:
-                    continue
-                
-                # Re-discover to get fresh gps_time/rtp_timesnap from radiod status
-                # This is necessary because ChannelInfo is a snapshot, not live
-                try:
-                    channels = discover_channels(status_address, listen_duration=0.5)
-                    
-                    # Find our channel by SSRC
-                    our_ssrc = self.channel_info.ssrc
-                    fresh_info = channels.get(our_ssrc)
-                    
-                    if fresh_info is None:
-                        # Try finding by SSRC as string key
-                        for ssrc, info in channels.items():
-                            if ssrc == our_ssrc:
-                                fresh_info = info
-                                break
-                    
-                    if fresh_info is None:
-                        logger.debug(f"{self.config.description}: Channel SSRC {our_ssrc} not found in discovery")
-                        continue
-                    
-                    gps_time, rtp_timesnap = read_anchor_pair(fresh_info) or (None, None)
-                    
-                except Exception as e:
-                    logger.debug(f"{self.config.description}: Discovery failed: {e}")  # Expected during radiod restart
-                    continue
-                
-                if gps_time is not None and rtp_timesnap is not None:
-                    # Only store if rtp_timesnap changed (new status received)
-                    if rtp_timesnap != last_captured_rtp and self.archive_writer is not None:
-                        stored = self.archive_writer.add_timing_snapshot(
-                            gps_time_ns=gps_time,
-                            rtp_timesnap=rtp_timesnap
-                        )
-                        if stored:
-                            last_captured_rtp = rtp_timesnap
-                            logger.info(
-                                f"{self.config.description}: Timing snapshot captured - "
-                                f"GPS_TIME={gps_time}, RTP_TIMESNAP={rtp_timesnap}"
-                            )
-                else:
-                    logger.debug(f"{self.config.description}: No timing data - gps_time={gps_time}, rtp_timesnap={rtp_timesnap}")
-                    
-            except Exception as e:
-                logger.error(f"{self.config.description}: Timing poll loop error: {e}")
 
     #: How long stop() waits for ``_lock``.  The legacy health monitor holds
     #: it across ``ensure_channel`` (up to _CHANNEL_VERIFY_TIMEOUT_S per

@@ -168,7 +168,7 @@ def tick_n(judge: OffsetJudge, clock: FakeClock, n: int,
 
 
 def register_healthy(judge: OffsetJudge, clock: FakeClock) -> None:
-    judge.register_radiod_pair(KEY, unix_to_gps_ns(clock.wall), 5000, SR)
+    judge.register_radiod_pair(KEY, unix_to_gps_ns(clock.wall), 5000, SR, pair_age_s=0.0)
 
 
 def read_json(path: Path):
@@ -264,7 +264,7 @@ class TestCrossBenchGate:
         t4 = FakeBench(clock, tier="T4", sigma_ns=1e5)
         judge = make_judge(clock, tmp_path, [t4])
         judge.register_radiod_pair(
-            KEY, unix_to_gps_ns(clock.wall - 2.0), 5000, SR)  # +2 s wedge
+            KEY, unix_to_gps_ns(clock.wall - 2.0), 5000, SR, pair_age_s=0.0)  # +2 s wedge
         judge.tick()                       # adopted on the first tick
         v = judge.offset_for(KEY, 5000)
         assert v is not None and v.tier == "T4"

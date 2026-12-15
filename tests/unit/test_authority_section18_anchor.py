@@ -92,7 +92,7 @@ def _judge(
         judge.set_label_anchor_provider(provider)
     pair_unix = host_wall if pair_gps_unix is None else pair_gps_unix
     judge.register_radiod_pair(
-        KEY, unix_ns_to_gps_time_ns(int(round(pair_unix * 1e9))), RTP_SNAP, SR
+        KEY, unix_ns_to_gps_time_ns(int(round(pair_unix * 1e9))), RTP_SNAP, SR, pair_age_s=0.0
     )
     judge.tick()
     return judge
@@ -211,7 +211,7 @@ def test_the_anchor_publishes_even_before_the_judge_has_a_verdict(tmp_path):
     )
     judge.set_label_anchor_provider(lambda: label)
     judge.register_radiod_pair(
-        KEY, unix_ns_to_gps_time_ns(int(WALL0 * 1e9)), RTP_SNAP, SR
+        KEY, unix_ns_to_gps_time_ns(int(WALL0 * 1e9)), RTP_SNAP, SR, pair_age_s=0.0
     )
     judge.tick()
     src = _section18(tmp_path)

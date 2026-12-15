@@ -1229,7 +1229,7 @@ class _SourceState:
     rtp_timesnap: int
     sample_rate: int
     gps_unix: float
-    mono_at_pair: float          # monotonic when the pair was adopted (fresh)
+    mono_at_pair: float          # monotonic when the counter stood at rtp_timesnap
     segment_id: int = 1
     segment_cause: str = "initial"
     raw_window: Deque[float] = field(default_factory=lambda: deque(maxlen=5))
@@ -1820,18 +1820,20 @@ class OffsetJudge:
         gps_time_ns: int,
         rtp_timesnap: int,
         sample_rate: int,
-        pair_age_s: float = 0.0,
+        *,
+        pair_age_s: float,
     ) -> None:
         """Adopt a radiod (GPS_TIME, RTP_TIMESNAP) pair for one source.
 
         Called by the owning client at every anchor adoption (channel
-        creation, radiod-restart reseed, status-driven re-anchor).  The
-        pair is assumed FRESH at the moment of the call (it comes from
-        the client's own per-source status stream) unless ``pair_age_s``
-        says how long ago the counter stood at ``rtp_timesnap``.  An
-        anchor round trip re-adopts a pair taken minutes or hours
-        earlier; read as fresh, its age became the offset (AB4EJ
-        2026-11-19: +2911 s, every chunk labelled 48 min ahead).
+        creation, radiod-restart reseed, status-driven re-anchor).
+        ``pair_age_s`` says how long ago the counter stood at
+        ``rtp_timesnap``; the judge reads radiod's clock forward from
+        that moment.  It has no default: a pair taken as fresh reads its
+        own age as radiod's offset.  An anchor round trip re-adopted a
+        pair 48 min old (AB4EJ 2026-11-19: +2911 s); a radiod whose
+        status group carries only keepalive replies hands over pairs up
+        to 30 s old (Firebat 2026-12-15: a 0-30 s sawtooth).
         Deduplicated by (gps_time_ns, rtp_timesnap).
 
         A pair change beyond the plausibility threshold, or an RTP

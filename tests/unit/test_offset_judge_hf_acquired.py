@@ -212,7 +212,7 @@ def test_same_tier_arbitration_prefers_smaller_sigma(tmp_path):
     judge.add_bench(_FixedBench(tight))  # registered LATER, tighter
 
     key = ("hf-status.local", 0xABCD1234)
-    judge.register_radiod_pair(key, _unix_to_gps_ns(wall0), 0, SR)
+    judge.register_radiod_pair(key, _unix_to_gps_ns(wall0), 0, SR, pair_age_s=0.0)
     judge.tick()
 
     verdict = judge.offset_for(key, 0)
@@ -408,7 +408,7 @@ def test_floored_hf_acquired_does_not_displace_a_tighter_fusion_bench(tmp_path):
         )
     )
     key = ("hf-status.local", 0xABCD1234)
-    judge.register_radiod_pair(key, _unix_to_gps_ns(wall0), 0, SR)
+    judge.register_radiod_pair(key, _unix_to_gps_ns(wall0), 0, SR, pair_age_s=0.0)
     judge.tick()
     verdict = judge.offset_for(key, 0)
     assert verdict is not None and verdict.tier == "T3"

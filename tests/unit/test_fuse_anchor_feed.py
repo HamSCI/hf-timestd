@@ -61,7 +61,7 @@ def _judge(tmp_path, benches, wall, mono):
         anchor_closure=True,
         t3_admitted=True,
     )
-    judge.register_radiod_pair(KEY, _unix_to_gps_ns(wall[0]), 0, SR)
+    judge.register_radiod_pair(KEY, _unix_to_gps_ns(wall[0]), 0, SR, pair_age_s=0.0)
     return judge
 
 

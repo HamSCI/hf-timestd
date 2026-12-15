@@ -82,7 +82,7 @@ def _mapping_writer(mapping):
         g, r, mapping[0], mapping[1], SAMPLE_RATE)
     writer.current_mapping.side_effect = lambda: tuple(mapping)
 
-    def adopt(gps_time_ns, rtp_timesnap):
+    def adopt(gps_time_ns, rtp_timesnap, pair_age_s=None):
         mapping[:] = [gps_time_ns, rtp_timesnap]
         return True
     writer.add_timing_snapshot.side_effect = adopt
@@ -166,9 +166,9 @@ def test_round_trip_restores_exact_prior_mapping(caplog):
     sr._judge_source_key = ('TEST', 1)
 
     bad = (MAP_GPS_NS + 60_998_000_000, MAP_RTP + 60 * SAMPLE_RATE)
-    sr._adopt_pair_step(*bad, 'persistent')
+    sr._adopt_pair_step(*bad, 'persistent', pair_age_s=0.0)
     writer.add_timing_snapshot.assert_called_once_with(
-        gps_time_ns=bad[0], rtp_timesnap=bad[1])
+        gps_time_ns=bad[0], rtp_timesnap=bad[1], pair_age_s=0.0)
     sr.ring_buffer.reset_mock()
 
     sr.channel_info = _pair_ci(MAP_GPS_NS + 120_000_000_000,
@@ -433,7 +433,7 @@ def test_restore_without_saved_ring_reanchors_ring_on_restored_mapping():
     sr.archive_writer = writer
     sr.ring_buffer = MagicMock()
     bad = (MAP_GPS_NS + 60_998_000_000, MAP_RTP + 60 * SAMPLE_RATE)
-    sr._adopt_pair_step(*bad, 'persistent')
+    sr._adopt_pair_step(*bad, 'persistent', pair_age_s=0.0)
     sr._prev_mapping = (sr._prev_mapping[0], None, sr._prev_mapping[2])
     sr.ring_buffer.reset_mock()
 

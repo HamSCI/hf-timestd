@@ -196,7 +196,7 @@ def _fuse_surface(store, clock, tmp_path):
         KEY,
         unix_ns_to_gps_time_ns(int(round((WALL0 + 0.150) * 1e9))),
         RTP_REF,
-        SR,
+        SR, pair_age_s=0.0,
     )
     judge.tick()
     published = json.loads((tmp_path / "offset_judge.json").read_text())
@@ -317,7 +317,7 @@ def test_a_t6_native_reading_needs_no_authoritative_key(tmp_path):
         t3_admitted=True,
     )
     judge.register_radiod_pair(
-        KEY, unix_ns_to_gps_time_ns(int(WALL0 * 1e9)), RTP_REF, SR
+        KEY, unix_ns_to_gps_time_ns(int(WALL0 * 1e9)), RTP_REF, SR, pair_age_s=0.0
     )
     judge.tick()
     block = json.loads((tmp_path / "offset_judge.json").read_text())[

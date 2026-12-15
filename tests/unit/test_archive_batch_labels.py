@@ -49,7 +49,7 @@ def _pair(w, k):
     from hf_timestd.core.leap_second import get_current_gps_leap_seconds
     snap = (w._rtp_timesnap + k * SR) & 0xFFFFFFFF
     gps_ns = (int(w._gps_time_unix) + k - 315964800 + get_current_gps_leap_seconds()) * 10**9
-    assert w.add_timing_snapshot(gps_ns, snap)
+    assert w.add_timing_snapshot(gps_ns, snap, pair_age_s=0.0)
 
 
 def _drain(w):

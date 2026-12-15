@@ -279,7 +279,7 @@ def test_the_witness_block_reaches_the_line_with_the_closure_off(tmp_path):
         t3_admitted=True,
     )
     judge.register_radiod_pair(
-        ("h", 1), unix_ns_to_gps_time_ns(int(wall * 1e9)), 0, 24000
+        ("h", 1), unix_ns_to_gps_time_ns(int(wall * 1e9)), 0, 24000, pair_age_s=0.0
     )
     judge.tick()
     path = tmp_path / "offset_judge.json"

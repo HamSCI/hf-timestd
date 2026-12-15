@@ -77,7 +77,7 @@ def _dissent_judge(tmp_path, gate, hf=_hf_acquired):
                         publish_path=tmp_path / "offset_judge.json",
                         time_fn=clock.wall, mono_fn=lambda: clock.mono,
                         t3_gate=gate)
-    judge.register_radiod_pair(KEY, _unix_to_gps_ns(WALL0), 0, SR)
+    judge.register_radiod_pair(KEY, _unix_to_gps_ns(WALL0), 0, SR, pair_age_s=0.0)
     _tick(judge, clock, 3)              # every witness agrees: T6 adopted
     assert judge._best.tier == "T6"
     clock.departure_s = OFF_S           # then T6 walks 10 ms off
@@ -139,7 +139,7 @@ def _wan_judge(tmp_path, gate):
                         publish_path=tmp_path / "offset_judge.json",
                         time_fn=lambda: WALL0, mono_fn=lambda: 1000.0,
                         t3_gate=gate)
-    judge.register_radiod_pair(KEY, _unix_to_gps_ns(WALL0), 0, SR)
+    judge.register_radiod_pair(KEY, _unix_to_gps_ns(WALL0), 0, SR, pair_age_s=0.0)
     return judge
 
 
@@ -172,7 +172,7 @@ def test_a_withdrawal_drops_the_t3_holdover(tmp_path):
                         publish_path=tmp_path / "offset_judge.json",
                         time_fn=lambda: WALL0, mono_fn=lambda: 1000.0,
                         t3_gate=gate)
-    judge.register_radiod_pair(KEY, _unix_to_gps_ns(WALL0), 0, SR)
+    judge.register_radiod_pair(KEY, _unix_to_gps_ns(WALL0), 0, SR, pair_age_s=0.0)
     for _ in range(4):
         judge.tick()
     assert judge.offset_for(KEY, 0).tier == "T3"
