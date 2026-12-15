@@ -798,6 +798,10 @@ class CoreRecorderV2:
             _t6_sec = (_timing_section or {}).get('l6_pps')
         if (_t6_sec or {}).get('enabled', False):
             _oj_cfg.setdefault('chain_delay_defer_load', True)
+        # The GPS-absent test switch reaches the judge from the authority
+        # manager's section, so the two withhold the same tiers.
+        from .authority_config import judge_withheld_tiers
+        _oj_cfg = judge_withheld_tiers(_oj_cfg, _timing_section)
         if _oj_cfg.get('enabled', True):
             try:
                 from .offset_judge import OffsetJudge

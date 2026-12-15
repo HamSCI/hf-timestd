@@ -418,3 +418,70 @@ def test_a_t4_station_with_t3_adopted_keeps_producing_pairs(tmp_path):
     assert m.t3_decision.reason == "admitted by reference (T4)"
     assert m.t3_decision.transitions == 1
     assert m.t3_decision.t3_median_ms == pytest.approx(0.3)
+
+
+# ── 2026-12-15: the record persists across restarts ─────────────────
+
+
+def test_the_manager_saves_the_record_each_hour(tmp_path):
+    from hf_timestd.core.t3_error_record import load_record
+    clock = _Clock()
+    path = tmp_path / "state" / "t3_error_record.json"
+    m = _authority(tmp_path, clock=clock, t3_record_path=path)
+    m.tick()
+    assert load_record(path) is not None          # the first minute saves
+    _run(m, clock, 61)                            # 12:01 .. 13:01
+    rec = load_record(path)
+    assert rec.hour(12).n == 60 and rec.hour(13).n == 1
+
+
+def test_a_failed_save_warns_once_and_never_raises(tmp_path, caplog):
+    blocker = tmp_path / "blocker"
+    blocker.write_text("")
+    clock = _Clock()
+    m = _authority(tmp_path, clock=clock, t3_record_path=blocker / "r.json")
+    with caplog.at_level(logging.WARNING):
+        _run(m, clock, 130)
+    warns = [r for r in caplog.records if "T3 error record" in r.getMessage()]
+    assert len(warns) == 1
+
+
+def _runner_with_record(tmp_path, **timing):
+    from hf_timestd.core.authority_runner import (
+        build_authority_runner_from_config)
+    cfg = {"timing": {"t3": {"admission": "auto",
+                             "error_record_path": str(tmp_path / "rec.json")},
+                      "t3_shadow": {"directory": str(tmp_path / "t3_shadow")},
+                      "offset_judge": {"publish_path": str(tmp_path / "j.json")},
+                      **timing}}
+    return build_authority_runner_from_config(
+        config=cfg, fusion_status_path=tmp_path / "fusion_status.json",
+        authority_output_path=tmp_path / "authority.json")
+
+
+def test_the_record_survives_a_restart(tmp_path):
+    from hf_timestd.core.t3_error_record import T3ErrorRecord, save_record
+    rec = T3ErrorRecord()
+    for d in range(3):
+        for k in range(40):
+            rec.add(d * 86400 + 4 * 3600 + 60 * k, 0.4, 0.5, 0.7)
+    assert save_record(rec, tmp_path / "rec.json")
+    runner = _runner_with_record(tmp_path)
+    got = runner.manager.t3_policy.record
+    assert got.hour(4) == rec.hour(4) and got.hour(4).learned
+    assert runner.manager.t3_record_path == tmp_path / "rec.json"
+
+
+def test_the_runner_seeds_the_record_from_the_shadow_files(tmp_path):
+    now = int(datetime.now(timezone.utc).timestamp()) // 60 * 60
+    start = (now - 3 * 86400) // 3600 * 3600
+    shadow = T3ShadowRecord("minutes", tmp_path / "t3_shadow")
+    for d in range(3):
+        for k in range(40):
+            shadow.append(_seed_row(start + d * 86400 + 60 * k))
+    runner = _runner_with_record(tmp_path)
+    hour = (start // 3600) % 24
+    rec = runner.manager.t3_policy.record
+    assert rec.hour(hour).days == 3 and rec.hour(hour).learned
+    assert rec.hour(hour).bias_ms == pytest.approx(0.3)
+    assert rec.hour(hour).t2_rms_ms == pytest.approx(0.6)

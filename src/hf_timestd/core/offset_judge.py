@@ -1343,6 +1343,15 @@ class OffsetJudge:
         # statement is still published, under ``label_plane_witness``,
         # for the offline analysis (task 17c).
         self.anchor_closure = bool(anchor_closure)
+        # The GPS-absent test switch ([timing.authority_manager]
+        # withhold_tiers, handed over by the recorder through
+        # authority_config.judge_withheld_tiers): these tiers still answer,
+        # and their readings still reach the shadow residuals and
+        # ``t3_shadow``, but the judge never adopts one and never takes
+        # one as the label anchor.
+        _wt = cfg.get("withheld_tiers") or ()
+        self.withheld_tiers = frozenset(
+            str(t).strip().upper() for t in (_wt if isinstance(_wt, (list, tuple, set, frozenset)) else ()))
         self.enabled = bool(cfg.get("enabled", True))
         self.k = float(cfg.get("k", 5.0))
         self.tick_seconds = float(cfg.get("tick_seconds", 10.0))
@@ -2224,6 +2233,8 @@ class OffsetJudge:
         """May this reading be adopted?  Not if its bench is shadow-only,
         and not if it says it is not authoritative."""
         detail = r.detail or {}
+        if r.tier in self.withheld_tiers:
+            return False
         if self._shadow_only(detail.get("bench")):
             return False
         # The change-alarm latch (spec §5): while a T6 chain-delay change
@@ -3650,7 +3661,8 @@ class OffsetJudge:
         labels = [r for r in readings
                   if getattr(r, "plane", "host") == "label"
                   and (r.detail or {}).get("authoritative", True)
-                  and not self._t3_closed(r.tier)]
+                  and not self._t3_closed(r.tier)
+                  and r.tier not in self.withheld_tiers]
         if not labels:
             self._label_anchor = None
             return

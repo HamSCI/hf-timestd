@@ -63,3 +63,49 @@ def authority_interval_sec(config: Optional[dict]) -> float:
     as it always has for the runner."""
     return float(authority_manager_section(config).get(
         "interval_sec", DEFAULT_INTERVAL_SEC))
+
+
+#: The tiers GPS feeds: the only ones the GPS-absent switch may withhold.
+GPS_TIERS = frozenset({"T6", "T5", "T4"})
+
+
+def withheld_tiers(config: Optional[dict]) -> frozenset:
+    """``[timing.authority_manager] withhold_tiers``: the GPS-absent test
+    switch.  A list naming T6, T5 or T4 (case and space do not matter).
+    The tiers it names keep measuring, and the shadow rows keep their
+    numbers as truth, but none of them holds authority, witnesses, serves
+    T3 as a reference or gets adopted by the judge.  Anything else in the
+    list, or a value that is not a list, logs a WARNING and withholds
+    nothing it does not name.  Never raises."""
+    try:
+        value = authority_manager_section(config).get("withhold_tiers")
+    except Exception:  # noqa: BLE001
+        return frozenset()
+    if value is None:
+        return frozenset()
+    if not isinstance(value, list):
+        log.warning("[timing.authority_manager] withhold_tiers = %r is not a "
+                    "list; withholding nothing", value)
+        return frozenset()
+    out = set()
+    for item in value:
+        name = str(item).strip().upper() if isinstance(item, str) else None
+        if name in GPS_TIERS:
+            out.add(name)
+        else:
+            log.warning("[timing.authority_manager] withhold_tiers: %r is not "
+                        "T6, T5 or T4; ignored", item)
+    return frozenset(out)
+
+
+def judge_withheld_tiers(judge_cfg: Optional[dict],
+                         timing_section: Optional[dict]) -> dict:
+    """The offset judge's config with ``withheld_tiers`` filled from the
+    authority manager's switch, so the recorder's judge and the fusion
+    service's manager withhold the same tiers.  An explicit
+    ``[timing.offset_judge] withheld_tiers`` wins."""
+    cfg = dict(judge_cfg or {})
+    if "withheld_tiers" not in cfg:
+        cfg["withheld_tiers"] = sorted(withheld_tiers(
+            {"timing": timing_section if isinstance(timing_section, dict) else {}}))
+    return cfg

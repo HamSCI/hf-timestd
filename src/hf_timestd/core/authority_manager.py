@@ -33,7 +33,7 @@ import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Protocol, Sequence, Tuple, TYPE_CHECKING
+from typing import Any, Callable, Dict, List, Optional, Protocol, Sequence, Tuple, TYPE_CHECKING, Iterable
 
 from hf_timestd.core.chain_delay_store import ChainDelayRecord
 from hf_timestd.core.clock_stability import phase_point_from_summary
@@ -196,6 +196,10 @@ GPS_DISCIPLINED_RTP_TIERS = frozenset({"T6", "T5"})
 #: this state: (A0, T1) is invalid by definition (METROLOGY §4.5).
 A0_COAST_METHOD = "hamsci:internal-oscillator-coast"
 
+#: The reason a tier withheld by the GPS-absent switch reads unavailable.
+WITHHELD_TIER_REASON = ("withheld by [timing.authority_manager] withhold_tiers "
+                        "(GPS-absent test)")
+
 #: A measured ADC drift rate serves an A0 coast for this long after it was
 #: learned, by the monotonic clock; then the datasheet stand-in takes over
 #: (Michael, 2026-12-15, M5).
@@ -330,6 +334,8 @@ class AuthorityManager:
         chain_delay_path: Optional[Path] = None,
         chain_delay_sigma_ns: Optional[float] = None,
         chain_delay_source: str = "measured",
+        withheld_tiers: Iterable[str] = (),
+        t3_record_path: Optional[Path] = None,
     ):
         self.probes = list(probes)
         # Standard timing fields (spec 2026-12-13-standard-timing-fields).
@@ -395,8 +401,18 @@ class AuthorityManager:
                 mode = AdmissionMode.AUTO
             else:
                 mode = AdmissionMode.ON if t3_admitted else AdmissionMode.OFF
-            t3_policy = T3AdmissionPolicy(mode)
+            t3_policy = T3AdmissionPolicy(
+                mode, withheld_references=withheld_tiers)
         self.t3_policy = t3_policy
+        # The GPS-absent test switch ([timing.authority_manager]
+        # withhold_tiers): these tiers measure but never hold a rung
+        # (``_withhold_tiers``).
+        self.withheld_tiers = frozenset(withheld_tiers)
+        # Where the policy's T3 error record lives; saved each time the UTC
+        # hour turns (``_save_t3_record``).  None: never saved.
+        self.t3_record_path = None if t3_record_path is None else Path(t3_record_path)
+        self._t3_record_saved_hour: Optional[int] = None
+        self._t3_record_save_failing = False
         # True while the policy step fails in a streak (one ERROR each).
         self._t3_policy_failing = False
         # Task 15: the per-minute T3 shadow row (stream ``minutes``).  None =
@@ -553,6 +569,50 @@ class AuthorityManager:
             r, available=False, witness_only=False,
             reason=decision.reason, detail=detail)
 
+    def _withhold_tiers(self, results: Dict[str, ProbeResult]) -> None:
+        """The GPS-absent test switch: each withheld tier reads unavailable,
+        and no witness, with a reason that names the switch.  Its offset,
+        sigma and detail stay in the result, so the shadow row keeps them
+        as truth.  A no-op without the switch."""
+        for lvl in self.withheld_tiers:
+            r = results.get(lvl)
+            if r is None:
+                continue
+            detail = dict(r.detail or {})
+            detail.setdefault("probe_available", bool(r.available))
+            if r.reason is not None:
+                detail.setdefault("probe_reason", r.reason)
+            results[lvl] = dataclasses.replace(
+                r, available=False, witness_only=False,
+                reason=WITHHELD_TIER_REASON, detail=detail)
+
+    def _save_t3_record(self, utc_minute: int) -> None:
+        """Save the T3 error record when the UTC hour turns (and on the
+        first minute).  One WARNING per failure streak; never raises."""
+        if self.t3_record_path is None:
+            return
+        hour = utc_minute // 3600
+        if hour == self._t3_record_saved_hour:
+            return
+        try:
+            from hf_timestd.core.t3_error_record import save_record
+            ok = save_record(self.t3_policy.record, self.t3_record_path)
+        except Exception:  # noqa: BLE001
+            ok = False
+        if ok:
+            self._t3_record_saved_hour = hour
+            if self._t3_record_save_failing:
+                log.info("T3 error record saves again to %s", self.t3_record_path)
+            self._t3_record_save_failing = False
+            return
+        if not self._t3_record_save_failing:
+            log.warning("T3 error record: cannot save to %s; a restart would "
+                        "lose what it learned since the last save",
+                        self.t3_record_path)
+        self._t3_record_save_failing = True
+        # Try again next hour, not every minute.
+        self._t3_record_saved_hour = hour
+
     def _note_t3(self, results: Dict[str, ProbeResult]) -> Optional[str]:
         """Announce T3's state once, at start and on any change.
 
@@ -594,6 +654,7 @@ class AuthorityManager:
         or directly from tests.
         """
         results = self._poll_all()
+        self._withhold_tiers(results)
         self._close_unadmitted_t3(results)
         self._note_t6_authority(results.get("T6"))
         self._update_hysteresis(results)
@@ -719,6 +780,7 @@ class AuthorityManager:
                 self._observe_empty_t3_minute(utc_minute)
                 raise
             row["admission"] = self._observe_t3_minute(row)
+            self._save_t3_record(utc_minute)
             if self.t3_shadow_record is not None:
                 self.t3_shadow_record.append(row)
                 self._t3_shadow_seq += 1

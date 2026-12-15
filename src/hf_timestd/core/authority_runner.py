@@ -24,10 +24,11 @@ from hf_timestd.core.authority_manager import (
 )
 from hf_timestd.core.anchor_closure import anchor_closure_enabled
 from hf_timestd.core.authority_config import (
-    authority_interval_sec, authority_manager_section)
+    authority_interval_sec, authority_manager_section, withheld_tiers)
 from hf_timestd.core.clock_stability import STABILITY_HISTORY_MIN
 from hf_timestd.core.t3_admission import t3_admission_mode
 from hf_timestd.core.t3_admission_policy import T3AdmissionPolicy
+from hf_timestd.core.t3_error_record import load_record
 from hf_timestd.core.bpsk_pps_probe import BpskPpsProbe
 from hf_timestd.core.mdns_fusion_advertiser import MdnsFusionAdvertiser
 from hf_timestd.core.chrony_tracking_probe import (
@@ -325,6 +326,12 @@ def build_authority_runner_from_config(
     t2_cfg = auth_cfg.get("t2", {}) or {}
 
     t4_peers: List[str] = list(t4_cfg.get("peers", []) or [])
+    # The GPS-absent test switch (authority_config.withheld_tiers).
+    withheld = withheld_tiers(config)
+    if withheld:
+        log.warning("GPS-absent test: [timing.authority_manager] withhold_tiers "
+                    "= %s; these tiers measure but hold no authority",
+                    sorted(withheld))
 
     probes: List[Probe] = [
         # 180 s: fusion writes its status once a minute since v3.96 (Plan
@@ -401,6 +408,10 @@ def build_authority_runner_from_config(
             t_level="T4",
             source_matcher=match_by_names(t4_peers),
             max_error_ms=_opt_float(t4_cfg.get("max_error_ms")),
+            # Withheld for the GPS-absent test, the LAN server carries
+            # chrony's noselect: it still measures, and its offset stays
+            # the truth T2 is scored against.
+            witness_state_chars="x-?" if "T4" in withheld else "",
         ))
 
     if t2_cfg.get("enabled"):
@@ -521,7 +532,15 @@ def build_authority_runner_from_config(
             resolve_ssrc=SsrcByFrequency(str(_fe_status), _fe_freq),
         )
 
-    t3_policy = T3AdmissionPolicy(t3_admission_mode(config))
+    # T3's hourly error record (t3_error_record): loaded from the state
+    # directory, or, with no file, seeded below from the shadow record's
+    # days on disk.
+    _t3_cfg = _timing.get("t3") if isinstance(_timing.get("t3"), dict) else {}
+    t3_record_path = Path(_t3_cfg.get("error_record_path")
+                          or "/var/lib/timestd/t3_error_record.json")
+    t3_record = load_record(t3_record_path)
+    t3_policy = T3AdmissionPolicy(t3_admission_mode(config), record=t3_record,
+                                  withheld_references=withheld)
     # Standard timing fields: how we know the A-level.  Deferred import:
     # cli imports half the package.
     from hf_timestd.cli import resolve_a_level as _resolve_a_level
@@ -582,6 +601,8 @@ def build_authority_runner_from_config(
         chain_delay_path=chain_delay_path,
         chain_delay_sigma_ns=chain_delay_sigma_ns,
         chain_delay_source=chain_delay_source,
+        withheld_tiers=withheld,
+        t3_record_path=t3_record_path,
     )
     # Warm start: a restart (a deploy) must not withhold T3 for a whole
     # window.  The seed reads the last STABILITY_HISTORY_MIN minutes of the
@@ -591,12 +612,29 @@ def build_authority_runner_from_config(
     # record stamp only: it picks which rows to read, the same stamp the
     # rows themselves carry, and enters no timing arithmetic.  A failure
     # logs one WARNING and the policy starts empty (closed in auto mode).
+    # One read serves both seeds.  With no saved record, it spans the
+    # shadow record's days on disk (14 by default), and the record learns
+    # them; the window seed then takes the last STABILITY_HISTORY_MIN
+    # minutes of the same rows, and the record ignores minutes it has
+    # already seen, so nothing counts twice.
+    if t3_record is not None:
+        log.info("T3 error record: loaded from %s (newest minute %s)",
+                 t3_record_path, t3_record.last_minute)
     if t3_shadow_record is not None:
         try:
             now_minute = int(manager.now_fn().timestamp()) // 60 * 60
-            n = t3_policy.seed(t3_shadow_record.read_recent(
-                now_minute - STABILITY_HISTORY_MIN * 60,
-                until_utc_minute=now_minute))
+            window_since = now_minute - STABILITY_HISTORY_MIN * 60
+            since = window_since
+            if t3_record is None:
+                since = min(since, now_minute
+                            - int(t3_shadow_record.retention_days) * 86400)
+            rows = t3_shadow_record.read_recent(since, until_utc_minute=now_minute)
+            if t3_record is None:
+                learned = t3_policy.seed_record(rows)
+                log.info("T3 error record: none at %s; learned %d minutes "
+                         "from the shadow record", t3_record_path, learned)
+            n = t3_policy.seed(r for r in rows
+                               if r.get("utc_minute", 0) >= window_since)
             log.info("T3 admission: seeded from %d shadow minute rows; %s",
                      n, t3_policy.decision.reason)
         except Exception as exc:  # noqa: BLE001 -- a bad seed costs only the warm start
