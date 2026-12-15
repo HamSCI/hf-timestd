@@ -485,3 +485,51 @@ def test_the_runner_seeds_the_record_from_the_shadow_files(tmp_path):
     assert rec.hour(hour).days == 3 and rec.hour(hour).learned
     assert rec.hour(hour).bias_ms == pytest.approx(0.3)
     assert rec.hour(hour).t2_rms_ms == pytest.approx(0.6)
+
+
+# ── 2026-12-15, Michael's ruling 2: T3 against T4 by measured record ──
+
+
+def _t6_record(t3, t4, days=3):
+    """A record learned against T6 on the ``days`` days before M0, every
+    hour, 40 minutes each, with T4's error beside T3's."""
+    from hf_timestd.core.t3_error_record import T3ErrorRecord
+    rec = T3ErrorRecord()
+    day0 = int(M0.timestamp()) // 86400 - days
+    for d in range(days):
+        for h in range(24):
+            for k in range(40):
+                rec.add((day0 + d) * 86400 + h * 3600 + 60 * k, t3, 0.5, 0.6,
+                        reference="T6", t4_error_ms=t4)
+    return rec
+
+
+def _manager_with_record(tmp_path, clock, rec):
+    policy = T3AdmissionPolicy(AdmissionMode.AUTO, record=rec)
+    return _authority(tmp_path, clock=clock, t3_policy=policy)
+
+
+def test_the_minute_row_carries_t4s_stated_sigma(tmp_path):
+    clock = _Clock()
+    m = _authority(tmp_path, clock=clock)
+    _run(m, clock, 2)
+    assert _rows(tmp_path)[0]["t4_sigma_ms"] == 2.0
+
+
+def test_t3_takes_the_rung_over_t4_where_its_record_is_better(tmp_path):
+    clock = _Clock()
+    # T3 states 1.0 ms live, so its sigma reads 1.0 ms; T4's record 1.5 ms.
+    m = _manager_with_record(tmp_path, clock, _t6_record(t3=0.3, t4=1.5))
+    _run(m, clock, TICKS_TO_PUBLISH + 1)
+    assert m.t3_decision.admitted and m.t3_decision.t3_outranks_t4
+    state = m.tick()
+    assert state.t_level_active == "T3"
+    assert _published(tmp_path)["t3_admission"]["t3_outranks_t4"] is True
+
+
+def test_t4_keeps_the_rung_where_its_record_is_better(tmp_path):
+    clock = _Clock()
+    m = _manager_with_record(tmp_path, clock, _t6_record(t3=0.3, t4=0.1))
+    _run(m, clock, TICKS_TO_PUBLISH + 1)
+    assert m.t3_decision.admitted and not m.t3_decision.t3_outranks_t4
+    assert m.tick().t_level_active == "T4"

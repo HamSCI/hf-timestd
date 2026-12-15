@@ -136,3 +136,38 @@ def test_t3_adopted_prefers_t5_over_t4_and_a_bad_t5_does_not_fall_through():
     row = _row(t5_vs=(float("nan"), "T3"), t4_vs=(1_200_000.0, "T3"),
                t4_offset_ms=0.0, t2_offset_ms=-0.4)
     assert reference_errors(row) is None
+
+
+# ── 2026-12-15: T4's error, for T4's own record ──────────────────────
+#
+# T4's error is measured only against T6, through the judge's residual
+# with vs_tier "T6".  T5 takes its sub-second value from the host clock,
+# which chrony steers by T4 (course check G4), so T5 never scores T4; T4
+# never scores itself; and an adopted T3 is the contender, not a truth.
+
+
+def test_t4_error_against_t6_comes_from_the_judge_residual():
+    row = _row(t3_minus_t6_ms=0.26, t4_vs=(800_000.0, "T6"),
+               t4_offset_ms=0.02, t2_offset_ms=-0.49)
+    pair = reference_errors(row)
+    assert pair.reference == "T6"
+    assert pair.t4_error_ms == pytest.approx(0.8)
+
+
+def test_t4_error_needs_t6_and_a_residual_against_t6():
+    # No residual, or one against another bench: no T4 error.
+    assert reference_errors(_row(t3_minus_t6_ms=0.26)).t4_error_ms is None
+    row = _row(t3_minus_t6_ms=0.26, t4_vs=(800_000.0, "T5"))
+    assert reference_errors(row).t4_error_ms is None
+    row = _row(t3_minus_t6_ms=0.26, t4_vs=(float("nan"), "T6"))
+    assert reference_errors(row).t4_error_ms is None
+    # T5 never scores T4, nor does T4 score itself, nor an adopted T3.
+    row = _row(t3_vs=(300_000.0, "T5"), t4_vs=(800_000.0, "T5"),
+               t4_offset_ms=0.0, t2_offset_ms=-0.4)
+    assert reference_errors(row).t4_error_ms is None
+    row = _row(t3_vs=(1_500_000.0, "T6"), t4_vs=(300_000.0, "T6"),
+               t4_offset_ms=0.0, t2_offset_ms=-0.6)
+    assert reference_errors(row).reference == "T4"
+    assert reference_errors(row).t4_error_ms is None
+    row = _row(t4_vs=(1_200_000.0, "T3"), t4_offset_ms=0.0, t2_offset_ms=-0.6)
+    assert reference_errors(row).t4_error_ms is None

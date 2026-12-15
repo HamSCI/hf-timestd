@@ -127,9 +127,11 @@ def test_the_manager_withholds_gps_tiers_and_keeps_their_truth(tmp_path):
     assert adm["reference"] is None and adm["n_pairs"] == 0
     assert adm["withheld_references"] == ["T4", "T5", "T6"]
     assert m.t3_policy.record.last_minute is None
-    # T3 holds authority once admitted, uncalibrated.
-    assert m.t3_decision.admitted and m.t3_decision.route == "uncalibrated"
-    assert states[-1].t_level_active == "T3"
+    # Michael's ruling 3 (2026-12-15): T2 is there and neither side has a
+    # record, so T2 holds the rung and T3 waits for its record.
+    assert not m.t3_decision.admitted
+    assert m.t3_decision.reason.startswith("withheld: T2 holds at 12Z")
+    assert states[-1].t_level_active == "T2"
     pub = json.loads((tmp_path / "authority.json").read_text())
     assert pub["t3_admission"]["withheld_references"] == ["T4", "T5", "T6"]
 

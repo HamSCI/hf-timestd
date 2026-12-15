@@ -36,6 +36,20 @@ offsets) may only reset the age, and only when it is newer than the
 hour's own record.  It never takes sigma below the hour's own age-zero
 term, and nothing here waits for one.
 
+T4 against T3 (Michael's ruling 2, 2026-12-15: the data decide).  The
+record also keeps, for minutes whose reference is T6, T4's error against
+T6 and T3's error against T6.  Only T6 scores T4: T5 takes its sub-second
+value from the host clock that chrony steers by T4 (course check G4), and
+T4 cannot score itself.  ``t4_versus_t3`` compares the two for the hour:
+
+- both records learned: T3 outranks T4 only where T3's sigma against T6
+  (the formula above, on its T6 minutes) lies strictly below T4's record
+  sigma ``sqrt(rms4[h]^2 + d4[h]^2 x age_days)``.  T4 states a tier
+  constant (2 ms), not a measurement, so its record alone speaks for it;
+- only T3's: T3 must beat T4's stated sigma;
+- no T3 record against T6: T4 keeps its rank.  A T3 record learned
+  against T4 measures T3 - T4, never which of the two is better.
+
 Pure, apart from ``load_record`` and ``save_record``: no clock reads.
 Minutes arrive stamped; ``utc_minute`` names minutes and hours.
 """
@@ -75,6 +89,8 @@ OUTLIER_MS = 5.0
 
 BASIS_RECORD = "own record"
 BASIS_UNCALIBRATED = "uncalibrated"
+#: The only reference that scores T4 (``t4_versus_t3``).
+T4_TRUTH = "T6"
 
 _DAY_S = 86400
 _HOUR_S = 3600
@@ -107,6 +123,31 @@ class HourRecord:
     t2_day_scatter_ms: Optional[float]
     t2_learned_until: Optional[int]
     t2_learned: bool
+    # 2026-12-15: T3 and T4 against T6 alone (``t4_versus_t3``).
+    t3_t6_days: int = 0
+    t3_t6_rms_ms: Optional[float] = None
+    t3_t6_day_scatter_ms: Optional[float] = None
+    t3_t6_learned_until: Optional[int] = None
+    t3_t6_learned: bool = False
+    t4_n: int = 0
+    t4_days: int = 0
+    t4_bias_ms: Optional[float] = None
+    t4_rms_ms: Optional[float] = None
+    t4_day_scatter_ms: Optional[float] = None
+    t4_n_outliers: int = 0
+    t4_learned_until: Optional[int] = None
+    t4_learned: bool = False
+
+
+@dataclass(frozen=True)
+class T4Verdict:
+    """Which of T3 and T4 the measured records favor this hour."""
+    t3_ahead: bool                  # T3 outranks T4 this hour
+    hour: int
+    t3_sigma_ms: Optional[float]    # T3 against T6, as delivered
+    t4_sigma_ms: Optional[float]
+    t4_basis: Optional[str]         # "record", "stated" or None
+    reason: str
 
 
 @dataclass(frozen=True)
@@ -127,23 +168,27 @@ class RecordSigma:
 class _Cell:
     """One UTC day of one UTC hour."""
 
-    __slots__ = ("day", "t3", "z2", "t2", "last")
+    __slots__ = ("day", "t3", "z2", "t2", "t3_t6", "t4", "last")
 
     def __init__(self, day: int) -> None:
         self.day = day
         self.t3: List[float] = []
         self.z2: List[float] = []      # squared z, minutes with a stated sigma
         self.t2: List[float] = []
+        self.t3_t6: List[float] = []   # T3's error, minutes against T6 only
+        self.t4: List[float] = []      # T4's error against T6
         self.last: Optional[int] = None
 
     def to_dict(self) -> dict:
         return {"day": self.day, "t3": self.t3, "z2": self.z2,
-                "t2": self.t2, "last": self.last}
+                "t2": self.t2, "t3_t6": self.t3_t6, "t4": self.t4,
+                "last": self.last}
 
     @classmethod
     def from_dict(cls, d: dict) -> "_Cell":
         c = cls(int(d["day"]))
-        for key in ("t3", "z2", "t2"):
+        # t3_t6 and t4 arrived 2026-12-15; an older file lacks them.
+        for key in ("t3", "z2", "t2", "t3_t6", "t4"):
             vals = d.get(key, [])
             if not isinstance(vals, list):
                 raise ValueError(key)
@@ -163,6 +208,40 @@ def _scatter(medians: List[float]) -> float:
     return max(measured, DAY_SCATTER_FLOOR_MS)
 
 
+@dataclass(frozen=True)
+class _Track:
+    n: int
+    days: int
+    bias_ms: Optional[float]
+    rms_ms: Optional[float]
+    day_scatter_ms: Optional[float]
+    n_outliers: int
+    learned_until: Optional[int]
+    learned: bool
+
+
+def _track(cells: List["_Cell"], key: str) -> _Track:
+    """One error list's summary over the hour's counted days."""
+    counted = [c for c in cells if len(getattr(c, key)) >= DAY_MIN_MINUTES][-RECORD_DAYS:]
+    n = sum(len(getattr(c, key)) for c in counted)
+    if not counted:
+        return _Track(0, 0, None, None, None, 0, None, False)
+    errs = [e for c in counted for e in getattr(c, key)]
+    meds = [statistics.median(getattr(c, key)) for c in counted]
+    return _Track(
+        n=n, days=len(counted), bias_ms=statistics.median(meds),
+        rms_ms=math.sqrt(sum(e * e for e in errs) / n),
+        day_scatter_ms=_scatter(meds),
+        n_outliers=sum(1 for e in errs if abs(e) >= OUTLIER_MS),
+        learned_until=max(c.last for c in counted),
+        learned=len(counted) >= LEARNED_MIN_DAYS)
+
+
+def _aged(rms: float, scatter: float, utc_minute: int, since: int) -> float:
+    age_d = max(int(utc_minute) - since, 0) / _DAY_S
+    return math.sqrt(rms ** 2 + scatter ** 2 * age_d)
+
+
 class T3ErrorRecord:
     """Hourly record of T3's (and T2's) error against a reference."""
 
@@ -178,10 +257,14 @@ class T3ErrorRecord:
     # ---------------------------------------------------------------- learn
 
     def add(self, utc_minute: int, t3_error_ms: Any, t3_sigma_ms: Any,
-            t2_error_ms: Any) -> None:
+            t2_error_ms: Any, *, reference: Optional[str] = None,
+            t4_error_ms: Any = None) -> None:
         """One trusted minute.  The caller vouches for it (a reference, no
         jump, the second resolved).  A minute at or before the newest seen
-        adds nothing; a non-finite T3 error adds nothing.  Never raises."""
+        adds nothing; a non-finite T3 error adds nothing.  With
+        ``reference`` T6 the minute also teaches T3's track against T6, and
+        T4's error when given; T4's error against any other reference is
+        dropped (module doc).  Never raises."""
         try:
             if isinstance(utc_minute, bool) or not isinstance(utc_minute, int):
                 return
@@ -204,6 +287,11 @@ class T3ErrorRecord:
             e2 = _num(t2_error_ms)
             if e2 is not None:
                 cell.t2.append(e2)
+            if reference == T4_TRUTH:
+                cell.t3_t6.append(e3)
+                e4 = _num(t4_error_ms)
+                if e4 is not None:
+                    cell.t4.append(e4)
             cell.last = utc_minute
             self._cache.pop(hour, None)
         except Exception:  # noqa: BLE001 -- never raise into the policy
@@ -250,6 +338,7 @@ class T3ErrorRecord:
             t2_until = max(c.last for c in t2_cells)
         else:
             t2_bias = t2_rms = t2_scatter = t2_until = None
+        r6, r4 = _track(cells, "t3_t6"), _track(cells, "t4")
         rec = HourRecord(
             hour=h, n=sum(len(c.t3) for c in cells), days=len(t3_cells), bias_ms=bias, rms_ms=rms,
             day_scatter_ms=scatter, rms_z=rms_z, n_outliers=outliers,
@@ -257,7 +346,14 @@ class T3ErrorRecord:
             t2_n=n2, t2_days=len(t2_cells), t2_bias_ms=t2_bias,
             t2_rms_ms=t2_rms, t2_day_scatter_ms=t2_scatter,
             t2_learned_until=t2_until,
-            t2_learned=len(t2_cells) >= LEARNED_MIN_DAYS)
+            t2_learned=len(t2_cells) >= LEARNED_MIN_DAYS,
+            t3_t6_days=r6.days, t3_t6_rms_ms=r6.rms_ms,
+            t3_t6_day_scatter_ms=r6.day_scatter_ms,
+            t3_t6_learned_until=r6.learned_until, t3_t6_learned=r6.learned,
+            t4_n=r4.n, t4_days=r4.days, t4_bias_ms=r4.bias_ms,
+            t4_rms_ms=r4.rms_ms, t4_day_scatter_ms=r4.day_scatter_ms,
+            t4_n_outliers=r4.n_outliers, t4_learned_until=r4.learned_until,
+            t4_learned=r4.learned)
         self._cache[h] = rec
         return rec
 
@@ -312,6 +408,44 @@ class T3ErrorRecord:
             return None
         age_d = max(int(utc_minute) - rec.t2_learned_until, 0) / _DAY_S
         return math.sqrt(rec.t2_rms_ms ** 2 + rec.t2_day_scatter_ms ** 2 * age_d)
+
+    def t4_versus_t3(self, utc_minute: int, t3_stated_sigma_ms: Any,
+                     t4_stated_sigma_ms: Any) -> T4Verdict:
+        """Does T3 outrank T4 this hour?  Only records against T6 count
+        (module doc).  T3's sigma takes the same form as ``sigma_at``'s:
+        its live stated sigma times its honesty, or its aged record against
+        T6, whichever is larger.  Never raises."""
+        h = (int(utc_minute) // _HOUR_S) % 24
+        try:
+            rec = self.hour(h)
+            if not rec.t3_t6_learned:
+                return T4Verdict(False, h, None, None, None,
+                                 f"T4 keeps its rank at {h:02d}Z: T3 has no "
+                                 f"record against T6")
+            stated3 = _num(t3_stated_sigma_ms)
+            live = (0.0 if stated3 is None or stated3 <= 0 else
+                    stated3 * max(1.0, rec.rms_z if rec.rms_z is not None else 1.0))
+            s3 = max(live, _aged(rec.t3_t6_rms_ms, rec.t3_t6_day_scatter_ms,
+                                 utc_minute, rec.t3_t6_learned_until))
+            if rec.t4_learned:
+                s4, basis = _aged(rec.t4_rms_ms, rec.t4_day_scatter_ms,
+                                  utc_minute, rec.t4_learned_until), "record"
+                what = "records against T6"
+            else:
+                s4, basis = _num(t4_stated_sigma_ms), "stated"
+                if s4 is None or s4 <= 0:
+                    return T4Verdict(False, h, s3, None, None,
+                                     f"T4 keeps its rank at {h:02d}Z: T4 has "
+                                     f"no record and states no sigma")
+                what = "T3's record against T6, T4's stated sigma"
+            ahead = s3 < s4
+            lead = "T3 outranks T4" if ahead else "T4 outranks T3"
+            return T4Verdict(ahead, h, s3, s4, basis,
+                             f"{lead} at {h:02d}Z (T3 {s3:.2f} vs T4 "
+                             f"{s4:.2f} ms; {what})")
+        except Exception:  # noqa: BLE001 -- trouble keeps the tier order
+            return T4Verdict(False, h, None, None, None,
+                             f"T4 keeps its rank at {h:02d}Z: no verdict")
 
     # ------------------------------------------------------------- persist
 

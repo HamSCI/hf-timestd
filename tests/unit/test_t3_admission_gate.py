@@ -258,3 +258,39 @@ def test_gate_stale_s_follows_the_authority_interval(caplog):
     for bad in ("soon", float("nan"), float("inf"), -5, True, [1]):
         assert gate_stale_s(
             {"timing": {"authority_manager": {"interval_sec": bad}}}) == 120.0
+
+
+# ── 2026-12-15, ruling 2: the rank of T3 against T4 ──────────────────
+
+
+def _write_outranks(tmp_path, *, admitted, outranks, published):
+    block = _block(admitted, "admitted (test)" if admitted else "withheld (test)")
+    if outranks is not None:
+        block["t3_outranks_t4"] = outranks
+    (tmp_path / "authority.json").write_text(json.dumps({
+        "schema_version": 1, "utc_published": published,
+        "t_level_active": "T3", "t3_admission": block}))
+
+
+def test_outranks_t4_reads_only_a_fresh_admitted_block(tmp_path):
+    clock = _Mono()
+    g = _gate(tmp_path, AdmissionMode.AUTO, clock)
+    _write_outranks(tmp_path, admitted=True, outranks=True, published="a")
+    g.refresh()
+    assert g.outranks_t4() is False          # not fresh until it changes
+    _write_outranks(tmp_path, admitted=True, outranks=True, published="b")
+    g.refresh()
+    assert g.outranks_t4() is True
+    _write_outranks(tmp_path, admitted=False, outranks=True, published="c")
+    g.refresh()
+    assert g.outranks_t4() is False          # never while withheld
+    _write_outranks(tmp_path, admitted=True, outranks=None, published="d")
+    g.refresh()
+    assert g.outranks_t4() is False          # an older block: tier order
+    _write_outranks(tmp_path, admitted=True, outranks=True, published="e")
+    g.refresh()
+    clock.advance(10_000)
+    assert g.outranks_t4() is False          # stale
+    assert T3AdmissionGate.fixed(True).outranks_t4() is False
+    on = _gate(tmp_path, AdmissionMode.ON, clock)
+    assert on.outranks_t4() is False         # forced on, no block: tier order

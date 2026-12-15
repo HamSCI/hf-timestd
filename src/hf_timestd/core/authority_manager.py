@@ -187,7 +187,8 @@ TRUST_SIGMA_MS: Dict[str, float] = {
 # advisory only (it raises a clearly-labelled flag but does not widen
 # the published sigma or contribute to a downgrade). Same-frame (rtp)
 # witnesses still fully cross-check these tiers. Lower-trust rtp tiers
-# like T3 (Fusion, ms-class, fallible, ranks below T4) are deliberately
+# like T3 (Fusion, ms-class, fallible, below T4 unless its record against
+# T6 says otherwise, _ranked_levels) are deliberately
 # NOT protected — a sysclock sanity-check on Fusion is wanted.
 GPS_DISCIPLINED_RTP_TIERS = frozenset({"T6", "T5"})
 
@@ -911,6 +912,9 @@ class AuthorityManager:
             "t5_vs_adopted": vs_adopted("T5"),
             "t2_vs_adopted": vs_adopted("T2"),
             "t2_sigma_ms": sigma("T2"),
+            # T4's stated sigma: what T3 must beat for the hour while T4
+            # has no record against T6 (T3ErrorRecord.t4_versus_t3).
+            "t4_sigma_ms": sigma("T4"),
             "t3_phase_ms": None if phase is None else phase.phase_ms,
             "t3_run_id": None if phase is None else phase.run_id,
             # All three offsets come from THIS tick's probe results, so T2
@@ -1011,7 +1015,7 @@ class AuthorityManager:
                 self._avail_counters[lvl] = 0
 
     def _pick_active(self, results: Dict[str, ProbeResult]) -> Optional[str]:
-        for lvl in T_LEVELS_RANKED:
+        for lvl in self._ranked_levels():
             if (
                 results[lvl].available
                 and self._avail_counters[lvl] >= self.upgrade_hysteresis
@@ -1020,6 +1024,20 @@ class AuthorityManager:
         if self._coasting():
             return "T1"
         return None
+
+    def _ranked_levels(self) -> tuple:
+        """T_LEVELS_RANKED, with T3 above T4 while the standing admission
+        decision says T3's measured record beats T4's this hour (Michael's
+        ruling 2, 2026-12-15: the data decide).  Both records answer to T6
+        alone (``T3ErrorRecord.t4_versus_t3``).  T6 and T5 keep their
+        places, and the witness cross-check below still runs: a majority
+        of witnesses against T3 still takes the rung away."""
+        if not getattr(self.t3_decision, "t3_outranks_t4", False):
+            return T_LEVELS_RANKED
+        order = list(T_LEVELS_RANKED)
+        i3, i4 = order.index("T3"), order.index("T4")
+        order[i3], order[i4] = order[i4], order[i3]
+        return tuple(order)
 
     def _coasting(self) -> bool:
         """T1 by its definition (METROLOGY §4.5): A1 holds the sample rate and

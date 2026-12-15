@@ -237,3 +237,120 @@ def test_save_never_raises(tmp_path):
     blocker = tmp_path / "file"
     blocker.write_text("")
     assert save_record(rec, blocker / "r.json") is False
+
+
+# ── 2026-12-15: T4's record, and T3 against T4 (Michael's ruling 2) ──
+#
+# T4's error is learned against T6 only (t3_reference_errors._t4_vs_t6_ms).
+# T3's comparison with T4 uses T3's minutes against T6 alone, so both
+# records answer to the same truth.
+
+
+def learn_t6(rec, hour, t3_by_day, t4_by_day=None, *, sigma=0.5, n=40,
+             reference="T6"):
+    for d, e in enumerate(t3_by_day):
+        for k in range(n):
+            rec.add(minute(d, hour, k), e, sigma, None, reference=reference,
+                    t4_error_ms=None if t4_by_day is None else t4_by_day[d])
+
+
+def test_t4_learns_against_t6_only():
+    rec = T3ErrorRecord()
+    learn_t6(rec, 4, [0.3] * 3, [0.8] * 3)
+    h = rec.hour(4)
+    assert h.t4_learned and h.t4_days == 3
+    assert h.t4_rms_ms == pytest.approx(0.8) and h.t4_bias_ms == pytest.approx(0.8)
+    assert h.t3_t6_learned and h.t3_t6_rms_ms == pytest.approx(0.3)
+    # A T4 error offered against another reference teaches nothing.
+    rec = T3ErrorRecord()
+    learn_t6(rec, 4, [0.3] * 3, [0.8] * 3, reference="T5")
+    h = rec.hour(4)
+    assert h.t4_n == 0 and not h.t4_learned and not h.t3_t6_learned
+    assert h.learned          # T3's own record still learns against T5
+
+
+def test_t3_outranks_t4_only_where_its_record_is_better():
+    rec = T3ErrorRecord()
+    # Minutes arrive in time order: day by day, hour 04 then hour 05.
+    for d in range(3):
+        for h, e3, e4 in ((4, 0.3, 0.8), (5, 1.0, 0.2)):
+            for k in range(40):
+                rec.add(minute(d, h, k), e3, 0.5, None, reference="T6",
+                        t4_error_ms=e4)
+    at4 = rec.t4_versus_t3(minute(3, 4), 0.1, 2.0)
+    at5 = rec.t4_versus_t3(minute(3, 5), 0.1, 2.0)
+    assert at4.t3_ahead is True and at4.t4_basis == "record"
+    assert at4.t3_sigma_ms < at4.t4_sigma_ms
+    assert at5.t3_ahead is False and at5.t4_basis == "record"
+    assert at5.t4_sigma_ms < at5.t3_sigma_ms
+    assert at4.reason.startswith("T3 outranks T4 at 04Z")
+    assert at5.reason.startswith("T4 outranks T3 at 05Z")
+
+
+def test_t4s_record_speaks_not_its_tier_constant():
+    # T4 states its tier's 2 ms; its record says 0.2 ms.  The record
+    # decides, so T3 at 0.3 ms stays behind.
+    rec = T3ErrorRecord()
+    learn_t6(rec, 4, [0.3] * 3, [0.2] * 3)
+    v = rec.t4_versus_t3(minute(2, 4, 39) + 60, 0.1, 2.0)
+    assert v.t3_ahead is False
+    assert v.t4_sigma_ms == pytest.approx(0.2, abs=1e-3)
+
+
+def test_t4_sigma_ages_like_t3s():
+    rec = T3ErrorRecord()
+    learn_t6(rec, 4, [0.3] * 3, [0.5] * 3)
+    last = minute(2, 4, 39)
+    one = rec.t4_versus_t3(last + DAY, 0.1, 2.0)
+    ten = rec.t4_versus_t3(last + 10 * DAY, 0.1, 2.0)
+    assert one.t4_sigma_ms == pytest.approx(math.sqrt(0.25 + 0.09))
+    assert ten.t4_sigma_ms == pytest.approx(math.sqrt(0.25 + 0.9))
+    assert one.t3_sigma_ms == pytest.approx(math.sqrt(0.09 + 0.09))
+
+
+def test_t4_keeps_its_rank_until_t3_has_a_record_against_t6():
+    # T3 learned against T4 itself: that measures T3 - T4, never which of
+    # the two is better, so T4 keeps its rank.
+    rec = T3ErrorRecord()
+    learn_t6(rec, 4, [0.05] * 3, reference="T4")
+    assert rec.hour(4).learned
+    v = rec.t4_versus_t3(minute(3, 4), 0.1, 2.0)
+    assert v.t3_ahead is False and v.t3_sigma_ms is None
+    assert v.reason == "T4 keeps its rank at 04Z: T3 has no record against T6"
+    assert T3ErrorRecord().t4_versus_t3(minute(0, 4), 0.1, 2.0).t3_ahead is False
+
+
+def test_with_no_t4_record_t3_must_beat_t4s_stated_sigma():
+    rec = T3ErrorRecord()
+    learn_t6(rec, 4, [0.3] * 3)                 # T4 absent while T6 taught
+    v = rec.t4_versus_t3(minute(3, 4), 0.1, 2.0)
+    assert v.t3_ahead is True and v.t4_basis == "stated"
+    assert v.t4_sigma_ms == pytest.approx(2.0)
+    rec = T3ErrorRecord()
+    learn_t6(rec, 4, [3.0] * 3)
+    assert rec.t4_versus_t3(minute(3, 4), 0.1, 2.0).t3_ahead is False
+    # A T4 that states nothing keeps its rank.
+    v = T3ErrorRecord()
+    learn_t6(v, 4, [0.3] * 3)
+    assert v.t4_versus_t3(minute(3, 4), 0.1, None).t3_ahead is False
+
+
+def test_the_t4_record_round_trips_and_an_older_file_still_loads(tmp_path):
+    rec = T3ErrorRecord()
+    learn_t6(rec, 4, [0.3] * 3, [0.8] * 3)
+    path = tmp_path / "rec.json"
+    assert save_record(rec, path) is True
+    back = load_record(path)
+    assert back.hour(4) == rec.hour(4)
+    assert back.t4_versus_t3(minute(3, 4), 0.1, 2.0) == \
+        rec.t4_versus_t3(minute(3, 4), 0.1, 2.0)
+    # A file saved before T4's record existed has no such keys.
+    old = rec.to_dict()
+    for cells in old["hours"].values():
+        for c in cells:
+            c.pop("t3_t6", None)
+            c.pop("t4", None)
+    path.write_text(json.dumps(old))
+    back = load_record(path)
+    assert back is not None and back.hour(4).learned
+    assert back.hour(4).t4_n == 0

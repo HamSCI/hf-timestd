@@ -192,6 +192,18 @@ class T3AdmissionGate:
             return bool(block["admitted"])
         return self._mode is AdmissionMode.ON
 
+    def outranks_t4(self) -> bool:
+        """Does T3 rank above T4 now?  True only from a fresh block that
+        says T3 holds admission and ``t3_outranks_t4`` (Michael's ruling
+        2, 2026-12-15: the measured records decide).  Without one -- a
+        fixed gate, mode OFF, a stale or older block, mode ON with no
+        block -- the tier order stands."""
+        if self._fixed is not None or self._mode is AdmissionMode.OFF:
+            return False
+        block = self._fresh_block()
+        return (block is not None and block.get("admitted") is True
+                and block.get("t3_outranks_t4") is True)
+
     def reason(self) -> str:
         if self._fixed is not None:
             return "admitted (fixed)" if self._fixed else NOT_ADMITTED_REASON

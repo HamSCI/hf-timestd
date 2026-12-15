@@ -23,15 +23,18 @@ _MISSING = object()
 
 
 def ev(i, e3=0.3, e2=_MISSING, *, ref="T6", phase=None, run_id=1.0,
-       unresolved=False, no_pair=False, minute=None):
+       unresolved=False, no_pair=False, minute=None, t2_sigma=20.0, e4=None,
+       t4_sigma=None):
     """Minute ``i`` (utc_minute = 60 i) with T3 error ``e3`` and T2 error
-    ``e2`` (default 0.6; None means the row had no T2 error)."""
+    ``e2`` (default 0.6; None means the row had no T2 error).  With no
+    pair, ``t2_sigma`` None means no T2 at all."""
     e2 = 0.6 if e2 is _MISSING else e2
     m = 60 * i if minute is None else minute
-    pair = None if no_pair else ReferencePair(ref, e3, e2)
+    pair = None if no_pair else ReferencePair(ref, e3, e2, e4)
     ph = None if phase is None else PhasePoint(m, phase, run_id)
     return MinuteEvidence(utc_minute=m, pair=pair, phase=ph, t3_sigma_ms=0.5,
-                          t2_sigma_ms=20.0, whole_second_unresolved=unresolved)
+                          t2_sigma_ms=t2_sigma, whole_second_unresolved=unresolved,
+                          t4_sigma_ms=t4_sigma)
 
 
 def run(evidence, mode=AdmissionMode.AUTO):
@@ -121,10 +124,11 @@ def test_a_phase_step_below_the_limit_is_no_jump():
 
 def test_reference_loss_keeps_t3_on_its_record():
     # Meaning changed 2026-12-15: the grace window went.  When the reference
-    # stops, T3 stays admitted by its own record; with no learned hour yet,
-    # uncalibrated.
+    # stops, T3 stays admitted by its own record; with no learned hour yet
+    # and no T2, uncalibrated.  (With T2 present and no record on either
+    # side, T2 wins: test_at_start_up_t2_wins_until_the_records_exist.)
     _, decisions = run([ev(i) for i in range(31)]
-                       + [ev(i, no_pair=True) for i in range(31, 70)])
+                       + [ev(i, no_pair=True, t2_sigma=None) for i in range(31, 70)])
     assert decisions[30].admitted is True
     assert decisions[30].route == "reference"
     assert all(d.admitted for d in decisions[30:])
@@ -132,7 +136,7 @@ def test_reference_loss_keeps_t3_on_its_record():
     assert decisions[60].route == "uncalibrated"
     assert decisions[60].reason == (
         "admitted uncalibrated (hour 01Z, sigma 3.00 ms = stated x 3; "
-        "T2 unmeasured)")
+        "no T2)")
     assert decisions[-1].transitions == 1
 
 
@@ -148,8 +152,13 @@ def test_no_t2_admits_on_the_record_route():
 
 def test_no_reference_at_all():
     # Meaning changed 2026-12-15: a station that never had a reference
-    # runs uncalibrated rather than never at all.
+    # runs uncalibrated rather than never at all, when no T2 offers itself.
+    # With T2 there and no record on either side, T2 holds (ruling 3).
     _, decisions = run(ev(i, no_pair=True) for i in range(30))
+    assert not any(d.admitted for d in decisions)
+    assert decisions[-1].reason == (
+        "withheld: T2 holds at 00Z until T3 has a record (T2 unmeasured)")
+    _, decisions = run(ev(i, no_pair=True, t2_sigma=None) for i in range(30))
     assert first_index(decisions, admitted=True) == 5
     assert decisions[4].reason.endswith("; change pending 240 of 300 s")
     assert decisions[-1].route == "uncalibrated"
@@ -233,7 +242,10 @@ def test_to_block_is_strict_json():
         "basis", "sigma_ms", "stated_sigma_ms", "corrected_sigma_ms",
         "record_hour_utc", "record_days", "record_age_s", "record_bias_ms",
         "bias_applied", "bias_correction_ms", "t2_sigma_ms", "t2_basis",
-        "withheld_references"}
+        "withheld_references",
+        # 2026-12-15, ruling 2: T3 against T4 by measured record.
+        "t3_outranks_t4", "t3_t6_sigma_ms", "t4_sigma_ms", "t4_basis",
+        "t4_rank_reason"}
     assert set(block["stability"]) == {
         "tau_cross_s", "window_s", "hold_s", "drift_ns_per_s", "n_points"}
     json.dumps(AdmissionDecision.initial(AdmissionMode.ON).to_block(),
@@ -332,7 +344,8 @@ def test_a_sparse_good_pair_during_reference_loss_keeps_t3_on():
     # Meaning changed 2026-12-15: no grace runs out, so a sparse pair
     # neither ends nor stretches one.  T3 stays on throughout.
     _, decisions = run([ev(i) for i in range(31)]
-                       + [ev(i) if i == 50 else ev(i, no_pair=True)
+                       + [ev(i, e2=None) if i == 50
+                          else ev(i, no_pair=True, t2_sigma=None)
                           for i in range(31, 70)])
     assert all(d.admitted for d in decisions[30:])
     assert decisions[50].route == "uncalibrated"
@@ -342,10 +355,11 @@ def test_a_sparse_good_pair_during_reference_loss_keeps_t3_on():
 def test_a_jump_during_reference_loss_withdraws_until_the_hold_ends():
     # Meaning changed 2026-12-15: the jump still withdraws at once and for
     # one hold; then the record route readmits after its own change hold.
+    loss = dict(no_pair=True, t2_sigma=None)
     _, decisions = run([ev(i) for i in range(31)]
-                       + [ev(i, phase=0.0, no_pair=True) for i in range(31, 45)]
-                       + [ev(45, phase=700.0, no_pair=True)]
-                       + [ev(i, phase=700.0, no_pair=True) for i in range(46, 60)])
+                       + [ev(i, phase=0.0, **loss) for i in range(31, 45)]
+                       + [ev(45, phase=700.0, **loss)]
+                       + [ev(i, phase=700.0, **loss) for i in range(46, 60)])
     assert decisions[44].admitted is True
     assert not any(d.admitted for d in decisions[45:55])
     assert decisions[45].reason == "withdrawn: T3 jumped 700 ms"
@@ -492,9 +506,10 @@ def test_gps_loss_at_night_needs_no_daytime_verdict():
 
 
 def test_gps_loss_with_no_record_runs_uncalibrated():
+    # No T2 either: nothing has proven better, so T3 runs uncalibrated.
     p = T3AdmissionPolicy(AdmissionMode.AUTO)
     t = admitted_by_reference(p, 0)
-    d = p.observe(at(t, no_pair=True))
+    d = p.observe(at(t, no_pair=True, t2_sigma=None))
     assert d.admitted and d.route == "uncalibrated" and d.basis == "uncalibrated"
     assert d.sigma_ms == pytest.approx(3.0)
     assert d.stated_sigma_ms == pytest.approx(0.5)
@@ -525,15 +540,43 @@ def test_t2_wins_only_while_measured_better():
             assert d.t2_sigma_ms < d.sigma_ms
 
 
-def test_unmeasured_t2_never_beats_t3():
-    # T2 states 0.01 ms; it has no record, so it has proven nothing.
+def test_at_start_up_t2_wins_until_the_records_exist():
+    # Michael's ruling 3 (2026-12-15): with T2 available and no record on
+    # either side, T3 defers to T2, whatever T2 states.
+    for t2_sigma in (0.01, 20.0):
+        p = T3AdmissionPolicy(AdmissionMode.AUTO)
+        out = [p.observe(MinuteEvidence(
+            utc_minute=60 * k, pair=None, phase=None, t3_sigma_ms=5.0,
+            t2_sigma_ms=t2_sigma, whole_second_unresolved=False))
+            for k in range(10)]
+        assert not any(d.admitted for d in out)
+        assert out[-1].reason == (
+            "withheld: T2 holds at 00Z until T3 has a record (T2 unmeasured)")
+        assert out[-1].sigma_ms == pytest.approx(15.0)
+        assert out[-1].t2_basis is None
+    # A T3 admitted by reference that then loses it, with no record yet,
+    # yields to T2 after one hold.
     p = T3AdmissionPolicy(AdmissionMode.AUTO)
-    out = [p.observe(MinuteEvidence(
-        utc_minute=60 * k, pair=None, phase=None, t3_sigma_ms=5.0,
-        t2_sigma_ms=0.01, whole_second_unresolved=False)) for k in range(10)]
-    assert out[-1].admitted is True
-    assert out[-1].sigma_ms == pytest.approx(15.0)
-    assert out[-1].t2_basis is None
+    t = admitted_by_reference(p, 0)
+    out = [p.observe(at(t + 60 * k, no_pair=True)) for k in range(10)]
+    assert out[4].admitted is True and out[5].admitted is False
+    assert out[5].reason.startswith("withheld: T2 holds at 00Z")
+
+
+def test_with_only_t3_measured_t3_must_beat_t2s_stated_sigma():
+    # T3 holds a record (0.3 ms); T2 none.  T2 states 20 ms: T3 stays on.
+    p = policy_with(learned_record(t2=None))
+    t = admitted_by_reference(p, 4 * DAY, minutes=31)
+    out = [p.observe(at(t + 60 * k, e2=None, no_pair=True)) for k in range(10)]
+    assert all(d.admitted for d in out)
+    assert out[-1].reason.endswith("; T2 states 20.00 ms)")
+    # T2 states 0.1 ms: T3's 0.3 ms record does not beat it.
+    q = policy_with(learned_record(t2=None))
+    t = admitted_by_reference(q, 4 * DAY, minutes=31)
+    out = [q.observe(at(t + 60 * k, e2=None, no_pair=True, t2_sigma=0.1))
+           for k in range(10)]
+    assert out[4].admitted is True and out[5].admitted is False
+    assert out[5].reason.startswith("withheld: T2 states 0.10 ms at 00Z")
 
 
 def test_published_sigma_grows_with_age_during_loss():
@@ -624,7 +667,9 @@ def test_a_withheld_reference_counts_as_none():
     p = T3AdmissionPolicy(AdmissionMode.AUTO, withheld_references={"T6"})
     out = [p.observe(ev(i)) for i in range(40)]
     assert not any(d.route == "reference" for d in out)
-    assert out[-1].admitted and out[-1].route == "uncalibrated"
+    # No record on either side and T2 there: T2 holds (ruling 3).
+    assert not any(d.admitted for d in out)
+    assert out[-1].reason.startswith("withheld: T2 holds at 00Z")
     assert out[-1].n_pairs == 0
     assert p.record.last_minute is None          # nothing learned
     assert out[-1].withheld_references == ("T6",)
@@ -637,7 +682,9 @@ def test_a_withheld_reference_counts_as_none():
 
 def test_a_withheld_reference_never_withdraws_on_its_error():
     p = T3AdmissionPolicy(AdmissionMode.AUTO, withheld_references={"T6"})
-    out = [p.observe(ev(i, 600.0 if i == 20 else 0.3)) for i in range(30)]
+    # No T2 offers itself, so T3 stands admitted, uncalibrated.
+    out = [p.observe(ev(i, 600.0 if i == 20 else 0.3, t2_sigma=None))
+           for i in range(30)]
     assert out[20].admitted is True
 
 
@@ -686,3 +733,95 @@ def test_the_block_carries_the_record_fields():
     assert b["t2_basis"] == "record" and b["t2_sigma_ms"] > 0.6 - 1e-9
     assert b["record_bias_ms"] == pytest.approx(0.3)
     assert b["withheld_references"] == []
+
+
+# ── Michael's ruling 2 (2026-12-15): T3 against T4, by measured record ──
+
+
+def learned_t6_record(t3=0.3, t4=0.8, days=3, sigma=0.5):
+    """Like ``learned_record``, against T6, with T4's error beside T3's.
+    ``t3``/``t4`` take a number or a function of the hour."""
+    rec = T3ErrorRecord()
+    for d in range(days):
+        for h in range(24):
+            e3 = t3(h) if callable(t3) else t3
+            e4 = t4(h) if callable(t4) else t4
+            for k in range(40):
+                rec.add(d * DAY + h * HOUR + 60 * k, e3, sigma, 0.6,
+                        reference="T6", t4_error_ms=e4)
+    return rec
+
+
+def test_the_policy_teaches_t4s_record_from_t6_minutes():
+    p = T3AdmissionPolicy(AdmissionMode.AUTO)
+    for i in range(30):
+        p.observe(ev(i, e4=0.8))
+    for i in range(30, 40):
+        p.observe(ev(i, ref="T5", e4=0.8))     # T5 never scores T4
+    h = p.record.hour(0)
+    assert h.t4_n == 30 and h.n == 40
+
+
+def test_t3_outranks_t4_where_its_record_is_better():
+    p = policy_with(learned_t6_record(t3=0.3, t4=0.8))
+    t = admitted_by_reference(p, 3 * DAY + 12 * HOUR)
+    d = p.observe(at(t, e4=0.8, t4_sigma=2.0))
+    assert d.admitted and d.t3_outranks_t4 is True
+    assert d.t4_basis == "record"
+    assert d.t3_t6_sigma_ms < d.t4_sigma_ms
+    assert d.t4_rank_reason.startswith("T3 outranks T4 at 12Z")
+    b = d.to_block()
+    json.dumps(b, allow_nan=False)
+    assert b["t3_outranks_t4"] is True
+
+
+def test_t4_outranks_t3_where_its_record_is_better():
+    p = policy_with(learned_t6_record(t3=0.3, t4=0.1))
+    t = admitted_by_reference(p, 3 * DAY + 12 * HOUR)
+    d = p.observe(at(t, e4=0.1, t4_sigma=2.0))
+    assert d.admitted and d.t3_outranks_t4 is False
+    assert d.t4_rank_reason.startswith("T4 outranks T3 at 12Z")
+
+
+def test_t4_keeps_its_rank_without_a_record_against_t6():
+    # A T4-only station: T3 learns against T4 itself, which can never show
+    # T3 the better.
+    p = T3AdmissionPolicy(AdmissionMode.AUTO)
+    out = [p.observe(ev(i, ref="T4", t4_sigma=2.0)) for i in range(40)]
+    assert out[-1].admitted is True
+    assert out[-1].t3_outranks_t4 is False
+    assert out[-1].t4_rank_reason == (
+        "T4 keeps its rank at 00Z: T3 has no record against T6")
+
+
+def test_the_t4_verdict_changes_only_after_a_hold():
+    # T4 better before 12Z, T3 better from 12Z.
+    p = policy_with(learned_t6_record(t3=0.3, t4=lambda h: 0.1 if h < 12 else 0.8))
+    t0 = 3 * DAY + 11 * HOUR + 20 * 60
+    t = admitted_by_reference(p, t0)            # runs to 11:51Z
+    out = [p.observe(at(t + 60 * k, t4_sigma=2.0)) for k in range(20)]
+    by_min = {((t + 60 * k) % HOUR) // 60 + (0 if (t + 60 * k) // HOUR % 24 == 12 else -60): d
+              for k, d in enumerate(out)}
+    assert by_min[-1].t3_outranks_t4 is False      # 11:59Z
+    assert by_min[4].t3_outranks_t4 is False       # 12:04Z, hold running
+    assert by_min[5].t3_outranks_t4 is True        # 12:05Z
+
+
+def test_t3_outranks_t4_only_while_admitted():
+    p = policy_with(learned_t6_record(t3=0.3, t4=0.8))
+    t = admitted_by_reference(p, 3 * DAY + 12 * HOUR)
+    assert p.observe(at(t, t4_sigma=2.0)).t3_outranks_t4 is True
+    d = p.observe(at(t + 60, 600.0, t4_sigma=2.0))       # wrong second
+    assert d.admitted is False and d.t3_outranks_t4 is False
+    off = T3AdmissionPolicy(AdmissionMode.OFF, record=learned_t6_record())
+    assert off.observe(at(3 * DAY, t4_sigma=2.0)).t3_outranks_t4 is False
+
+
+def test_from_row_reads_t4s_stated_sigma_and_error():
+    row = _row(3)
+    row["t4_sigma_ms"] = 2.0
+    row["t4_vs_adopted"] = {"shadow_residual_ns": 800_000.0, "vs_tier": "T6"}
+    e = MinuteEvidence.from_row(row)
+    assert e.t4_sigma_ms == 2.0
+    assert e.pair.t4_error_ms == pytest.approx(0.8)
+    assert MinuteEvidence.from_row(_row(3)).t4_sigma_ms is None

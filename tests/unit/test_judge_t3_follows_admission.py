@@ -373,3 +373,60 @@ def test_a_failing_clock_provider_keeps_todays_bench(tmp_path):
         mono_fn=lambda: 5000.0, time_fn=lambda: U0 + 60.0,
         clock_provider=boom)
     assert bench.poll().sigma_ns == pytest.approx(1e6)
+
+
+# ── 2026-12-15, ruling 2: the judge ranks T3 above T4 when the data say ──
+
+
+class _RankGate(_Gate):
+    def __init__(self, admitted, outranks):
+        super().__init__(admitted)
+        self._outranks = bool(outranks)
+
+    def set_outranks(self, v):
+        self._outranks = bool(v)
+
+    def outranks_t4(self):
+        return self._outranks
+
+
+def _t4_t3_judge(tmp_path, gate):
+    t4 = BenchReading(tier="T4", utc=WALL0, sigma_ns=2_000_000.0,
+                      mono=1000.0, detail={"bench": "chrony_lan"})
+    t3 = BenchReading(tier="T3", utc=WALL0, sigma_ns=1_000_000.0, mono=1000.0,
+                      detail={"bench": "hf_acquired", "authoritative": True},
+                      plane="label")
+    judge = OffsetJudge(config={"enabled": True, "upgrade_polls": 3},
+                        benches=[_Fixed(t4), _Fixed(t3)],
+                        publish_path=tmp_path / "offset_judge.json",
+                        time_fn=lambda: WALL0, mono_fn=lambda: 1000.0,
+                        t3_gate=gate)
+    judge.register_radiod_pair(KEY, _unix_to_gps_ns(WALL0), 0, SR, pair_age_s=0.0)
+    return judge
+
+
+def test_the_judge_ranks_t3_above_t4_only_when_the_gate_says_so(tmp_path):
+    gate = _RankGate(admitted=True, outranks=False)
+    judge = _t4_t3_judge(tmp_path, gate)
+    for _ in range(6):
+        judge.tick()
+    assert judge.offset_for(KEY, 0).tier == "T4"
+    assert judge._tier_rank("T4") < judge._tier_rank("T3")
+    gate.set_outranks(True)
+    assert judge._tier_rank("T3") < judge._tier_rank("T4")
+    for _ in range(6):
+        judge.tick()
+    assert judge.offset_for(KEY, 0).tier == "T3"
+    # T5 and T6 keep their places.
+    assert judge._tier_rank("T5") < judge._tier_rank("T3")
+    gate.set_outranks(False)
+    for _ in range(6):
+        judge.tick()
+    assert judge.offset_for(KEY, 0).tier == "T4"
+
+
+def test_a_gate_without_the_rank_keeps_the_tier_order(tmp_path):
+    judge = _t4_t3_judge(tmp_path, _Gate(admitted=True))
+    for _ in range(6):
+        judge.tick()
+    assert judge.offset_for(KEY, 0).tier == "T4"

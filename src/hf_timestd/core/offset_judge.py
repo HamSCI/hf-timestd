@@ -1334,6 +1334,8 @@ class OffsetJudge:
         self._t3_gate = t3_gate
         # The gate's answer for the tick in progress; None between ticks.
         self._t3_tick_admitted: Optional[bool] = None
+        # The gate's T3-over-T4 answer, read once per tick like admission.
+        self._t3_tick_outranks_t4: Optional[bool] = None
         # Task 17a: the registration anchor closure is opt-in
         # ([timing.registration] anchor_closure).  While it is off the
         # judge stays exactly where c7b2106 left it -- §18's
@@ -2032,6 +2034,7 @@ class OffsetJudge:
             # Fix round 1, M-2: one gate read for the whole tick (see
             # _t3_admitted_now); cleared on the way out.
             self._t3_tick_admitted = self._read_t3_gate()
+            self._t3_tick_outranks_t4 = self._read_t3_outranks_t4()
             try:
                 self._host_clock_reading = next(
                     (r for r in readings if r.tier in ("T4", "T2")), None)
@@ -2080,6 +2083,7 @@ class OffsetJudge:
                 snapshot = self._snapshot_locked(mono_now)
             finally:
                 self._t3_tick_admitted = None
+                self._t3_tick_outranks_t4 = None
         self._publish(snapshot)
         self._run_escalation_actions(actions)
         if transition is not None:
@@ -2189,11 +2193,32 @@ class OffsetJudge:
             return "absent", []
 
     def _tier_rank(self, tier: Optional[str]) -> int:
-        """TIER_ORDER index (lower = better); unknown tiers rank last."""
-        return (
-            self.TIER_ORDER.index(tier)
-            if tier in self.TIER_ORDER else len(self.TIER_ORDER)
-        )
+        """TIER_ORDER index (lower = better); unknown tiers rank last.
+
+        Michael's ruling 2 (2026-12-15): T3 and T4 trade places while the
+        admission gate says T3's measured record beats T4's this hour
+        (``T3AdmissionGate.outranks_t4``).  T6 and T5 keep theirs.  The
+        upgrade gates (cross-bench, precision) still apply to the change."""
+        order = self.TIER_ORDER
+        if tier in ("T3", "T4") and self._t3_outranks_t4_now():
+            tier = "T4" if tier == "T3" else "T3"
+        return order.index(tier) if tier in order else len(order)
+
+    def _t3_outranks_t4_now(self) -> bool:
+        """The tick's one answer inside a tick, else a direct read."""
+        snap = self._t3_tick_outranks_t4
+        if snap is not None:
+            return snap
+        return self._read_t3_outranks_t4()
+
+    def _read_t3_outranks_t4(self) -> bool:
+        """A gate without ``outranks_t4`` (an older or test gate), or one
+        that raises, keeps the tier order."""
+        try:
+            fn = getattr(self._t3_gate, "outranks_t4", None)
+            return bool(fn()) if callable(fn) else False
+        except Exception:  # noqa: BLE001
+            return False
 
     @property
     def t3_admitted(self) -> bool:

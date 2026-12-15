@@ -15,12 +15,25 @@ Route 2, the station's own record (2026-12-15, Michael's rulings): every
 trusted minute with a reference teaches ``T3ErrorRecord`` T3's error and
 T2's, by UTC hour.  When the window runs short -- the reference has gone
 (GPS lost), or T2 has no error to compare -- the record decides, by day
-and by night alike.  T3 publishes the record's sigma for the hour, and
-defers to T2 only while T2's measured sigma for the hour beats it.  A T2
-with no record for the hour has proven nothing and never wins.  An hour
-with no record runs "uncalibrated" (``t3_error_record``).  One exception
-keeps ruling 1's start-up deferral: while a reference and T2 both report
-and T3 stands withheld, T3 waits for route 1's window to fill.
+and by night alike.  T3 publishes the record's sigma for the hour.  With
+T2 present, Michael's ruling of 2026-12-15 orders the choice:
+
+- no record on either side for the hour: T2 holds (start-up);
+- both measured: T3 defers only while T2's measured sigma beats T3's;
+- only T3 measured: T3 must beat T2's stated sigma;
+- only T2 measured: T2 holds until T3 has a record.
+
+With no T2 at all, T3 stays admitted, uncalibrated if the hour has no
+record (``t3_error_record``).  While a reference and T2 both report and T3
+stands withheld, T3 waits for route 1's window to fill.
+
+T3 against T4 (Michael's ruling 2, 2026-12-15).  Each minute the policy
+also asks the record which of T3 and T4 measures better this hour, both
+against T6 alone (``T3ErrorRecord.t4_versus_t3``).  A change of that
+verdict waits one hold, as admission changes do.  The decision publishes
+``t3_outranks_t4``, true only while T3 holds admission and the standing
+verdict favors it; the authority manager and the judge then rank T3 above
+T4.  T5 and T6 keep their places.
 
 ``withheld_references`` (the GPS-absent test switch) names references the
 policy must treat as absent: their pairs neither judge, nor teach, nor
@@ -91,6 +104,10 @@ REASON_UNCALIBRATED = ("admitted uncalibrated (hour {h:02d}Z, sigma {s:.2f} ms "
                        "= stated x 3; {t2})")
 REASON_T2_MEASURED_BETTER = ("withheld: T2 measured better at {h:02d}Z "
                              "({t2:.2f} vs {t3:.2f} ms)")
+# Michael's ruling 3 (2026-12-15): at start-up T3 defers to T2.
+REASON_T2_HOLDS = "withheld: T2 holds at {h:02d}Z until T3 has a record ({t2})"
+REASON_T2_STATES_BETTER = ("withheld: T2 states {t2:.2f} ms at {h:02d}Z, "
+                           "T3's record {t3:.2f} ms")
 REASON_NO_SIGMA = "withheld: T3 states no sigma this minute"
 REASON_WRONG_SECOND = "withdrawn: T3 named the wrong second ({err:.0f} ms against {ref})"
 REASON_JUMPED = "withdrawn: T3 jumped {step:.0f} ms"
@@ -155,6 +172,7 @@ class MinuteEvidence:
     t2_sigma_ms: Optional[float]
     whole_second_unresolved: bool
     fleet: Optional[FleetCalibration] = None
+    t4_sigma_ms: Optional[float] = None
 
     @classmethod
     def from_row(cls, row: dict) -> "MinuteEvidence":
@@ -165,7 +183,7 @@ class MinuteEvidence:
         non-boolean numbers.  A malformed ``utc_minute`` reads as
         ``INVALID_MINUTE``, which ``observe`` ignores."""
         minute, pair, phase = INVALID_MINUTE, None, None
-        t3_sigma = t2_sigma = None
+        t3_sigma = t2_sigma = t4_sigma = None
         unresolved = False
         try:
             if isinstance(row, dict):
@@ -179,11 +197,12 @@ class MinuteEvidence:
                     t3_sigma = _num(t3.get("sigma_ms"))
                     unresolved = t3.get("whole_second_unresolved") is True
                 t2_sigma = _num(row.get("t2_sigma_ms"))
+                t4_sigma = _num(row.get("t4_sigma_ms"))
         except Exception:  # noqa: BLE001 -- a bad row yields empty evidence
             pass
         return cls(utc_minute=minute, pair=pair, phase=phase,
                    t3_sigma_ms=t3_sigma, t2_sigma_ms=t2_sigma,
-                   whole_second_unresolved=unresolved)
+                   whole_second_unresolved=unresolved, t4_sigma_ms=t4_sigma)
 
 
 @dataclass(frozen=True)
@@ -217,6 +236,12 @@ class AdmissionDecision:
     t2_sigma_ms: Optional[float] = None
     t2_basis: Optional[str] = None
     withheld_references: tuple = ()
+    # T3 against T4 by measured record, both against T6 (ruling 2).
+    t3_outranks_t4: bool = False
+    t3_t6_sigma_ms: Optional[float] = None
+    t4_sigma_ms: Optional[float] = None
+    t4_basis: Optional[str] = None
+    t4_rank_reason: Optional[str] = None
 
     @classmethod
     def initial(cls, mode: AdmissionMode) -> "AdmissionDecision":
@@ -272,6 +297,11 @@ class AdmissionDecision:
             "t2_sigma_ms": clean(self.t2_sigma_ms),
             "t2_basis": self.t2_basis,
             "withheld_references": list(self.withheld_references),
+            "t3_outranks_t4": bool(self.t3_outranks_t4),
+            "t3_t6_sigma_ms": clean(self.t3_t6_sigma_ms),
+            "t4_sigma_ms": clean(self.t4_sigma_ms),
+            "t4_basis": self.t4_basis,
+            "t4_rank_reason": self.t4_rank_reason,
         }
 
 
@@ -337,6 +367,9 @@ class T3AdmissionPolicy:
         self._seeding = False
         # Inside a failure streak of _observe: one ERROR per streak.
         self._failing = False
+        # T3 against T4: the standing verdict and its pending change.
+        self._t4_ahead = False
+        self._t4_pending_since: Optional[int] = None
         self._decision = dataclasses.replace(
             AdmissionDecision.initial(mode), withheld_references=self._withheld)
         self._standing_reason = self._decision.reason
@@ -379,7 +412,8 @@ class T3AdmissionPolicy:
                         continue
                     before = self._record.last_minute
                     self._record.add(ev.utc_minute, e3, ev.t3_sigma_ms,
-                                     pair.t2_error_ms)
+                                     pair.t2_error_ms, reference=pair.reference,
+                                     t4_error_ms=pair.t4_error_ms)
                     if self._record.last_minute != before:
                         used += 1
                 except Exception:  # noqa: BLE001
@@ -526,7 +560,8 @@ class T3AdmissionPolicy:
                 and not ev.whole_second_unresolved
                 and (self._jump_until is None or now >= self._jump_until)):
             self._record.add(now, ev.pair.t3_error_ms, ev.t3_sigma_ms,
-                             ev.pair.t2_error_ms)
+                             ev.pair.t2_error_ms, reference=ev.pair.reference,
+                             t4_error_ms=ev.pair.t4_error_ms)
         fleet = ev.fleet
         fleet_at = (fleet.utc_minute if isinstance(fleet, FleetCalibration)
                     and fleet.hour_utc == (now // 3600) % 24 else None)
@@ -573,6 +608,9 @@ class T3AdmissionPolicy:
             self._jump_until = None
             self._jump_reason = None
 
+        v4 = self._record.t4_versus_t3(now, ev.t3_sigma_ms, ev.t4_sigma_ms)
+        self._settle_t4(now, v4.t3_ahead, hold)
+
         d = self._decision
         self._decision = dataclasses.replace(
             d, reference=reference, n_pairs=len(window),
@@ -586,8 +624,26 @@ class T3AdmissionPolicy:
             bias_applied=rs.bias_applied,
             bias_correction_ms=rs.bias_correction_ms,
             t2_sigma_ms=t2s, t2_basis=None if t2s is None else "record",
-            withheld_references=self._withheld)
+            withheld_references=self._withheld,
+            t3_outranks_t4=bool(d.admitted and self._t4_ahead),
+            t3_t6_sigma_ms=v4.t3_sigma_ms, t4_sigma_ms=v4.t4_sigma_ms,
+            t4_basis=v4.t4_basis, t4_rank_reason=v4.reason)
         return self._decision
+
+    def _settle_t4(self, now: int, want: bool, hold: int) -> None:
+        """The T3-against-T4 verdict changes only after the wanted side has
+        held for one hold, so an hour's edge cannot flap the labels."""
+        if want == self._t4_ahead:
+            self._t4_pending_since = None
+            return
+        if self._t4_pending_since is None:
+            self._t4_pending_since = now
+        if now - self._t4_pending_since >= hold:
+            self._t4_ahead = want
+            self._t4_pending_since = None
+            logger.log(logging.INFO if self._seeding else logging.WARNING,
+                       "T3 %s T4 from utc_minute %s (measured records "
+                       "against T6)", "outranks" if want else "yields to", now)
 
     def _jump_reason_for(self, ev: MinuteEvidence) -> Optional[str]:
         """The withdrawal reason when this minute jumps, else None."""
@@ -655,18 +711,33 @@ class T3AdmissionPolicy:
             t2_present = ev.pair.t2_error_ms is not None
         else:
             t2_present = ev.t2_sigma_ms is not None
+        measured = rs.basis == BASIS_RECORD
         if not t2_present:
-            want, t2_text = True, "no T2"
-        elif t2s is None:
-            want, t2_text = True, "T2 unmeasured"
-        else:
-            # T3 defers only while T2 measures strictly better.
-            want, t2_text = not (t2s < rs.sigma_ms), f"T2 {t2s:.2f} ms"
-        if not want:
-            self._settle(now, False, None, REASON_T2_MEASURED_BETTER.format(
-                h=h, t2=t2s, t3=rs.sigma_ms), immediate=False)
+            t2_text = "no T2"
+        elif not measured:
+            # Ruling 3: T3 has no record this hour, so T2 holds, measured
+            # or not.
+            self._settle(now, False, None, REASON_T2_HOLDS.format(
+                h=h, t2="T2 unmeasured" if t2s is None else f"T2 {t2s:.2f} ms"),
+                immediate=False)
             return
-        if rs.basis == BASIS_RECORD:
+        elif t2s is not None:
+            # Both measured: T3 defers only while T2 measures strictly better.
+            if t2s < rs.sigma_ms:
+                self._settle(now, False, None, REASON_T2_MEASURED_BETTER.format(
+                    h=h, t2=t2s, t3=rs.sigma_ms), immediate=False)
+                return
+            t2_text = f"T2 {t2s:.2f} ms"
+        else:
+            # Only T3 measured: T3 must beat T2's stated sigma.
+            stated = ev.t2_sigma_ms
+            if stated is not None and not (rs.sigma_ms < stated):
+                self._settle(now, False, None, REASON_T2_STATES_BETTER.format(
+                    h=h, t2=stated, t3=rs.sigma_ms), immediate=False)
+                return
+            t2_text = ("T2 states no sigma" if stated is None
+                       else f"T2 states {stated:.2f} ms")
+        if measured:
             route = ROUTE_RECORD
             reason = REASON_RECORD.format(h=h, days=rs.days, age=_age_text(rs.age_s),
                                           s=rs.sigma_ms, t2=t2_text)

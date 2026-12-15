@@ -17,6 +17,9 @@ class ReferencePair:
     reference: str                 # "T6", "T5" or "T4": the truth used
     t3_error_ms: float
     t2_error_ms: Optional[float]   # None when the row cannot say
+    # T4's error against T6, for T4's own record (2026-12-15).  Set only
+    # when the reference is T6; None otherwise (``_t4_vs_t6_ms``).
+    t4_error_ms: Optional[float] = None
 
 
 def _num(v: Any) -> Optional[float]:
@@ -55,6 +58,20 @@ def _t2_vs_t3_adopted_ms(row: dict, ref_ns: float) -> Optional[float]:
     read "bench minus T3", so T2 - ref = t2_ns - ref_ns."""
     ns, vs_tier = _vs(row, "t2_vs_adopted")
     return (ns - ref_ns) / 1e6 if ns is not None and vs_tier == "T3" else None
+
+
+def _t4_vs_t6_ms(row: dict) -> Optional[float]:
+    """T4's error against T6: the judge's T4 residual when it names "T6".
+
+    Only T6 scores T4.  T6 comes from the GPS pulse on the sample plane and
+    owes the host clock nothing.  T5 takes its sub-second value from the
+    host clock (course check G4), and chrony steers that clock by T4, so a
+    T4 scored against T5 would be scored against itself.  T4 never scores
+    itself, and an adopted T3 is T4's contender, not its truth.  The
+    residual crosses the host/sample link, as every T4 label does: the
+    error it records is the error T4's labels would carry."""
+    ns, vs_tier = _vs(row, "t4_vs_adopted")
+    return ns / 1e6 if ns is not None and vs_tier == "T6" else None
 
 
 def _t2_error(row: dict, tier: str, *, host_when_t4: bool) -> Optional[float]:
@@ -109,6 +126,10 @@ def reference_errors(row: dict) -> Optional[ReferencePair]:
 
     A minute with T3's error but no T2 error returns a pair whose
     ``t2_error_ms`` is None; the policy must not count it as a win.
+
+    With T6 as the reference, the pair also carries T4's error against T6
+    (``t4_error_ms``, from ``t4_vs_adopted`` naming "T6"); against any
+    other reference it reads None (``_t4_vs_t6_ms``).
     """
     try:
         if not isinstance(row, dict):
@@ -118,7 +139,8 @@ def reference_errors(row: dict) -> Optional[ReferencePair]:
         if raw6 is not None:
             t3 = _num(raw6)
             return None if t3 is None else ReferencePair(
-                "T6", t3, _t2_error(row, "T6", host_when_t4=True))
+                "T6", t3, _t2_error(row, "T6", host_when_t4=True),
+                _t4_vs_t6_ms(row))
 
         t3_ns, t3_tier = _vs(row, "t3_vs_adopted")
         t5_ns, t5_tier = _vs(row, "t5_vs_adopted")
