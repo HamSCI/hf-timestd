@@ -37,7 +37,7 @@ and later the PSWS uploads all say the same thing the same way.  Nothing is remo
 | T3 | TERRESTRIAL_RADIO | locked | `hamsci:broadcast-time-signal` | 1 ms |
 | T2 | NTP | locked | `hamsci:ntp-internet` | 25 ms |
 | T1 | the source it coasts on | holdover | the method it coasts on | grows: floor + drift × time since last good |
-| none at A0, coasting (2026-12-14) | the source of the last good tier | holdover | `hamsci:internal-oscillator-coast` | grows: U_last + rate × time since last good |
+| none at A0, coasting (2026-12-14) | the source of the last good tier | holdover | `hamsci:internal-oscillator-coast` | grows: U_last + k × rate × time since last good |
 | T0 | INTERNAL_OSCILLATOR | free-run | `hamsci:none` | null (no uncertainty claimed) |
 
 | A-level | `frequency_source` |
@@ -80,12 +80,23 @@ this process.  The offset holds at its last value.  `clock_state` reads `holdove
 G.781 terms the clock lost its reference and runs on what it learned while locked, while
 `free-run` means it learned nothing, which fits T0.  `frequency_source = INTERNAL_OSCILLATOR` sets
 it apart from T1's holdover on a GPSDO.  U starts from the last good U and grows linearly:
-U = U_last + rate × (monotonic time since the last good tick).  The rate comes from the station's
-own T6 residual-walk measurement under A0 when one exists (|rate| + 2σ), else the 2 ppm datasheet
-stand-in (7.2 ms an hour).  No timer ends the coast; the growing U carries the limit.  Only a tier at T2 or above ends it:
+U = U_last + k × rate × (monotonic time since the last good tick), k = 2.  The rate comes from the
+station's own T6 residual-walk measurement under A0 when one exists, sqrt(rate² + σ²), else the
+2 ppm datasheet stand-in (14.4 ms of U an hour).  The rate is the RX888 ADC crystal's: the labels
+count its samples.  A measured rate serves for seven days from when it was learned (monotonic
+clock); then the stand-in takes over, and a coast that crosses the expiry uses each rate for its
+own span.  No timer ends the coast; the growing U carries the limit.  Only a tier at T2 or above ends it:
 a GPSDO that returns mid-coast does not make it T1, since the RTP origin ran free meanwhile.  An additive
 `coast` block in `authority.json` gives the tier it coasts from, `since_utc`, the elapsed seconds,
-the rate and whether the station measured it.
+the rate, whether the station measured it (`rate_source`: `measured`, `expired` or `unmeasured`),
+when it learned the rate (`rate_learned_utc`) and the rate's age (`rate_age_s`).  The snapshot
+history keeps the same fields in `coast_*` columns.  Clients apply the coasted offset (hamsci-dsp
+`offset_usable`), and their timing blocks carry the coast's U, `clock_state` and `coast` block.
+
+**One growth convention (Michael, 2026-12-15).**  A drift rate is a standard uncertainty (1σ), and
+U grows at k × rate, k = 2.  T1 adds the growth to its floor u_B and doubles u_c, so its U also
+rises at 2 × rate; the A0 coast adds k × growth to its U at loss.  Both use hamsci-dsp's
+`holdover_growth_ns`.  With the 2 ppm stand-in that is 7.2 ms of u and 14.4 ms of U an hour.
 
 Caution recorded for the review: `sigma_ns` at T6 has measured pulse-arrival scatter, which is not the
 whole uncertainty of the label (MEASUREMENT_MODEL notes this).  The floor term is what covers the

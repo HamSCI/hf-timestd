@@ -196,6 +196,11 @@ GPS_DISCIPLINED_RTP_TIERS = frozenset({"T6", "T5"})
 #: this state: (A0, T1) is invalid by definition (METROLOGY §4.5).
 A0_COAST_METHOD = "hamsci:internal-oscillator-coast"
 
+#: A measured ADC drift rate serves an A0 coast for this long after it was
+#: learned, by the monotonic clock; then the datasheet stand-in takes over
+#: (Michael, 2026-12-15, M5).
+MEASURED_RATE_MAX_AGE_S = 7 * 86_400.0
+
 
 def _finite(x) -> bool:
     """A number that is neither None, NaN nor infinite."""
@@ -356,12 +361,20 @@ class AuthorityManager:
         self._last_good_standard: Optional[Dict[str, Any]] = None
         self._measured_rate_ppm: Optional[float] = None
         self._measured_rate_a_level: Optional[str] = None
+        # When the latched rate was learned: monotonic (its age and expiry)
+        # and host-clock UTC (display only, in the coast block).
+        self._measured_rate_mono: Optional[float] = None
+        self._measured_rate_utc: Optional[datetime] = None
+        # The standard fields authority.json carried this tick, for the
+        # snapshot history row (M3).
+        self._published_standard: Optional[Dict[str, Any]] = None
         self._a0_coast = False
-        # The rate an A0 coast chose at its start, (ppm, source), held until a
-        # tier at T2 or above returns.  While it stands the coast continues
+        # The rate an A0 coast chose at its start, held until a tier at T2 or
+        # above returns: (measured ppm or None, learned mono, learned utc).  While it stands the coast continues
         # even if A1 comes back: the RTP origin free-ran, so T1's premise
         # ("the origin it left still stands") no longer holds.
-        self._a0_coast_rate: Optional[Tuple[float, str]] = None
+        self._a0_coast_rate: Optional[
+            Tuple[Optional[float], Optional[float], Optional[datetime]]] = None
         # True when the published sigma_ns is the tier's typed trust constant
         # (TRUST_SIGMA_MS), a Type B figure the method floor already carries.
         self._sigma_is_trust_default = False
@@ -1551,12 +1564,17 @@ class AuthorityManager:
         self._note_measured_rate(results.get("T6"))
 
     def _note_measured_rate(self, t6: Optional[ProbeResult]) -> None:
-        """Latch the ADC rate bound the T6 residual walk measured, with the
-        A-level it was measured under.  The A0 coast holds its labels
-        uncorrected, so they drift at the rate itself: the bound is |rate|
-        plus 2 sigma (k = 2, as U).  A reading that is missing, NaN,
-        infinite, not a number or with a negative sigma leaves the last
-        latch standing (or none, and the datasheet stand-in serves)."""
+        """Latch the ADC drift rate the T6 residual walk measured, with the
+        A-level it was measured under and when it was learned.  The rate is
+        the RX888 ADC crystal's: labels count its samples.
+
+        The latch is a standard uncertainty (M1, 2026-12-15): the A0 coast
+        holds its labels uncorrected, so they drift at the rate itself, and
+        the RMS drift is sqrt(rate^2 + sigma^2).  U then grows at k = 2
+        times it, at least twice the bias, so the bias counts in full.  A
+        reading that is missing, NaN, infinite, not a number or with a sigma
+        of 0 or below leaves the last latch standing, and its age keeps
+        growing (or none, and the datasheet stand-in serves)."""
         detail = getattr(t6, "detail", None) or {}
         ppm = detail.get("residual_rate_ppm")
         sig = detail.get("residual_rate_sigma_ppm")
@@ -1573,8 +1591,16 @@ class AuthorityManager:
             # Under A1 the walk measured the GPSDO; under an unknown A-level
             # it may have.  Neither describes a free-running oscillator.
             return
-        self._measured_rate_ppm = abs(float(ppm)) + 2.0 * float(sig)
+        try:
+            learned_mono = float(self.mono_fn())
+        except Exception:  # noqa: BLE001 -- no clock to age it by: latch nothing
+            return
+        if not math.isfinite(learned_mono):
+            return
+        self._measured_rate_ppm = math.hypot(float(ppm), float(sig))
         self._measured_rate_a_level = a_level
+        self._measured_rate_mono = learned_mono
+        self._measured_rate_utc = self.now_fn()
 
     def _chain_delay_sigma_ns(self) -> Optional[float]:
         """The judge's T6 chain-delay sigma, or None (no path, no file, no
@@ -1637,12 +1663,18 @@ class AuthorityManager:
         coast apart from T1's holdover on a GPSDO.  time_source names the
         source of the last good tier; time_method names the coast.
 
-        U = U_last_good + rate x (monotonic time since the last good tick),
-        rate being the bound the station measured under A0 while a tier
-        held, else the datasheet stand-in (2 ppm, 7.2 ms an hour).  No time
-        limit: the growing U is the limit.  A last good U that was unknown,
-        or a coast whose length is not finite, gives U null."""
-        from hamsci_dsp.timing import standard_timing
+        U = U_last_good + k x rate x (monotonic time since the last good
+        tick), k = 2 (M1, 2026-12-15): the rate is a standard uncertainty,
+        the one convention T1 also follows, through hamsci-dsp's shared
+        holdover_growth_ns.  The rate is the one the station measured under
+        A0 while a tier held, for seven days from when it was learned (M5),
+        else the 2 ppm datasheet stand-in (14.4 ms of U an hour).  A
+        measured rate that expires mid-coast serves up to its expiry and the
+        stand-in after.  No time limit: the growing U is the limit.  A last
+        good U that was unknown, or a coast whose length is not finite,
+        gives U null.  The host clock never enters: lengths and ages run on
+        mono_fn; the UTC stamps are labels for a reader."""
+        from hamsci_dsp.timing import coast_uncertainty_ns, standard_timing
         provenance = "assumed"
         if self.a_level_provenance_provider is not None:
             provenance = self.a_level_provenance_provider()
@@ -1657,24 +1689,45 @@ class AuthorityManager:
         if self._a0_coast_rate is None:
             if (self._measured_rate_ppm is not None
                     and self._measured_rate_a_level == "A0"):
-                self._a0_coast_rate = (self._measured_rate_ppm, "measured")
+                self._a0_coast_rate = (self._measured_rate_ppm,
+                                       self._measured_rate_mono,
+                                       self._measured_rate_utc)
             else:
-                self._a0_coast_rate = (
-                    unmeasured_rate_sigma_ppm("A0"), "unmeasured")
-        rate_ppm, rate_source = self._a0_coast_rate
+                self._a0_coast_rate = (None, None, None)
+        measured_ppm, learned_mono, learned_utc = self._a0_coast_rate
+        standin_ppm = unmeasured_rate_sigma_ppm("A0")
 
+        now_mono = math.nan
+        try:
+            now_mono = float(self.mono_fn())
+        except Exception:  # noqa: BLE001 -- a broken clock: U unknown
+            now_mono = math.nan
         elapsed = math.nan
         if self._last_good_mono is not None:
-            try:
-                elapsed = float(self.mono_fn()) - float(self._last_good_mono)
-            except Exception:  # noqa: BLE001 -- a broken clock: U unknown
-                elapsed = math.nan
+            elapsed = now_mono - float(self._last_good_mono)
         elapsed_ok = math.isfinite(elapsed)
         elapsed = max(0.0, elapsed) if elapsed_ok else math.nan
+
+        rate_age = None
+        if measured_ppm is None:
+            rate_ppm, rate_source = standin_ppm, "unmeasured"
+            segments = [(standin_ppm, elapsed)]
+        else:
+            # The measured rate serves from the loss until it turns seven
+            # days old (learned_mono + MEASURED_RATE_MAX_AGE_S); the
+            # stand-in serves the rest.
+            rate_ppm, rate_source = measured_ppm, "measured"
+            served = math.nan
+            if elapsed_ok:
+                left = (learned_mono + MEASURED_RATE_MAX_AGE_S
+                        - float(self._last_good_mono))
+                served = min(elapsed, max(0.0, left))
+                rate_age = round(now_mono - learned_mono, 3)
+                if elapsed >= left:
+                    rate_ppm, rate_source = standin_ppm, "expired"
+            segments = [(measured_ppm, served), (standin_ppm, elapsed - served)]
         u_last = last.get("time_uncertainty_ns")
-        growth = rate_ppm * 1e-6 * elapsed * 1e9
-        u = (int(math.floor(float(u_last) + growth + 0.5))
-             if _finite(u_last) and math.isfinite(growth) else None)
+        u = coast_uncertainty_ns(u_last if _finite(u_last) else None, *segments)
 
         fields.update(
             clock_state="holdover",
@@ -1693,6 +1746,9 @@ class AuthorityManager:
             "elapsed_s": round(elapsed, 3) if elapsed_ok else None,
             "rate_ppm": rate_ppm,
             "rate_source": rate_source,
+            "rate_learned_utc": (_iso_z(learned_utc)
+                                 if learned_utc is not None else None),
+            "rate_age_s": rate_age,
             "u_at_loss_ns": u_last if _finite(u_last) else None,
         }
         return fields
@@ -1796,8 +1852,11 @@ class AuthorityManager:
 
         # Additive v1 extension (2026-12-13): the nine standard timing
         # fields beside the T/A labels.  Never costs authority.json.
+        self._published_standard = None
         try:
-            payload.update(self._standard_fields(state))
+            standard = self._standard_fields(state)
+            payload.update(standard)
+            self._published_standard = standard
         except Exception as e:  # noqa: BLE001
             log.debug("standard timing fields raised: %s", e)
 
@@ -1876,6 +1935,17 @@ class AuthorityManager:
         # between rows is a radiod re-base (v3.73 row 14).
         snapshot["counter_epoch_id"] = (self._published_registration or {}).get(
             "counter_epoch_id")
+        # The standard fields and the A0 coast (M3, 2026-12-15): a coast
+        # holds the last offset with no tier, and without these a row of it
+        # reads as a tierless station with an offset.
+        std = self._published_standard or {}
+        for key in ("time_uncertainty_ns", "clock_state", "time_method"):
+            snapshot[key] = std.get(key)
+        coast = std.get("coast") or {}
+        for key in ("from_tier", "since_utc", "elapsed_s", "rate_ppm",
+                    "rate_source", "rate_learned_utc", "rate_age_s",
+                    "u_at_loss_ns"):
+            snapshot[f"coast_{key}"] = coast.get(key)
 
         if self.governor_radiod_provider is not None:
             try:
