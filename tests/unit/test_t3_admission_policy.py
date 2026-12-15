@@ -13,8 +13,9 @@ from hf_timestd.core.clock_stability import (
     HOLD_MIN_S, WINDOW_MIN_S, ClockStability, PhasePoint)
 from hf_timestd.core.t3_admission import AdmissionMode
 from hf_timestd.core.t3_admission_policy import (
-    FILL_MIN_PAIRS, JUMP_MS, AdmissionDecision, MinuteEvidence,
-    T3AdmissionPolicy, clock_stability_from_block)
+    FILL_MIN_PAIRS, JUMP_MS, AdmissionDecision, FleetCalibration,
+    MinuteEvidence, T3AdmissionPolicy, clock_stability_from_block)
+from hf_timestd.core.t3_error_record import T3ErrorRecord
 from hf_timestd.core.t3_reference_errors import ReferencePair
 from hf_timestd.core.t3_sigma_honesty import SigmaHonesty
 
@@ -118,27 +119,42 @@ def test_a_phase_step_below_the_limit_is_no_jump():
     assert JUMP_MS == 500.0
 
 
-def test_reference_loss_holds_one_window():
+def test_reference_loss_keeps_t3_on_its_record():
+    # Meaning changed 2026-12-15: the grace window went.  When the reference
+    # stops, T3 stays admitted by its own record; with no learned hour yet,
+    # uncalibrated.
     _, decisions = run([ev(i) for i in range(31)]
                        + [ev(i, no_pair=True) for i in range(31, 70)])
     assert decisions[30].admitted is True
-    assert decisions[59].admitted is True
-    assert decisions[59].reason == "admitted by reference (T6), held: no reference for 29 min"
-    assert decisions[60].admitted is False
-    assert decisions[60].reason == "withheld: no reference, and no fleet calibration yet"
+    assert decisions[30].route == "reference"
+    assert all(d.admitted for d in decisions[30:])
+    assert decisions[31].route == "uncalibrated"
+    assert decisions[60].route == "uncalibrated"
+    assert decisions[60].reason == (
+        "admitted uncalibrated (hour 01Z, sigma 3.00 ms = stated x 3; "
+        "T2 unmeasured)")
+    assert decisions[-1].transitions == 1
 
 
-def test_no_t2_says_so():
+def test_no_t2_admits_on_the_record_route():
+    # Meaning changed 2026-12-15: with no T2 to compare against, nothing
+    # has proven better than T3.  The change still waits one hold.
     _, decisions = run(ev(i, e2=None) for i in range(30))
-    assert not any(d.admitted for d in decisions)
-    assert decisions[-1].reason == "withheld: no T2 to compare against"
+    assert first_index(decisions, admitted=True) == 5
+    assert decisions[-1].route == "uncalibrated"
+    assert decisions[-1].reason.endswith("; no T2)")
     assert decisions[-1].n_pairs == 0
 
 
 def test_no_reference_at_all():
+    # Meaning changed 2026-12-15: a station that never had a reference
+    # runs uncalibrated rather than never at all.
     _, decisions = run(ev(i, no_pair=True) for i in range(30))
-    assert not any(d.admitted for d in decisions)
-    assert decisions[-1].reason == "withheld: no reference, and no fleet calibration yet"
+    assert first_index(decisions, admitted=True) == 5
+    assert decisions[4].reason.endswith("; change pending 240 of 300 s")
+    assert decisions[-1].route == "uncalibrated"
+    assert decisions[-1].basis == "uncalibrated"
+    assert decisions[-1].sigma_ms == pytest.approx(3.0)
 
 
 def test_whole_second_unresolved_withholds_at_once():
@@ -212,7 +228,12 @@ def test_to_block_is_strict_json():
     assert set(block) == {
         "mode", "admitted", "route", "reason", "reference", "n_pairs",
         "t3_median_ms", "t3_p95_ms", "t2_median_ms", "t2_p95_ms",
-        "stability", "since_utc_minute", "transitions"}
+        "stability", "since_utc_minute", "transitions",
+        # 2026-12-15: the record's fields.
+        "basis", "sigma_ms", "stated_sigma_ms", "corrected_sigma_ms",
+        "record_hour_utc", "record_days", "record_age_s", "record_bias_ms",
+        "bias_applied", "bias_correction_ms", "t2_sigma_ms", "t2_basis",
+        "withheld_references"}
     assert set(block["stability"]) == {
         "tau_cross_s", "window_s", "hold_s", "drift_ns_per_s", "n_points"}
     json.dumps(AdmissionDecision.initial(AdmissionMode.ON).to_block(),
@@ -307,28 +328,30 @@ def test_honesty_sees_every_pair():
     assert policy.honesty.by_hour()[0].n == 30
 
 
-def test_a_sparse_good_pair_during_reference_loss_does_not_end_the_hold():
-    # Pairs 0..30 with T3 winning, then none except one good pair at 50.
-    # Favourable evidence must not withdraw sooner than no evidence at all,
-    # and one sparse pair must not stretch the grace either.
+def test_a_sparse_good_pair_during_reference_loss_keeps_t3_on():
+    # Meaning changed 2026-12-15: no grace runs out, so a sparse pair
+    # neither ends nor stretches one.  T3 stays on throughout.
     _, decisions = run([ev(i) for i in range(31)]
                        + [ev(i) if i == 50 else ev(i, no_pair=True)
                           for i in range(31, 70)])
-    assert decisions[50].admitted is True
-    assert decisions[50].route == "reference"
-    assert decisions[59].admitted is True
-    assert decisions[60].admitted is False
-    assert decisions[60].reason == "withheld: no reference, and no fleet calibration yet"
+    assert all(d.admitted for d in decisions[30:])
+    assert decisions[50].route == "uncalibrated"
+    assert decisions[60].route == "uncalibrated"
 
 
-def test_a_jump_ends_the_reference_loss_grace():
+def test_a_jump_during_reference_loss_withdraws_until_the_hold_ends():
+    # Meaning changed 2026-12-15: the jump still withdraws at once and for
+    # one hold; then the record route readmits after its own change hold.
     _, decisions = run([ev(i) for i in range(31)]
                        + [ev(i, phase=0.0, no_pair=True) for i in range(31, 45)]
                        + [ev(45, phase=700.0, no_pair=True)]
                        + [ev(i, phase=700.0, no_pair=True) for i in range(46, 60)])
     assert decisions[44].admitted is True
-    assert all(not d.admitted for d in decisions[45:])
-    assert decisions[-1].reason == "withheld: no reference, and no fleet calibration yet"
+    assert not any(d.admitted for d in decisions[45:55])
+    assert decisions[45].reason == "withdrawn: T3 jumped 700 ms"
+    assert decisions[49].reason == "withdrawn: T3 jumped 700 ms"
+    assert decisions[55].admitted is True
+    assert decisions[55].route == "uncalibrated"
 
 
 def test_seed_counts_no_transitions():
@@ -401,3 +424,265 @@ def test_a_failing_policy_closes_on_too_and_off_stays_off():
     d = off.observe(ev(0))
     assert d.admitted is False
     assert d.reason == 'off ([timing.t3] admission = "off")'
+
+
+# ── 2026-12-15: T3 stays on when GPS goes (own record, route 2) ──────
+
+DAY = 86400
+HOUR = 3600
+
+
+def learned_record(t3=0.3, t2=0.6, days=3, sigma=0.5):
+    """Days 0..days-1, every hour, 40 minutes each.  ``t3``/``t2`` take a
+    number or a function of the hour (None: no T2)."""
+    rec = T3ErrorRecord()
+    for d in range(days):
+        for h in range(24):
+            e3 = t3(h) if callable(t3) else t3
+            e2 = t2(h) if callable(t2) else t2
+            for k in range(40):
+                rec.add(d * DAY + h * HOUR + 60 * k, e3, sigma, e2)
+    return rec
+
+
+def at(t, e3=0.3, e2=0.6, **kw):
+    """Evidence at absolute second ``t`` (a whole minute)."""
+    return ev(0, e3, e2, minute=t, **kw)
+
+
+def policy_with(record, **kw):
+    return T3AdmissionPolicy(AdmissionMode.AUTO, record=record, **kw)
+
+
+def admitted_by_reference(p, t0, minutes=31):
+    for k in range(minutes):
+        d = p.observe(at(t0 + 60 * k))
+    assert d.admitted and d.route == "reference"
+    return t0 + 60 * minutes
+
+
+def test_gps_loss_keeps_t3_admitted_by_day_and_by_night():
+    p = policy_with(learned_record())
+    t = admitted_by_reference(p, 4 * DAY + 12 * HOUR)
+    out = [p.observe(at(t + 60 * k, no_pair=True)) for k in range(24 * 60)]
+    assert all(d.admitted for d in out)
+    assert all(d.route == "record" for d in out)
+    assert out[-1].transitions == 1
+    hours = {d.record_hour_utc for d in out}
+    assert hours == set(range(24))
+    # Hour 12 learned 3 days, and a fourth from the 31 reference minutes.
+    d = out[0]
+    assert d.basis == "own record" and d.record_days == 4
+    assert d.reason.startswith(
+        "admitted by own record (hour 12Z, 4 days, age 0 h, sigma ")
+
+
+def test_gps_loss_at_night_needs_no_daytime_verdict():
+    # Route 1 withholds T3 at night (T2 tracks the reference better); when
+    # the reference goes, the record decides, and with no T2 T3 stays on.
+    p = policy_with(learned_record(t2=None))
+    t0 = 4 * DAY + 4 * HOUR
+    for k in range(40):
+        d = p.observe(at(t0 + 60 * k, e3=1.2, e2=0.6))
+    assert d.admitted is False and d.reason.startswith("withheld: T2 tracks")
+    t = t0 + 40 * 60
+    out = [p.observe(at(t + 60 * k, e2=None, no_pair=True)) for k in range(60)]
+    assert out[4].admitted is False and out[5].admitted is True
+    assert out[-1].route == "record"
+
+
+def test_gps_loss_with_no_record_runs_uncalibrated():
+    p = T3AdmissionPolicy(AdmissionMode.AUTO)
+    t = admitted_by_reference(p, 0)
+    d = p.observe(at(t, no_pair=True))
+    assert d.admitted and d.route == "uncalibrated" and d.basis == "uncalibrated"
+    assert d.sigma_ms == pytest.approx(3.0)
+    assert d.stated_sigma_ms == pytest.approx(0.5)
+    # Hour 00Z holds one day (the 31 reference minutes), not three.
+    assert d.record_age_s is None and d.record_days == 1
+
+
+def test_t2_wins_only_while_measured_better():
+    # T2 measured 0.1 ms in hours 00-11 and 1.0 ms in 12-23; T3 0.3 ms.
+    rec = learned_record(t2=lambda h: 0.1 if h < 12 else 1.0)
+    p = policy_with(rec)
+    t0 = 3 * DAY + 12 * HOUR
+    for k in range(31):
+        p.observe(at(t0 + 60 * k, e2=1.0))
+    t = t0 + 31 * 60
+    out = {}
+    for k in range(24 * 60):
+        d = p.observe(at(t + 60 * k, no_pair=True))
+        out[t + 60 * k] = d
+    for m, d in out.items():
+        h = (m // HOUR) % 24
+        if (m % HOUR) // 60 < 10:
+            continue            # inside a change hold
+        assert d.admitted is (h >= 12), (h, d.reason)
+        if h < 12:
+            assert d.reason.startswith(f"withheld: T2 measured better at {h:02d}Z")
+            assert d.t2_basis == "record"
+            assert d.t2_sigma_ms < d.sigma_ms
+
+
+def test_unmeasured_t2_never_beats_t3():
+    # T2 states 0.01 ms; it has no record, so it has proven nothing.
+    p = T3AdmissionPolicy(AdmissionMode.AUTO)
+    out = [p.observe(MinuteEvidence(
+        utc_minute=60 * k, pair=None, phase=None, t3_sigma_ms=5.0,
+        t2_sigma_ms=0.01, whole_second_unresolved=False)) for k in range(10)]
+    assert out[-1].admitted is True
+    assert out[-1].sigma_ms == pytest.approx(15.0)
+    assert out[-1].t2_basis is None
+
+
+def test_published_sigma_grows_with_age_during_loss():
+    # Error 1.0 ms against a stated 0.5: the record term outgrows the live
+    # term (0.5 x rms_z 2 = 1.0 ms) from the first day.
+    p = policy_with(learned_record(t3=1.0, t2=None))
+    t = admitted_by_reference(p, 3 * DAY)
+    sig = {}
+    for k in range(3 * 24 * 60):
+        m = t + 60 * k
+        d = p.observe(at(m, e2=None, no_pair=True))
+        if (m // HOUR) % 24 == 6 and (m % HOUR) == 0:
+            sig[m // DAY] = (d.sigma_ms, d.record_age_s)
+    days = sorted(sig)
+    assert len(days) == 3
+    sigmas = [sig[k][0] for k in days]
+    ages = [sig[k][1] for k in days]
+    assert sigmas[0] < sigmas[1] < sigmas[2]
+    assert ages[0] < ages[1] < ages[2]
+    assert all(d.admitted for d in [p.decision])
+
+
+def test_the_fleet_is_never_required_and_never_goes_below_rms():
+    rec_a, rec_b = learned_record(t2=None), learned_record(t2=None)
+    plain, fleet = policy_with(rec_a), policy_with(rec_b)
+    t0 = 9 * DAY
+    for p in (plain, fleet):
+        admitted_by_reference(p, t0)
+    t = t0 + 31 * 60
+    for k in range(120):
+        m = t + 60 * k
+        hour = (m // HOUR) % 24
+        a = plain.observe(at(m, e2=None, no_pair=True))
+        b = fleet.observe(dataclasses_replace(
+            at(m, e2=None, no_pair=True),
+            fleet=FleetCalibration(hour_utc=hour, utc_minute=m)))
+        assert a.admitted and b.admitted
+        assert b.sigma_ms <= a.sigma_ms
+        assert b.sigma_ms >= rec_b.hour(hour).rms_ms
+    assert b.record_age_s == 0 and a.record_age_s > 6 * DAY
+
+
+def dataclasses_replace(e, **kw):
+    import dataclasses
+    return dataclasses.replace(e, **kw)
+
+
+def test_the_bias_is_published_and_applied_only_past_the_threshold():
+    big = policy_with(learned_record(t3=1.0, t2=None, days=14))
+    small = policy_with(learned_record(t3=0.9, t2=None, days=14))
+    t = 14 * DAY + 6 * HOUR + 39 * 60      # one day after the last minute
+    for p in (big, small):
+        d = p.observe(at(t, e2=None, no_pair=True))
+    db, ds = big.decision, small.decision
+    assert db.record_bias_ms == pytest.approx(1.0) and db.bias_applied is True
+    assert db.bias_correction_ms == pytest.approx(-1.0)
+    assert db.corrected_sigma_ms < db.sigma_ms
+    assert ds.record_bias_ms == pytest.approx(0.9) and ds.bias_applied is False
+    assert ds.bias_correction_ms is None and ds.corrected_sigma_ms is None
+    block = db.to_block()
+    assert block["bias_applied"] is True
+    assert block["bias_correction_ms"] == pytest.approx(-1.0)
+    del d
+
+
+def test_safety_rules_withdraw_on_route_two():
+    p = policy_with(learned_record(t2=None))
+    t = admitted_by_reference(p, 4 * DAY)
+    p.observe(at(t, e2=None, no_pair=True, phase=0.0))
+    d = p.observe(at(t + 60, e2=None, no_pair=True, phase=700.0))
+    assert d.admitted is False and d.reason == "withdrawn: T3 jumped 700 ms"
+    for k in range(2, 12):
+        d = p.observe(at(t + 60 * k, e2=None, no_pair=True, phase=700.0))
+    assert d.admitted is True and d.route == "record"
+    d = p.observe(at(t + 60 * 12, e2=None, no_pair=True, unresolved=True))
+    assert d.admitted is False and d.reason == "withheld: T3 has not named the second"
+    # A wrong second against a reference that returns, while the record
+    # holds T3 on: withdrawn at once.
+    for k in range(13, 25):
+        d = p.observe(at(t + 60 * k, e2=None, no_pair=True))
+    assert d.admitted is True
+    d = p.observe(at(t + 60 * 25, 600.0))
+    assert d.admitted is False
+    assert d.reason == "withdrawn: T3 named the wrong second (600 ms against T6)"
+
+
+def test_a_withheld_reference_counts_as_none():
+    p = T3AdmissionPolicy(AdmissionMode.AUTO, withheld_references={"T6"})
+    out = [p.observe(ev(i)) for i in range(40)]
+    assert not any(d.route == "reference" for d in out)
+    assert out[-1].admitted and out[-1].route == "uncalibrated"
+    assert out[-1].n_pairs == 0
+    assert p.record.last_minute is None          # nothing learned
+    assert out[-1].withheld_references == ("T6",)
+    assert out[-1].to_block()["withheld_references"] == ["T6"]
+    # A reference the switch does not name still serves.
+    q = T3AdmissionPolicy(AdmissionMode.AUTO, withheld_references={"T6"})
+    out = [q.observe(ev(i, ref="T4")) for i in range(30)]
+    assert out[-1].route == "reference" and out[-1].reference == "T4"
+
+
+def test_a_withheld_reference_never_withdraws_on_its_error():
+    p = T3AdmissionPolicy(AdmissionMode.AUTO, withheld_references={"T6"})
+    out = [p.observe(ev(i, 600.0 if i == 20 else 0.3)) for i in range(30)]
+    assert out[20].admitted is True
+
+
+def test_witness_minutes_teach_the_record():
+    p = T3AdmissionPolicy(AdmissionMode.AUTO)
+    for i in range(30):
+        row = _row(i)
+        row["t3"]["state"] = "WITNESS"
+        p.observe(MinuteEvidence.from_row(row))
+    assert p.record.hour(0).n == 30
+    assert p.record.last_minute == 29 * 60
+
+
+def test_untrusted_minutes_teach_the_record_nothing():
+    p = T3AdmissionPolicy(AdmissionMode.AUTO)
+    p.observe(ev(0))
+    p.observe(ev(1, unresolved=True))
+    p.observe(ev(2, 600.0))                  # wrong second
+    p.observe(ev(3))                         # inside the jump's hold
+    assert p.record.hour(0).n == 1
+
+
+def test_seed_record_from_rows():
+    rows = ([_row(i) for i in range(20)]
+            + [_row(20, unresolved=True), _row(21, e3=600.0), None, {"x": 1}]
+            + [_row(i) for i in range(22, 30)])
+    p = T3AdmissionPolicy(AdmissionMode.AUTO)
+    assert p.seed_record(rows) == 28
+    assert p.record.hour(0).n == 28
+    # Seeding again adds nothing: the record ignores minutes it has seen.
+    assert p.seed_record(rows) == 0
+    q = T3AdmissionPolicy(AdmissionMode.AUTO, withheld_references={"T6"})
+    assert q.seed_record(rows) == 0
+    assert T3AdmissionPolicy(AdmissionMode.AUTO).seed_record(None) == 0
+
+
+def test_the_block_carries_the_record_fields():
+    p = policy_with(learned_record())
+    t = admitted_by_reference(p, 4 * DAY + 12 * HOUR)
+    b = p.observe(at(t, no_pair=True)).to_block()
+    json.dumps(b, allow_nan=False)
+    assert b["route"] == "record" and b["basis"] == "own record"
+    assert b["record_hour_utc"] == 12 and b["record_days"] == 4
+    assert b["stated_sigma_ms"] == pytest.approx(0.5)
+    assert b["sigma_ms"] >= 0.3
+    assert b["t2_basis"] == "record" and b["t2_sigma_ms"] > 0.6 - 1e-9
+    assert b["record_bias_ms"] == pytest.approx(0.3)
+    assert b["withheld_references"] == []

@@ -11,6 +11,21 @@ of that verdict takes effect only after it has held for ``hold_s``.  The
 station's clock stability (``ClockStabilityEstimator``, fed by T3's own
 phase) sets the window and the hold.
 
+Route 2, the station's own record (2026-12-15, Michael's rulings): every
+trusted minute with a reference teaches ``T3ErrorRecord`` T3's error and
+T2's, by UTC hour.  When the window runs short -- the reference has gone
+(GPS lost), or T2 has no error to compare -- the record decides, by day
+and by night alike.  T3 publishes the record's sigma for the hour, and
+defers to T2 only while T2's measured sigma for the hour beats it.  A T2
+with no record for the hour has proven nothing and never wins.  An hour
+with no record runs "uncalibrated" (``t3_error_record``).  One exception
+keeps ruling 1's start-up deferral: while a reference and T2 both report
+and T3 stands withheld, T3 waits for route 1's window to fill.
+
+``withheld_references`` (the GPS-absent test switch) names references the
+policy must treat as absent: their pairs neither judge, nor teach, nor
+withdraw.  The shadow rows still carry them as truth.
+
 Safety outranks everything else.  T3 never names the wrong second and never
 jumps by 0.5 s or more: such a minute withdraws T3 at once, clears the
 window and restarts the fill, in every mode but OFF (criterion 4).  A
@@ -36,6 +51,8 @@ from hf_timestd.core.clock_stability import (
     HOLD_MIN_S, WINDOW_MAX_S, WINDOW_MIN_S, ClockStability,
     ClockStabilityEstimator, PhasePoint)
 from hf_timestd.core.t3_admission import AdmissionMode
+from hf_timestd.core.t3_error_record import (
+    BASIS_RECORD, RecordSigma, T3ErrorRecord)
 from hf_timestd.core.t3_reference_errors import ReferencePair, reference_errors
 from hf_timestd.core.t3_sigma_honesty import SigmaHonesty
 
@@ -55,17 +72,26 @@ STABILITY_RECOMPUTE_S = 600
 INVALID_MINUTE = -1
 
 ROUTE_REFERENCE = "reference"
-ROUTE_SIGMA = "sigma"          # Phase B (route 2); nothing produces it yet
+ROUTE_RECORD = "record"              # route 2: the station's own record
+ROUTE_UNCALIBRATED = "uncalibrated"  # route 2 with no record for the hour
+ROUTE_SIGMA = "sigma"          # reserved for fleet calibration; unused
 ROUTE_FORCED = "forced"
+
+_BASIS_BY_ROUTE = {ROUTE_REFERENCE: "reference", ROUTE_RECORD: BASIS_RECORD,
+                   ROUTE_UNCALIBRATED: "uncalibrated", ROUTE_FORCED: "forced"}
 
 # Reason strings.  Tests and the published block pin them verbatim.
 REASON_ADMITTED = "admitted by reference ({ref})"
-REASON_ADMITTED_HELD = "admitted by reference ({ref}), held: no reference for {m} min"
 REASON_T2_BETTER = ("withheld: T2 tracks {ref} better (median {t3:.2f} vs "
                     "{t2:.2f} ms, p95 {t3p:.2f} vs {t2p:.2f} ms)")
 REASON_FILLING = "withheld: window filling ({n} of {need} minutes)"
-REASON_NO_T2 = "withheld: no T2 to compare against"
-REASON_NO_REFERENCE = "withheld: no reference, and no fleet calibration yet"
+REASON_RECORD = ("admitted by own record (hour {h:02d}Z, {days} days, age {age}, "
+                 "sigma {s:.2f} ms; {t2})")
+REASON_UNCALIBRATED = ("admitted uncalibrated (hour {h:02d}Z, sigma {s:.2f} ms "
+                       "= stated x 3; {t2})")
+REASON_T2_MEASURED_BETTER = ("withheld: T2 measured better at {h:02d}Z "
+                             "({t2:.2f} vs {t3:.2f} ms)")
+REASON_NO_SIGMA = "withheld: T3 states no sigma this minute"
 REASON_WRONG_SECOND = "withdrawn: T3 named the wrong second ({err:.0f} ms against {ref})"
 REASON_JUMPED = "withdrawn: T3 jumped {step:.0f} ms"
 REASON_UNRESOLVED = "withheld: T3 has not named the second"
@@ -102,6 +128,24 @@ def _unmeasured() -> ClockStability:
                           hold_s=HOLD_MIN_S, drift_ns_per_s=None, n_points=0)
 
 
+def _age_text(age_s: Optional[int]) -> str:
+    if age_s is None:
+        return "unknown"
+    if age_s < 2 * 86400:
+        return f"{age_s // 3600} h"
+    return f"{age_s / 86400:.1f} d"
+
+
+@dataclass(frozen=True)
+class FleetCalibration:
+    """A published calibration of one UTC hour from T6 stations (their
+    transmitter offsets), measured at ``utc_minute``.  It may only reset
+    the record's age (``T3ErrorRecord.sigma_at``).  Nothing produces one
+    yet, and nothing waits for one."""
+    hour_utc: int
+    utc_minute: int
+
+
 @dataclass(frozen=True)
 class MinuteEvidence:
     utc_minute: int
@@ -110,6 +154,7 @@ class MinuteEvidence:
     t3_sigma_ms: Optional[float]
     t2_sigma_ms: Optional[float]
     whole_second_unresolved: bool
+    fleet: Optional[FleetCalibration] = None
 
     @classmethod
     def from_row(cls, row: dict) -> "MinuteEvidence":
@@ -156,6 +201,22 @@ class AdmissionDecision:
     stability: ClockStability
     since_utc_minute: Optional[int]   # minute of the last change of admitted
     transitions: int
+    # The record's view of this minute (2026-12-15).  ``sigma_ms`` holds
+    # T3's sigma as delivered, bias included; ``corrected_sigma_ms`` the
+    # sigma after ``bias_correction_ms`` once the bias applies.
+    basis: Optional[str] = None
+    sigma_ms: Optional[float] = None
+    stated_sigma_ms: Optional[float] = None
+    corrected_sigma_ms: Optional[float] = None
+    record_hour_utc: Optional[int] = None
+    record_days: int = 0
+    record_age_s: Optional[int] = None
+    record_bias_ms: Optional[float] = None
+    bias_applied: bool = False
+    bias_correction_ms: Optional[float] = None
+    t2_sigma_ms: Optional[float] = None
+    t2_basis: Optional[str] = None
+    withheld_references: tuple = ()
 
     @classmethod
     def initial(cls, mode: AdmissionMode) -> "AdmissionDecision":
@@ -198,6 +259,19 @@ class AdmissionDecision:
             "stability": stab,
             "since_utc_minute": self.since_utc_minute,
             "transitions": int(self.transitions),
+            "basis": self.basis,
+            "sigma_ms": clean(self.sigma_ms),
+            "stated_sigma_ms": clean(self.stated_sigma_ms),
+            "corrected_sigma_ms": clean(self.corrected_sigma_ms),
+            "record_hour_utc": self.record_hour_utc,
+            "record_days": int(self.record_days),
+            "record_age_s": self.record_age_s,
+            "record_bias_ms": clean(self.record_bias_ms),
+            "bias_applied": bool(self.bias_applied),
+            "bias_correction_ms": clean(self.bias_correction_ms),
+            "t2_sigma_ms": clean(self.t2_sigma_ms),
+            "t2_basis": self.t2_basis,
+            "withheld_references": list(self.withheld_references),
         }
 
 
@@ -238,8 +312,12 @@ class _Pair(NamedTuple):
 class T3AdmissionPolicy:
     """One shadow minute in, one decision out."""
 
-    def __init__(self, mode: AdmissionMode) -> None:
+    def __init__(self, mode: AdmissionMode,
+                 record: Optional[T3ErrorRecord] = None,
+                 withheld_references: Iterable[str] = ()) -> None:
         self._mode = mode
+        self._record = record if record is not None else T3ErrorRecord()
+        self._withheld = tuple(sorted({str(r) for r in withheld_references}))
         self._estimator = ClockStabilityEstimator()
         self._honesty = SigmaHonesty()
         self._stability = _unmeasured()
@@ -249,10 +327,6 @@ class T3AdmissionPolicy:
         self._pairs: Deque[_Pair] = deque()
         self._last_minute: Optional[int] = None
         self._last_phase: Optional[PhasePoint] = None
-        # Reference-loss grace runs from the newest pair the last full
-        # verdict (n >= need) judged.  Sparse pairs after it, too few to
-        # judge, neither end nor stretch the grace.  A jump clears it.
-        self._last_judged_pair_minute: Optional[int] = None
         # A jump holds T3 withdrawn until this minute, in every mode.
         self._jump_until: Optional[int] = None
         self._jump_reason: Optional[str] = None
@@ -263,7 +337,8 @@ class T3AdmissionPolicy:
         self._seeding = False
         # Inside a failure streak of _observe: one ERROR per streak.
         self._failing = False
-        self._decision = AdmissionDecision.initial(mode)
+        self._decision = dataclasses.replace(
+            AdmissionDecision.initial(mode), withheld_references=self._withheld)
         self._standing_reason = self._decision.reason
 
     @property
@@ -273,6 +348,45 @@ class T3AdmissionPolicy:
     @property
     def honesty(self) -> SigmaHonesty:
         return self._honesty
+
+    @property
+    def record(self) -> T3ErrorRecord:
+        return self._record
+
+    def _usable(self, pair: Optional[ReferencePair]) -> Optional[ReferencePair]:
+        """The pair, unless the GPS-absent switch withholds its reference."""
+        if pair is not None and pair.reference in self._withheld:
+            return None
+        return pair
+
+    def seed_record(self, rows: Iterable[dict]) -> int:
+        """Teach the record from shadow minute rows, oldest first (the
+        shadow files' 14 days, when no saved record exists).  The same
+        trust as live minutes, less the phase-step test: a usable pair,
+        the second resolved, no wrong second.  Returns the minutes learned;
+        the record ignores any it has already seen.  Never raises."""
+        used = 0
+        try:
+            for row in rows:
+                try:
+                    ev = MinuteEvidence.from_row(row)
+                    pair = self._usable(ev.pair)
+                    if (pair is None or ev.whole_second_unresolved
+                            or ev.utc_minute == INVALID_MINUTE):
+                        continue
+                    e3 = _num(pair.t3_error_ms)
+                    if e3 is None or abs(e3) >= JUMP_MS:
+                        continue
+                    before = self._record.last_minute
+                    self._record.add(ev.utc_minute, e3, ev.t3_sigma_ms,
+                                     pair.t2_error_ms)
+                    if self._record.last_minute != before:
+                        used += 1
+                except Exception:  # noqa: BLE001
+                    continue
+        except Exception:  # noqa: BLE001 -- non-iterable input
+            pass
+        return used
 
     # ------------------------------------------------------------------ seed
 
@@ -355,7 +469,6 @@ class T3AdmissionPolicy:
         try:
             now = minute if minute != INVALID_MINUTE else self._last_minute
             self._pairs.clear()
-            self._last_judged_pair_minute = None
             self._pending_since = None
             if now is not None:
                 self._jump_until = now + int(self._stability.hold_s)
@@ -379,6 +492,12 @@ class T3AdmissionPolicy:
             return self._decision
         self._last_minute = now
 
+        # A pair against a withheld reference reads as none (GPS-absent
+        # test): it judges, teaches and withdraws nothing.
+        pair = self._usable(ev.pair)
+        if pair is not ev.pair:
+            ev = dataclasses.replace(ev, pair=pair)
+
         # Evidence feeds, in every mode: the shadow record keeps running.
         if ev.phase is not None:
             self._estimator.add(ev.phase)
@@ -400,9 +519,22 @@ class T3AdmissionPolicy:
         complete = (ev.pair is not None and ev.pair.t2_error_ms is not None
                     and _num(ev.pair.t3_error_ms) is not None
                     and _num(ev.pair.t2_error_ms) is not None)
+        # The record learns from minutes the policy trusts: a pair, no jump,
+        # the second resolved, and not inside a jump's hold.  Witness
+        # minutes (T3 beside T6) count.
+        if (ev.pair is not None and jump is None
+                and not ev.whole_second_unresolved
+                and (self._jump_until is None or now >= self._jump_until)):
+            self._record.add(now, ev.pair.t3_error_ms, ev.t3_sigma_ms,
+                             ev.pair.t2_error_ms)
+        fleet = ev.fleet
+        fleet_at = (fleet.utc_minute if isinstance(fleet, FleetCalibration)
+                    and fleet.hour_utc == (now // 3600) % 24 else None)
+        rs = self._record.sigma_at(now, ev.t3_sigma_ms, fleet_utc_minute=fleet_at)
+        t2s = self._record.t2_sigma_at(now)
+
         if jump is not None:
             self._pairs.clear()
-            self._last_judged_pair_minute = None
         elif complete and not ev.whole_second_unresolved:
             self._pairs.append(_Pair(now, ev.pair.reference,
                                      float(ev.pair.t3_error_ms),
@@ -435,7 +567,7 @@ class T3AdmissionPolicy:
         elif mode is AdmissionMode.ON:
             self._settle(now, True, ROUTE_FORCED, REASON_FORCED, immediate=True)
         else:
-            self._auto(now, ev, window, stats, reference, stab)
+            self._auto(now, ev, window, stats, reference, stab, rs, t2s)
 
         if self._jump_until is not None and now >= self._jump_until:
             self._jump_until = None
@@ -445,7 +577,16 @@ class T3AdmissionPolicy:
         self._decision = dataclasses.replace(
             d, reference=reference, n_pairs=len(window),
             t3_median_ms=stats[0], t3_p95_ms=stats[1],
-            t2_median_ms=stats[2], t2_p95_ms=stats[3], stability=stab)
+            t2_median_ms=stats[2], t2_p95_ms=stats[3], stability=stab,
+            basis=_BASIS_BY_ROUTE.get(d.route, rs.basis),
+            sigma_ms=rs.sigma_ms, stated_sigma_ms=rs.stated_sigma_ms,
+            corrected_sigma_ms=rs.corrected_sigma_ms,
+            record_hour_utc=rs.hour, record_days=rs.days,
+            record_age_s=rs.age_s, record_bias_ms=rs.bias_ms,
+            bias_applied=rs.bias_applied,
+            bias_correction_ms=rs.bias_correction_ms,
+            t2_sigma_ms=t2s, t2_basis=None if t2s is None else "record",
+            withheld_references=self._withheld)
         return self._decision
 
     def _jump_reason_for(self, ev: MinuteEvidence) -> Optional[str]:
@@ -474,12 +615,14 @@ class T3AdmissionPolicy:
         return (float(np.median(e3)), float(np.percentile(e3, 95)),
                 float(np.median(e2)), float(np.percentile(e2, 95)))
 
-    def _auto(self, now, ev, window, stats, reference, stab):
+    def _auto(self, now, ev, window, stats, reference, stab,
+              rs: RecordSigma, t2s: Optional[float]):
         need = _need(stab.window_s)
         n = len(window)
         d = self._decision
-        if n >= need:
-            self._last_judged_pair_minute = window[-1].minute
+        # Route 1 judges only while the reference reports this minute: the
+        # minute it stops, route 2 takes over (no grace on old pairs).
+        if n >= need and ev.pair is not None:
             t3m, t3p, t2m, t2p = stats
             if t3m < t2m and t3p < t2p:
                 self._settle(now, True, ROUTE_REFERENCE,
@@ -490,42 +633,47 @@ class T3AdmissionPolicy:
                     ref=reference, t3=t3m, t2=t2m, t3p=t3p, t2p=t2p),
                     immediate=False)
             return
-        # Too few pairs to judge.  Reference loss: an admission by reference
-        # with no change pending holds for one window after the newest pair
-        # the last full verdict judged.  Whether this minute brought a pair
-        # does not matter: a good sparse pair must not end the hold sooner
-        # than no pair at all (review A5, Important 1).
-        #
-        # Ruling note: the anchor is the newest pair of the last full
-        # verdict, not the minute of that verdict.  The verdict minute lags
-        # the pair by up to window_s - need minutes (pairs 0..30: last full
-        # verdict at 40), and anchoring there would stretch the grace past
-        # one window of reference loss.
-        anchor = self._last_judged_pair_minute
-        if (d.admitted and d.route == ROUTE_REFERENCE
-                and self._pending_since is None
-                and anchor is not None
-                and now - anchor < stab.window_s):
-            ref = d.reference or reference
-            # The count runs from the same anchor, so it reads how much of
-            # the grace has gone and reaches window_s/60 as the hold ends.
-            m = (now - anchor) // 60
-            self._settle(now, True, ROUTE_REFERENCE,
-                         REASON_ADMITTED_HELD.format(ref=ref, m=m),
+        if (ev.pair is not None and ev.pair.t2_error_ms is not None
+                and not d.admitted):
+            # Start-up deferral (ruling 1): a reference and T2 both report
+            # and T3 stands withheld, so the window will speak soon.  T3
+            # waits for it rather than for the record.
+            self._settle(now, False, None, REASON_FILLING.format(n=n, need=need),
                          immediate=True)
             return
-        if ev.pair is None:
-            # Phase B: route 2 (admission by sigma, ROUTE_SIGMA, against the
-            # fleet calibration) goes here.  Phase A has no calibration.
-            reason = REASON_NO_REFERENCE
-        elif ev.pair.t2_error_ms is None:
-            reason = REASON_NO_T2
+        self._route_two(now, ev, rs, t2s)
+
+    def _route_two(self, now, ev, rs: RecordSigma, t2s: Optional[float]):
+        """The record decides (module doc).  Every change waits one hold,
+        as route 1's do, so a minute's noise cannot flap admission."""
+        h = rs.hour
+        if rs.sigma_ms is None:
+            self._settle(now, False, None, REASON_NO_SIGMA, immediate=False)
+            return
+        # Is T2 there at all?  The pair says, when there is one.
+        if ev.pair is not None:
+            t2_present = ev.pair.t2_error_ms is not None
         else:
-            reason = REASON_FILLING.format(n=n, need=need)
-        # Decision: missing evidence withholds at once, without waiting a
-        # hold (conservative; the reference-loss hold above already gave an
-        # admitted station one window of grace).
-        self._settle(now, False, None, reason, immediate=True)
+            t2_present = ev.t2_sigma_ms is not None
+        if not t2_present:
+            want, t2_text = True, "no T2"
+        elif t2s is None:
+            want, t2_text = True, "T2 unmeasured"
+        else:
+            # T3 defers only while T2 measures strictly better.
+            want, t2_text = not (t2s < rs.sigma_ms), f"T2 {t2s:.2f} ms"
+        if not want:
+            self._settle(now, False, None, REASON_T2_MEASURED_BETTER.format(
+                h=h, t2=t2s, t3=rs.sigma_ms), immediate=False)
+            return
+        if rs.basis == BASIS_RECORD:
+            route = ROUTE_RECORD
+            reason = REASON_RECORD.format(h=h, days=rs.days, age=_age_text(rs.age_s),
+                                          s=rs.sigma_ms, t2=t2_text)
+        else:
+            route = ROUTE_UNCALIBRATED
+            reason = REASON_UNCALIBRATED.format(h=h, s=rs.sigma_ms, t2=t2_text)
+        self._settle(now, True, route, reason, immediate=False)
 
     def _settle(self, now: Optional[int], want: bool, route: Optional[str], reason: str,
                 *, immediate: bool) -> None:
