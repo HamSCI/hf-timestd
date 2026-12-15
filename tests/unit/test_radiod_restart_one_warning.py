@@ -68,6 +68,10 @@ def _authority(tmp_path, clock):
     return AuthorityManager(
         probes=[], output_path=tmp_path / "authority.json",
         a_level_provider=lambda: "A1", upgrade_hysteresis=1, now_fn=clock,
+        # Admission off: since 2026-12-15 a station with no reference admits
+        # T3 uncalibrated, and that grant logs its own WARNING.  These tests
+        # count the restart's warnings only.
+        t3_admitted=False,
         t3_shadow_record=_Rows(),
         judge_status_path=tmp_path / "no-judge.json",
         registration_store=RegistrationStore(tmp_path / "reg",

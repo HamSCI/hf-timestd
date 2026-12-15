@@ -5,9 +5,13 @@ Three modes::
     [timing.t3]
     admission = "auto"      # or "off" or "on"
 
-``auto`` (the default) lets the station decide.  The fusion service
-compares T3 with T2 over a rolling window and admits T3 while it wins
-and its sigmas stay honest.  It withdraws T3 at once on a jump.  The
+``auto`` (the default) lets the station decide.  While a reference
+reports, the fusion service compares T3 with T2 against it over a
+rolling window and admits T3 while it wins.  When the reference goes
+(GPS lost), T3 stays on by its own hourly error record and yields only
+to a T2 measured better (``t3_error_record``,
+docs/design/T3_ADMISSION_BY_RECORD.md).  It withdraws T3 at once on a
+jump.  The
 fusion service publishes each decision in ``authority.json``; every
 other process follows it through one ``T3AdmissionGate``
 (``t3_admission_gate``).
