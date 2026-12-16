@@ -15,6 +15,11 @@ journal and `state/t6-sample-slips.jsonl`; `t6_pps.sample_slip` in the status
 file carries the counters and says whether the detector is watching.  It moves
 no timestamp and changes no timing decision.
 
+Tried live on AI6VN-1 (2026-12-16) with samples dropped on purpose in radiod.
+Its pilot also wobbles and flips for about a second now and then and comes back
+to the same phase.  That loses nothing, so it is logged as a `disturbance`, and
+a slip is judged only once the pilot is calm again.
+
 ### Fixed — a disk too small for two days of raw no longer fills (2026-12-17)
 
 - With the disk at 95% and no older raw left, `storage final` deletes

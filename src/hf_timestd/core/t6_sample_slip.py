@@ -26,6 +26,11 @@ modulo 180 degrees, so it cannot see a 10-sample slip (179.6 degrees), and
 its 1 Hz bandwidth smears the others.  Here the known once-per-second flip
 is removed instead, which keeps the phase modulo 360.
 
+The pilot can also be disturbed and come back: one TS-1 was seen to wobble and
+flip for a second every minute or so.  Lost samples never come back, so
+nothing is decided until the pilot is calm again, and a phase that returned is
+a ``disturbance``, not a slip.
+
 ⚠ A step proves the sample count and the pilot disagree.  It does not say
 which moved: a TS-1 or reference-clock phase hit looks the same until its
 edge shift fails to match.  And when the pilot is weak, absent or off
@@ -50,6 +55,9 @@ BLOCKS_PER_S = 200          # 5 ms phase averages
 CHUNK_BLOCKS = 20           # work in 100 ms chunks
 WIN = 10                    # blocks each side of a candidate step (50 ms)
 SETTLE = 50                 # blocks after a step before it is believed (250 ms)
+CALM = 200                  # blocks of calm that end a disturbance (1 s)
+HISTORY = 500               # blocks kept, to look back past a trouble's start
+CALM_LIMIT_S = 6.0          # a disturbance longer than this is given up on
 MAX_HOLE_S = 0.2            # blocks missing inside a comparison, at most
 MIN_THRESHOLD_DEG = 6.0
 MAX_THRESHOLD_DEG = 9.0     # half of the smallest real step, 18 degrees
@@ -97,6 +105,7 @@ class SampleSlipDetector:
         self.slips = 0
         self.edge_slips = 0
         self.unresolved = 0
+        self.disturbances = 0
         self.samples_lost = 0           # sum of settled counts (negative: extra)
         self.ambiguous = 0
         self.unmatched = 0
@@ -128,6 +137,8 @@ class SampleSlipDetector:
         self._bias = 0.0
         self._last_good = self._rtp             # last usable block
         self._pending_step: Optional[int] = None
+        self._fresh_rtp = -1                    # phase before this is out of date
+        self._upset: Optional[dict] = None      # waiting for the pilot to calm down
         self._forget_edges()
         self._counting: Optional[dict] = None
 
@@ -292,7 +303,9 @@ class SampleSlipDetector:
         if ok.any():
             self._last_good = int(centre[ok][-1])
 
-        if self._pending_step is None:
+        if self._upset is not None:
+            self._wait_calm(events)
+        elif self._pending_step is None:
             first = max(self._tested, WIN)
             last = self._z.size - WIN
             if last > first:
@@ -308,14 +321,15 @@ class SampleSlipDetector:
                                           > self.threshold_deg))[0]
                     if hit.size:
                         self._pending_step = first + int(hit[0])
-        if (self._pending_step is not None
+        if (self._upset is None and self._pending_step is not None
                 and self._z.size >= self._pending_step + 2 * WIN + SETTLE):
             self._settle(self._pending_step, events)
-            self._pending_step = None
+            if self._upset is None:
+                self._pending_step = None
 
         # keep only what later comparisons need
-        if self._pending_step is None and self._tested > 4 * WIN:
-            cut = self._tested - 3 * WIN
+        if self._pending_step is None and self._tested > HISTORY + WIN:
+            cut = self._tested - HISTORY
             cut -= cut % WIN
             self._z, self._zr = self._z[cut:], self._zr[cut:]
             self._tested -= cut
@@ -344,7 +358,6 @@ class SampleSlipDetector:
         z = self._z
         # Leave out the blocks next to the boundary: one may hold the slip.
         before, after = z[at - WIN:at - 1], z[at + 1:at + 1 + WIN]
-        late = z[at + 1 + WIN:at + 1 + WIN + SETTLE - WIN]
 
         def coherent(v):
             return abs(v.sum()) > MIN_COHERENCE * np.abs(v).sum()
@@ -352,17 +365,57 @@ class SampleSlipDetector:
         def turn(u, v):
             return float(np.degrees(np.angle(v.sum() * np.conj(u.sum()))))
 
-        step = turn(before, after)
-        steady = (all(map(coherent, (before, after, late)))
-                  and abs(_wrap(turn(after, late))) < self.threshold_deg)
-        self._tested = at + SETTLE
         rtp = int(self._zr[at])
-        if not steady:
+        step = turn(before, after)
+        # A clean step that fits a small count is called at once.  Anything
+        # else may be the start of a disturbance, or the middle of one.
+        if not (coherent(before) and coherent(after) and self._phase_only(step)
+                and self._calm(at + 1 + WIN, at + 1 + SETTLE - WIN)):
+            # Look back two seconds: trouble begins below the alarm level.
+            a = max(hit - HISTORY, int(np.searchsorted(self._zr, self._fresh_rtp)))
+            b = max(min(a + HISTORY // 5, hit - 1), a + 1)
+            self._upset = {'rtp': rtp, 'before': z[a:b].sum(),
+                           'before_rtp': float(self._zr[a:b].mean())}
+            self._tested = at + WIN
+            return
+        self._tested = at + SETTLE
+        self._fresh_rtp = int(self._zr[at + 1])
+        self._slip(rtp, rtp, step, events)
+
+    def _calm(self, first: int, last: int) -> bool:
+        d = self._compare(first, last)
+        limit = max(MIN_THRESHOLD_DEG / 2, 4.0 * self._sigma)
+        return bool(d.size and (np.abs(_wrap(d - self._bias)) < limit).all())
+
+    def _wait_calm(self, events) -> None:
+        """After a disturbance: did the phase come back, or did it step?"""
+        u = self._upset
+        last = self._z.size - WIN
+        first = last - CALM
+        if first >= self._tested and self._calm(first, last):
+            v = self._z[first:]
+            gap = float(self._zr[first:].mean()) - u['before_rtp']
+            step = float(_wrap(np.degrees(np.angle(v.sum() * np.conj(u['before'])))
+                               - self._bias * gap / (WIN * self.block)))
+            calm_rtp = int(self._zr[first])
+            self._upset = self._pending_step = None
+            self._tested = last
+            self._fresh_rtp = calm_rtp
+            if abs(step) < self.threshold_deg:
+                self.disturbances += 1
+                events.append(self._event(
+                    'disturbance', u['rtp'], step_deg=round(step, 1),
+                    seconds=round((calm_rtp - u['rtp']) / self.sr, 2)))
+            else:
+                self._slip(u['rtp'], calm_rtp, step, events)
+        elif self._rtp - u['rtp'] > CALM_LIMIT_S * self.sr:
+            self._upset = self._pending_step = None
+            self._tested = max(WIN, last)
+            self._fresh_rtp = int(self._zr[-1])
             self.unresolved += 1
-            events.append(self._event('unresolved', rtp, step_deg=round(step, 1)))
-            return
-        if abs(_wrap(step)) < self.threshold_deg / 2:
-            return
+            events.append(self._event('unresolved', u['rtp']))
+
+    def _slip(self, rtp: int, last_rtp: int, step: float, events) -> None:
         self.slips += 1
         merged = self._counting
         if merged is not None:      # a second slip before the first was counted
@@ -372,7 +425,7 @@ class SampleSlipDetector:
             rtp_first = rtp
         events.append(self._event(
             'slip', rtp, step_deg=round(step, 1), candidates=self._phase_only(step)))
-        self._start_count(rtp_first, rtp, step)
+        self._start_count(rtp_first, last_rtp, step)
 
     def _phase_only(self, step: float) -> List[int]:
         """Counts within one period whose phase fits; negative is extra samples."""
@@ -570,6 +623,7 @@ class SampleSlipDetector:
             'slips': self.slips,
             'edge_slips': self.edge_slips,
             'unresolved': self.unresolved,
+            'disturbances': self.disturbances,
             'samples_lost': self.samples_lost,
             'ambiguous': self.ambiguous,
             'unmatched': self.unmatched,
