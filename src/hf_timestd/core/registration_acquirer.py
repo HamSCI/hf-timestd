@@ -1133,7 +1133,7 @@ class RegistrationAcquirer:
         self._acq_k_int: Optional[int] = None
         self._overruling_second: Optional[int] = None
         # The plane the marker or the time code refused: {"rtp", "utc",
-        # "by"}.  It outlives ``reset``: the label that named the wrong
+        # "by", "whole_days"}.  It outlives ``reset``: the label that named the wrong
         # time is still there and would build the same plane again.
         self._refused: Optional[Dict[str, object]] = None
         # (minute, minutes off, day read) of the time code's recent readings
@@ -1434,6 +1434,7 @@ class RegistrationAcquirer:
             )
         self._epoch = counter_epoch_id
         self._epoch_offset_s = float(epoch_offset_s)
+        self._advance_refusal(start_rtp)
         if self._state == self.STATE_ACQUIRED and self._reg is not None:
             return self._reg
         self._buf.append(
@@ -1771,7 +1772,12 @@ class RegistrationAcquirer:
             audio, _lbl, start_rtp, minute = self._buf[-1]
             first = utc + _rtp_signed_delta(start_rtp, rtp) / self.sample_rate
             code = read_minute_code(audio, self.sample_rate, minute - first + delay_s)
-            agrees = code is not None and _minute_code_error(minute, code)[0] == 0
+            agrees = False
+            if code is not None:
+                off, with_day = _minute_code_error(minute, code)
+                # A plane whole days off matches the clock digits as it
+                # stands; only a reading with the day can clear that one.
+                agrees = off == 0 and (with_day or not r["whole_days"])
         if agrees:
             logger.info(
                 f"[{self.channel}] the {r['by']} now agrees with the plane it "
@@ -1779,9 +1785,18 @@ class RegistrationAcquirer:
             )
             self._refused = None
             return False
-        # Keep the reference close, so the counter's wrap never reaches it.
-        r["rtp"], r["utc"] = rtp, held
         return True
+
+    def _advance_refusal(self, start_rtp: int) -> None:
+        """Carry the refused plane to this minute, heard or not, so the
+        counter's signed reach (24.85 h at 24 kHz) never loses it.  The
+        comparison is half a second wide; a minute's rounding is nothing."""
+        r = self._refused
+        if r is None:
+            return
+        rtp = int(start_rtp) & 0xFFFFFFFF
+        r["utc"] += _rtp_signed_delta(rtp, r["rtp"]) / self.sample_rate
+        r["rtp"] = rtp
 
     def _whole_minutes_off(
         self, full: np.ndarray, label0: float, minute_utc: int,
@@ -2230,7 +2245,8 @@ class RegistrationAcquirer:
             f"plane until the label moves or the {by} agrees with it",
             loud=loud,
         )
-        self._refused = {"rtp": int(rtp) & 0xFFFFFFFF, "utc": float(utc), "by": by}
+        self._refused = {"rtp": int(rtp) & 0xFFFFFFFF, "utc": float(utc), "by": by,
+                         "whole_days": off_s % 86400 == 0}
         self._overruling_second = fix
 
     # ── verification ───────────────────────────────────────────────

@@ -236,3 +236,39 @@ def test_a_siblings_plane_on_the_refused_spot_is_refused_too():
     assert acq.refuses(plane(10.0), rtp) is True
     assert acq.refuses(plane(0.0), rtp) is False
     assert RegistrationAcquirer("X", SR).refuses(plane(10.0), rtp) is False
+
+
+def test_a_day_off_stays_refused_while_the_day_goes_unread(monkeypatch):
+    """The clock digits match on a plane exactly one day off.  Only a
+    reading that includes the day may end that refusal."""
+    run = _Run().minutes(8, 86400.0, code_level=0.5)
+    assert run.acq.refused_by == "time code"
+    real = ra.read_minute_code
+
+    def no_day(*a):
+        code = real(*a)
+        return None if code is None else code._replace(day_of_year=None)
+
+    monkeypatch.setattr(ra, "read_minute_code", no_day)
+    run.minutes(6, 86400.0, start=8, code_level=0.5)
+    assert run.acq.registration is None
+    assert run.acq.refused_by == "time code"
+
+
+def test_a_refusal_outlasts_the_counters_signed_reach(monkeypatch):
+    """25 hours at 24 kHz is past 2**31 samples.  A channel that hears
+    nothing that long must still know the plane it refused."""
+    run = _Run().minutes(8, 10.0)
+    acq = run.acq
+    assert acq.refused_by == "minute marker"
+    monkeypatch.setattr(acq, "_try_acquire", lambda delays: None)  # no tick heard
+    silent = np.zeros(SR)
+    last = 8 + 25 * 60
+    for k in range(8, last, 30):
+        rtp = (1_000_000 + k * 60 * SR) % 2**32
+        t0 = MIN + 60 * k - 10.0
+        acq.offer_minute(silent, label_timing(t0, 10.0, SR), rtp, MIN + 60 * k, D, "ep-1")
+    rtp = (1_000_000 + last * 60 * SR) % 2**32
+    plane = ra.Registration(counter_epoch_id="ep-1", rtp_ref=rtp,
+                            utc_ref=MIN + 60 * last, sample_rate=SR, sigma_ms=1.0)
+    assert acq.refuses(plane, rtp) is True
