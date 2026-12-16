@@ -1906,6 +1906,27 @@ class OffsetJudge:
             if self._best is not None:
                 self._measure_source_locked(st, self._best, mono_now)
 
+    def roll_pair_forward(self, source_key: SourceKey, newest_rtp: int) -> int:
+        """Move a source's pair along its own line once it ages.
+
+        Not a new pair: radiod's line, the segment and the filtered offset
+        all stay.  ``radiod_utc_of_rtp`` reads a signed 32-bit difference
+        and fails 2**31 samples past the pair.  Returns the seconds moved.
+        """
+        from .rtp_domain import roll_seconds
+        source_key = (str(source_key[0]), int(source_key[1]))
+        with self._lock:
+            st = self._sources.get(source_key)
+            if st is None:
+                return 0
+            s = roll_seconds(st.rtp_timesnap, newest_rtp, st.sample_rate)
+            if s:
+                st.gps_time_ns += s * BILLION
+                st.gps_unix += s
+                st.rtp_timesnap = (st.rtp_timesnap + s * st.sample_rate) & 0xFFFFFFFF
+                st.mono_at_pair += s
+            return s
+
     def mark_fracture(self, source_key: SourceKey, cause: str) -> None:
         """Explicitly fracture a source's segment (spec §5)."""
         source_key = (str(source_key[0]), int(source_key[1]))

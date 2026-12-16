@@ -985,6 +985,31 @@ class BinaryArchiveWriter:
                 return None
             return int(self._gps_time_ns_raw), int(self._rtp_timesnap)
 
+    def roll_mapping_forward(self, newest_rtp: int) -> int:
+        """Move the adopted pair along its own line once it ages.
+
+        The labels read the counter as a signed 32-bit difference from the
+        pair, so an untouched pair fails 2**31 samples on: B4 2026-11-28
+        labelled every channel 49.7 h early and lost 302 s.  The move is
+        whole seconds, so no sample's UTC changes and nothing flushes.
+        Returns the seconds moved (0 while the pair is young).
+        """
+        from .rtp_domain import roll_seconds
+        sr = int(self.config.sample_rate)
+        with self._lock:
+            if self._gps_time_ns_raw is None or self._rtp_timesnap is None:
+                return 0
+            s = roll_seconds(self._rtp_timesnap, newest_rtp, sr)
+            if not s:
+                return 0
+            self._gps_time_ns_raw += s * 1_000_000_000
+            self._gps_time_unix += s
+            self._rtp_timesnap = (self._rtp_timesnap + s * sr) & 0xFFFFFFFF
+            if self._pair_mono_at is not None:
+                self._pair_mono_at += s
+            self._note_counter_epoch(self._gps_time_ns_raw, self._rtp_timesnap, sr)
+            return s
+
     def restore_timing_mapping(self, gps_time_ns: int, rtp_timesnap: int) -> bool:
         """Re-adopt a mapping that a pair step replaced (anchor round trip).
 
