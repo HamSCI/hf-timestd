@@ -189,6 +189,43 @@ def test_adopt_sibling_registration():
     assert acq.registration.method == "adopted"
 
 
+def test_an_adopted_plane_survives_the_next_minute():
+    """SIGMA, 2026-12-15: three channels reset every minute for a day.
+
+    An epoch name is ``ep-<int(offset_s)>`` from this process's own first
+    pair.  Siblings on one radiod run whose offsets straddle a whole second
+    name it differently (ep-1481333706 / ep-1481333707).  adopt() took the
+    sibling's name, so the next minute read as a new counter and dropped
+    the plane, and the channel adopted it again: 180 resets an hour."""
+    acq = RegistrationAcquirer("WWV_20000", SR)
+    audio, label, rtp, m = _minute(0, walk_s=0.0, snr_db=-40.0)
+    assert acq.offer_minute(audio, label, rtp, m, D, "ep-1481333707",
+                            epoch_offset_s=1481333707.1) is None
+    acq.adopt(Registration(
+        counter_epoch_id="ep-1481333706", rtp_ref=rtp, utc_ref=T0,
+        sample_rate=SR, sigma_ms=1.2, channel="fused", verified=True,
+        epoch_offset_s=1481333706.9))
+    assert acq.registration.counter_epoch_id == "ep-1481333707"
+    audio, label, rtp, m = _minute(1, walk_s=0.0, snr_db=-40.0)
+    reg = acq.offer_minute(audio, label, rtp, m, D, "ep-1481333707",
+                           epoch_offset_s=1481333707.1)
+    assert acq.state == acq.STATE_ACQUIRED
+    assert reg is not None and reg.method == "adopted"
+
+
+def test_an_adopted_plane_still_ends_with_its_counter_run():
+    acq = RegistrationAcquirer("WWV_20000", SR)
+    audio, label, rtp, m = _minute(0, walk_s=0.0, snr_db=-40.0)
+    acq.offer_minute(audio, label, rtp, m, D, "ep-100", epoch_offset_s=100.2)
+    acq.adopt(Registration(
+        counter_epoch_id="ep-99", rtp_ref=rtp, utc_ref=T0, sample_rate=SR,
+        sigma_ms=1.2, channel="fused", verified=True, epoch_offset_s=99.9))
+    audio, label, rtp, m = _minute(1, walk_s=0.0, snr_db=-40.0)
+    assert acq.offer_minute(audio, label, rtp, m, D, "ep-5000",
+                            epoch_offset_s=5000.2) is None
+    assert acq.state == acq.STATE_BOOTSTRAP
+
+
 def test_corroborate_moves_the_plane_toward_truth_not_away():
     """C2: timing_error_ms = front_edge - expected (tick_edge_detector.py):
     a POSITIVE residual means the plane's labels ran LATE, so corroborate

@@ -1135,11 +1135,20 @@ class RegistrationAcquirer:
         derived plane -- otherwise an adopted echo of the fusion re-enters
         the next fusion as if it were independent corroborating evidence,
         understating sigma by sqrt(n_adopters+1) (T3 self-registration
-        review, C1, 2026-09-06)."""
-        self._reg = self._stamped(Registration(
-            **{**reg.__dict__, "channel": self.channel, "method": "adopted"}
-        ))
-        self._epoch = reg.counter_epoch_id
+        review, C1, 2026-09-06).
+
+        This channel also keeps its own name for the counter epoch.  Each
+        process rounds its own first pair to name it, so siblings on one
+        run can differ by a second; under the donor's name the next
+        ``offer_minute`` saw a new counter and dropped the plane, every
+        minute (SIGMA 2026-12-15, 180 resets an hour)."""
+        own = {"channel": self.channel, "method": "adopted"}
+        if self._epoch is not None:
+            own["counter_epoch_id"] = self._epoch
+            if not math.isnan(self._epoch_offset_s):
+                own["epoch_offset_s"] = self._epoch_offset_s
+        self._reg = self._stamped(Registration(**{**reg.__dict__, **own}))
+        self._epoch = self._reg.counter_epoch_id
         self._state = self.STATE_ACQUIRED
         self._buf.clear()
         self._bad_minutes = 0
