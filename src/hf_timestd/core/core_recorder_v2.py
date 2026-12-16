@@ -5338,15 +5338,19 @@ class CoreRecorderV2:
         milliseconds settle a ±250 ms question and nothing finer, so the
         T6 authority's own anchor supersedes this capture.
 
-        ⛔ T5 outranks T4.  While a T5 reading exists this refuses, so T4
-        never overrules a GPS-direct answer, including a T5 refusal.
+        ⛔ T5 names the second before T4 does.  Its second comes from GPS
+        itself, where T4's comes from the host clock, so while a T5 reading
+        exists this refuses, and T4 never overrules a GPS-direct answer,
+        including a T5 refusal.  This order concerns the whole second
+        alone.  Below the second T4 measures better, and there it outranks
+        T5 (``authority_manager.T_LEVELS_RANKED``).
         """
         from .offset_judge import _rtp_delta_signed
         from .t4_reference import t4_reference_refusal
         from .t5_rtp_pairing import T5RtpPairing
         probe = getattr(self, '_lb1421_probe', None)
         if probe is not None and probe.get_latest() is not None:
-            return None, {'refused': "T5 is live, and T5 outranks T4"}
+            return None, {'refused': "T5 is live, and T5 names the second first"}
         judge = getattr(self, '_offset_judge', None)
         read_host = getattr(judge, 'latest_host_clock_reading', None)
         if read_host is None:

@@ -417,8 +417,9 @@ def test_the_judge_ranks_t3_above_t4_only_when_the_gate_says_so(tmp_path):
     for _ in range(6):
         judge.tick()
     assert judge.offset_for(KEY, 0).tier == "T3"
-    # T5 and T6 keep their places.
-    assert judge._tier_rank("T5") < judge._tier_rank("T3")
+    # T4 stays above T5, and T6 above all three.
+    assert (judge._tier_rank("T6") < judge._tier_rank("T3")
+            < judge._tier_rank("T4") < judge._tier_rank("T5"))
     gate.set_outranks(False)
     for _ in range(6):
         judge.tick()

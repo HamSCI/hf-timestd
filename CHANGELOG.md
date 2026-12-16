@@ -4,6 +4,20 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Changed — T4 now ranks above T5 (2026-12-16)
+
+When T6 dropped, the station fell back to T5, which reads about 13 ms off
+(AC0G-B4, 83,713 snapshots), while T4 sat within 0.04 ms of T6.  The
+fallback now follows the measurements: T6, T4, T5, T3.
+
+- The offset judge, the authority manager and the T6 breach demotion all
+  use the new order.  A breach flag may now read `demote-t6-breach->t4:`.
+- Where T3's record beats T4's, T3 moves to just above T4.  The two used to
+  trade places, which would now drop T4 below T5.
+- At start-up T5 no longer vouches for T4 or T6 while T4 answers.  A badly
+  late T5 would otherwise have kept both out.
+- T5 still names the whole second before T4 does.
+
 ### Removed — hf-timestd's uploader config, which nothing read (2026-10-01)
 
 hf-timestd uploads nothing.  hs-uploader has been a station's single path to

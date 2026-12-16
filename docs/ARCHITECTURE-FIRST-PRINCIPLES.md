@@ -92,12 +92,14 @@ now *measures* that latency live as the label→host plane offset
 (LBE-1421 USB-NMEA, possibly USB-PPS on the same channel), is
 software-mediated.**  USB scheduling jitter floors the deliverable
 precision at µs-to-ms class regardless of how good the underlying
-GPS PPS is.  T5 is the natural fallback when T6 drops out, and it
+GPS PPS is.  T5 is the fallback when both T6 and T4 drop out, and it
 provides the per-second calendar context (year/month/day/hour/min/sec)
 for T6 even while T6 is active.
 
-**T4 sits below T5 because LAN transport adds further jitter** beyond
-USB.  A nearby stratum-1 NTP peer locked to a local GPSDO is still
+**T4 sits above T5, because measurement put it there.**  LAN transport
+adds jitter beyond USB's, but chrony averages it away, and nothing
+averages T5's transport delay.  On AC0G-B4 (2026-11-16 to 12-16) T4 sat
+within 0.04 ms of T6 and T5 about 13 ms from it.  A nearby stratum-1 NTP peer locked to a local GPSDO is still
 ms-class — good enough to keep host clocks honest, not good enough to
 drive sample-precise science.
 

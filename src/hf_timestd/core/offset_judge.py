@@ -1284,7 +1284,9 @@ class OffsetJudge:
     """
 
     # Tier preference, best first (P1 bench set + holdover).
-    TIER_ORDER = ("T6", "T5", "T4", "T3", "T2", "T1", "T0")
+    # T4 above T5 by measured accuracy: authority_manager.T_LEVELS_RANKED
+    # holds the figures, and the two orders must agree.
+    TIER_ORDER = ("T6", "T4", "T5", "T3", "T2", "T1", "T0")
 
     # Benches that witness but are never adopted while T3 lacks admission
     # (review of T3 steps 2-5, finding C1, 2026-10-22; final review I-1,
@@ -2216,13 +2218,16 @@ class OffsetJudge:
     def _tier_rank(self, tier: Optional[str]) -> int:
         """TIER_ORDER index (lower = better); unknown tiers rank last.
 
-        Michael's ruling 2 (2026-12-15): T3 and T4 trade places while the
-        admission gate says T3's measured record beats T4's this hour
-        (``T3AdmissionGate.outranks_t4``).  T6 and T5 keep theirs.  The
-        upgrade gates (cross-bench, precision) still apply to the change."""
+        Michael's ruling 2 (2026-12-15): T3 moves to just above T4 while
+        the admission gate says T3's measured record beats T4's this hour
+        (``T3AdmissionGate.outranks_t4``).  T4 keeps its place above T5.
+        The upgrade gates (cross-bench, precision) still apply to the
+        change."""
         order = self.TIER_ORDER
-        if tier in ("T3", "T4") and self._t3_outranks_t4_now():
-            tier = "T4" if tier == "T3" else "T3"
+        if self._t3_outranks_t4_now():
+            rest = [t for t in order if t != "T3"]
+            rest.insert(rest.index("T4"), "T3")
+            order = tuple(rest)
         return order.index(tier) if tier in order else len(order)
 
     def _t3_outranks_t4_now(self) -> bool:
@@ -2451,7 +2456,14 @@ class OffsetJudge:
         The lowest-tier reading is vacuously trusted; each higher tier
         is trusted only if it passes the gate against the reading
         trusted so far.  A single reading passes vacuously.
+
+        T5 takes no part while T4 answers.  T5 reads late by however long
+        the host took to receive the data, so a badly late T5 at the foot
+        of the chain would refuse T4 and T6 alike.  Its gap still shows in
+        the shadow residuals.
         """
+        if any(r.tier == "T4" for r in by_rank):
+            by_rank = [r for r in by_rank if r.tier != "T5"]
         chain = list(reversed(by_rank))     # lowest tier first
         trusted = chain[0]
         for cand in chain[1:]:

@@ -421,8 +421,8 @@ class TestLbeT5Bench:
         assert bench.poll() is None
 
 
-class TestCascadeT6T5T4:
-    def test_prefers_t6_then_t5_then_t4_with_hysteresis(self, tmp_path):
+class TestCascadeT6T4T5:
+    def test_prefers_t6_then_t4_then_t5_with_hysteresis(self, tmp_path):
         clock = FakeClock()
         t6 = FakeBench(clock, tier="T6", sigma_ns=25e6)
         t5 = FakeBench(clock, tier="T5", sigma_ns=25e6)
@@ -445,21 +445,21 @@ class TestCascadeT6T5T4:
         judge.tick()
         assert judge.offset_for(KEY, 0).tier == "T6"
 
-        t6.available = False          # T6 dies -> immediate degrade to T5
-        clock.advance(10.0)
-        judge.tick()
-        assert judge.offset_for(KEY, 0).tier == "T5"
-
-        t5.available = False          # T5 dies too -> T4 immediately
+        t6.available = False          # T6 dies -> immediate degrade to T4
         clock.advance(10.0)
         judge.tick()
         assert judge.offset_for(KEY, 0).tier == "T4"
+
+        t4.available = False          # T4 dies too -> T5 immediately
+        clock.advance(10.0)
+        judge.tick()
+        assert judge.offset_for(KEY, 0).tier == "T5"
 
         t6.available = True           # T6 back -> 3 consecutive polls
         for _ in range(2):
             clock.advance(10.0)
             judge.tick()
-            assert judge.offset_for(KEY, 0).tier == "T4"
+            assert judge.offset_for(KEY, 0).tier == "T5"
         clock.advance(10.0)
         judge.tick()
         assert judge.offset_for(KEY, 0).tier == "T6"
