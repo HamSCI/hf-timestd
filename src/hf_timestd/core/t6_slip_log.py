@@ -32,7 +32,9 @@ def describe_slip(ev: dict) -> str:
     if kind == 'disturbance':
         return (f"T6 pilot disturbed at rtp {rtp} for {ev['seconds']:.1f} s; its "
                 f"phase came back ({ev['step_deg']:+.1f} deg), so no ADC sample "
-                f"was lost. Suspect the TS-1 or interference.")
+                f"was lost. Suspect the TS-1 or interference."
+                + (" This WITHDRAWS the sample slip just reported."
+                   if ev.get('withdrawn') else ""))
     if kind == 'unresolved':
         return (f"T6 SAMPLE SLIP unresolved at rtp {rtp}: the pilot phase was "
                 f"disturbed and did not settle into one step (several slips, or "

@@ -58,6 +58,7 @@ SETTLE = 50                 # blocks after a step before it is believed (250 ms)
 CALM = 200                  # blocks of calm that end a disturbance (1 s)
 HISTORY = 500               # blocks kept, to look back past a trouble's start
 CALM_LIMIT_S = 6.0          # a disturbance longer than this is given up on
+SAME_TROUBLE_S = 10.0       # steps this close together are judged as one
 MAX_HOLE_S = 0.2            # blocks missing inside a comparison, at most
 MIN_THRESHOLD_DEG = 6.0
 MAX_THRESHOLD_DEG = 9.0     # half of the smallest real step, 18 degrees
@@ -88,6 +89,8 @@ class SampleSlipDetector:
     ``"count"`` once its size is settled (or given up as ambiguous),
     ``"edge_slip"`` for a whole-period slip that only the edge shows.
     ``"unresolved"`` is a phase disturbance that did not settle into one step.
+    ``"disturbance"`` is one that came back; ``withdrawn`` is how many slips
+    already reported it takes back.
     """
 
     def __init__(self, sample_rate: int, pilot_hz: float, adc_hz: float) -> None:
@@ -372,15 +375,54 @@ class SampleSlipDetector:
         if not (coherent(before) and coherent(after) and self._phase_only(step)
                 and self._calm(at + 1 + WIN, at + 1 + SETTLE - WIN)):
             # Look back two seconds: trouble begins below the alarm level.
-            a = max(hit - HISTORY, int(np.searchsorted(self._zr, self._fresh_rtp)))
-            b = max(min(a + HISTORY // 5, hit - 1), a + 1)
-            self._upset = {'rtp': rtp, 'before': z[a:b].sum(),
-                           'before_rtp': float(self._zr[a:b].mean())}
+            self._upset = {'rtp': rtp, 'ref': self._reference(hit)}
             self._tested = at + WIN
             return
+        ref = self._reference(hit)
         self._tested = at + SETTLE
         self._fresh_rtp = int(self._zr[at + 1])
-        self._slip(rtp, rtp, step, events)
+        if self._open_trouble(rtp) is not None:
+            self._judge(rtp, rtp, slice(at + 1, at + 1 + WIN), None, events)
+        else:
+            self._slip(rtp, rtp, step, ref, events)
+
+    def _reference(self, hit: int):
+        """Phase from up to two seconds before block ``hit``, and its time."""
+        a = max(hit - HISTORY, int(np.searchsorted(self._zr, self._fresh_rtp)))
+        b = max(min(a + HISTORY // 5, hit - 1), a + 1)
+        return self._z[a:b].sum(), float(self._zr[a:b].mean())
+
+    def _open_trouble(self, rtp: int) -> Optional[dict]:
+        """The slip being counted, if it began only moments before ``rtp``."""
+        c = self._counting
+        if c is not None and c['ref'] is not None \
+                and rtp - c['rtp'] < SAME_TROUBLE_S * self.sr:
+            return c
+        return None
+
+    def _judge(self, rtp: int, calm_rtp: int, after: slice, ref, events) -> None:
+        """Lost samples, or a phase that came back?
+
+        A polarity flip in a disturbance looks just like a 10-sample slip
+        until it flips back.  So a step soon after a slip is measured from
+        before BOTH, and if the phase is back there the slip is withdrawn."""
+        c = self._open_trouble(rtp)
+        was, was_rtp = ref if c is None else c['ref']
+        gap = float(self._zr[after].mean()) - was_rtp
+        step = float(_wrap(np.degrees(np.angle(self._z[after].sum() * np.conj(was)))
+                           - self._bias * gap / (WIN * self.block)))
+        if abs(step) >= self.threshold_deg:
+            self._slip(rtp, calm_rtp, step, (was, was_rtp), events)
+            return
+        withdrawn = 0
+        if c is not None:
+            rtp, withdrawn = c['rtp'], c['steps']
+            self.slips -= withdrawn
+            self._counting = None
+        self.disturbances += 1
+        events.append(self._event(
+            'disturbance', rtp, step_deg=round(step, 1),
+            seconds=round((calm_rtp - rtp) / self.sr, 2), withdrawn=withdrawn))
 
     def _calm(self, first: int, last: int) -> bool:
         d = self._compare(first, last)
@@ -393,39 +435,34 @@ class SampleSlipDetector:
         last = self._z.size - WIN
         first = last - CALM
         if first >= self._tested and self._calm(first, last):
-            v = self._z[first:]
-            gap = float(self._zr[first:].mean()) - u['before_rtp']
-            step = float(_wrap(np.degrees(np.angle(v.sum() * np.conj(u['before'])))
-                               - self._bias * gap / (WIN * self.block)))
             calm_rtp = int(self._zr[first])
             self._upset = self._pending_step = None
             self._tested = last
             self._fresh_rtp = calm_rtp
-            if abs(step) < self.threshold_deg:
-                self.disturbances += 1
-                events.append(self._event(
-                    'disturbance', u['rtp'], step_deg=round(step, 1),
-                    seconds=round((calm_rtp - u['rtp']) / self.sr, 2)))
-            else:
-                self._slip(u['rtp'], calm_rtp, step, events)
+            self._judge(u['rtp'], calm_rtp, slice(first, None), u['ref'], events)
         elif self._rtp - u['rtp'] > CALM_LIMIT_S * self.sr:
             self._upset = self._pending_step = None
             self._tested = max(WIN, last)
             self._fresh_rtp = int(self._zr[-1])
             self.unresolved += 1
+            c = self._open_trouble(u['rtp'])
+            if c is not None:       # its step can no longer be trusted
+                self._finish(events, c, [], None, None, 'ambiguous')
             events.append(self._event('unresolved', u['rtp']))
 
-    def _slip(self, rtp: int, last_rtp: int, step: float, events) -> None:
-        self.slips += 1
-        merged = self._counting
-        if merged is not None:      # a second slip before the first was counted
-            step = float(_wrap(step + merged['step_deg']))
-            rtp_first = merged['rtp']
-        else:
-            rtp_first = rtp
+    def _slip(self, rtp: int, last_rtp: int, step: float, ref, events) -> None:
+        merged, rtp_first, steps = self._counting, rtp, 1
+        if merged is not None:
+            rtp_first, steps = merged['rtp'], merged['steps']
+            if self._open_trouble(rtp) is None:
+                # A second slip before the first was counted: they add up.
+                step, steps, ref = float(_wrap(step + merged['step_deg'])), steps + 1, None
+        # In the same trouble ``step`` is from before both, and replaces the first.
+        if merged is None or ref is None:
+            self.slips += 1
         events.append(self._event(
             'slip', rtp, step_deg=round(step, 1), candidates=self._phase_only(step)))
-        self._start_count(rtp_first, last_rtp, step)
+        self._start_count(rtp_first, last_rtp, step, ref=ref, steps=steps)
 
     def _phase_only(self, step: float) -> List[int]:
         """Counts within one period whose phase fits; negative is extra samples."""
@@ -523,11 +560,11 @@ class SampleSlipDetector:
         return t[a:a + 2 * EDGE_HALF]
 
     def _start_count(self, first: int, last: int, step: float,
-                     edge_only: bool = False) -> None:
+                     edge_only: bool = False, ref=None, steps: int = 1) -> None:
         guard = self.sr // 10
         self._counting = {
             'rtp': first, 'after_rtp': last + guard, 'step_deg': step,
-            'edge_only': edge_only, 'looks': 0,
+            'edge_only': edge_only, 'looks': 0, 'ref': ref, 'steps': steps,
             'tol': self.threshold_deg if edge_only else self._phase_tol(),
             'before': [e for e in self._edges if e[0] < first - guard]}
 
