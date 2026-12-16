@@ -32,13 +32,21 @@ and later the PSWS uploads all say the same thing the same way.  Nothing is remo
 | T-level | `time_source` | `clock_state` | `time_method` | Type B floor in u_c |
 |---|---|---|---|---|
 | T6 | GNSS | locked | `hamsci:injected-pulse-calibration` | per station, below |
-| T5 | GNSS | locked | `hamsci:host-pps` | 0.5 ms (USB delivery) |
-| T4 | GNSS (the LAN server's source) | locked | `hamsci:ptp-lan` where PTP is present, else `hamsci:ntp-lan-stratum1` | 1 ms |
+| T5 | GNSS | locked | `hamsci:host-pps` | 20 ms: 0.5 ms (USB delivery) and the uncorrected processing delay, below |
+| T4 | GNSS (the LAN server's source) | locked | `hamsci:ptp-lan` where PTP is present, else `hamsci:ntp-lan-stratum1` | 20 ms: 1 ms and the uncorrected processing delay, below |
 | T3 | TERRESTRIAL_RADIO | locked | `hamsci:broadcast-time-signal` | 1 ms |
 | T2 | NTP | locked | `hamsci:ntp-internet` | 25 ms |
 | T1 | the source it coasts on | holdover | the method it coasts on | grows: floor + drift × time since last good |
 | none at A0, coasting (2026-12-14) | the source of the last good tier | holdover | `hamsci:internal-oscillator-coast` | grows: U_last + k × rate × time since last good |
 | T0 | INTERNAL_OSCILLATOR | free-run | `hamsci:none` | null (no uncertainty claimed) |
+
+**The processing delay (2026-12-16).**  radiod stamps each block after it has processed the block, so its labels
+run late.  T6 measures that delay and corrects it.  T3 reads its offset from the broadcasts in the samples, so it
+does not carry the delay.  T5 and T4 correct nothing: until this date they claimed a U of 1 ms and 2 ms over
+labels that ran 11 to 21 ms late (station medians).  Their floor now adds 20 ms in quadrature, the rms of the
+delay over six stations (12-02 to 12-16; station rms 11.5 to 33.3 ms), and U comes to 40 ms.  U at T2, 50 ms,
+already exceeds that.  The delay follows the machine and its load, so no one constant corrects it.  The next step
+lets a station apply its own last T6-measured delay when it leaves T6, which would narrow U again.
 
 | A-level | `frequency_source` |
 |---|---|

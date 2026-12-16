@@ -156,8 +156,10 @@ def test_a_plane_scale_sigma_is_not_a_chain_calibration(tmp_path):
 
 
 def test_a_trust_tier_counts_its_floor_once(tmp_path):
+    # T4: 1 ms for the method and 20 ms for the processing delay it does not
+    # correct.  Counting the floor twice would give about 56.6 ms.
     _mgr(tmp_path, [FakeProbe(_trust("T4"))]).tick()
-    assert _read(tmp_path)["time_uncertainty_ns"] == 2_000_000
+    assert _read(tmp_path)["time_uncertainty_ns"] == round(2 * (1e6**2 + 20e6**2) ** 0.5)
     _mgr(tmp_path, [FakeProbe(_trust("T2"))]).tick()
     assert _read(tmp_path)["time_uncertainty_ns"] == 50_000_000
 
@@ -168,7 +170,8 @@ def test_an_anchor_grounded_tier_counts_its_measured_sigma(tmp_path):
     _mgr(tmp_path, [FakeProbe(grounded)]).tick()
     d = _read(tmp_path)
     assert d["sigma_ns"] == 10_000
-    assert d["time_uncertainty_ns"] == round(2 * (10_000**2 + 500_000**2) ** 0.5)
+    assert d["time_uncertainty_ns"] == round(
+        2 * (10_000**2 + 500_000**2 + 20_000_000**2) ** 0.5)
 
 
 def test_a_hamsci_dsp_without_standard_timing_costs_the_fields_not_the_file(tmp_path, monkeypatch):
