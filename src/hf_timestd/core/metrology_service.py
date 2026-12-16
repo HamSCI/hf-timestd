@@ -1182,7 +1182,10 @@ class MetrologyService:
             fused is not None
             and self.channel_name not in kept
             and (own is None or not own.verified)
-            and self._donors_refused(fused, kept, int(start_rtp))
+            and (self._donors_refused(fused, kept, int(start_rtp))
+                 # ... nor the plane this channel's marker or time code
+                 # refused: a sibling may have neither to check it with.
+                 or self.acquirer.refuses(fused, int(start_rtp)))
         )
         self._note_fusion_drops(own, fusion_inputs, fused, kept, waiting,
                                 int(start_rtp), at_map)
@@ -1526,8 +1529,9 @@ class MetrologyService:
                                            at_map=at_map, domain=self.channel_name)
             # Fix round 2: a plane this channel's ticks condemned names
             # no hypothesis either.
-            if sib_plane is not None and not self._donors_refused(
-                    sib_plane, [], int(start_rtp)):
+            if (sib_plane is not None
+                    and not self._donors_refused(sib_plane, [], int(start_rtp))
+                    and not self.acquirer.refuses(sib_plane, int(start_rtp))):
                 own = self.acquirer.resolve_ambiguity(sib_plane, int(start_rtp), label_s0,
                                                       epoch_offset_s=epoch_offset_s)
                 resolved_via_sibling_this_minute = own is not None
@@ -1594,8 +1598,12 @@ class MetrologyService:
             # task 16b: the measurement just gave the plane up.  Stand
             # every surface down in this minute's publish rather than
             # label from an abandoned plane.
-            self._publish_registration(None, [], label_s0, None, epoch,
-                                       extra_extra=t6_extra)
+            by = self.acquirer.refused_by
+            self._publish_registration(
+                None, [], label_s0, None, epoch, extra_extra=t6_extra,
+                standalone_reason=(
+                    None if by is None
+                    else "plane_refused_by_" + by.replace(" ", "_")))
             return fallback
         if own is not None:
             # Re-fuse on the plane as the measurement left it.  A
@@ -1764,7 +1772,9 @@ class MetrologyService:
         ``conflicts`` alongside so the summary can name the channels
         involved (final review, I6), or on the T6 path the own plane's
         WITNESS / CANDIDATE beside the fused plane's.  ``standalone_reason`` says why T3 cannot run this
-        minute (Task 10: ``"raw_pair_unavailable"``); None when it runs.
+        minute (Task 10: ``"raw_pair_unavailable"``;
+        ``"plane_refused_by_minute_marker"`` or ``"..._time_code"`` while
+        the acquirer stays off a refused plane); None when it runs.
         ``label_s0`` is the raw pair's label, None without one."""
         # NOTE: this "current" registration is the ACQUIRER's own state as of
         # right now (post adopt/acquire this minute) -- a distinct quantity

@@ -4,6 +4,31 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added — T3 refuses a plane built on a wrong host clock (2026-12-16)
+
+After a radiod restart the host clock names T3's whole second.  The minute
+marker could repair an error of one second.  Beyond that nothing looked: a
+replay with the clock 2 s to 1 h wrong ended "verified" every time.
+
+- **The marker, anywhere in the minute.**  When the 800 ms marker does not
+  stand where the plane puts it, T3 searches the whole minute.  A marker
+  found elsewhere on two consecutive minutes, standing on the station's own
+  ticks, refuses the plane, and the log says by how many seconds.
+- **The time code.**  WWV and WWVH send the minute, hour and day on a 100 Hz
+  tone.  Three readings that name the same wrong minute, with no right one
+  between them, refuse the plane.  No readable code means no verdict.
+- A refusal only exposes.  T3 never moves the plane; it stays off it until
+  the label moves or the witness that refused it agrees with it, and it does
+  not adopt the same plane from another channel.  `registration.json` says
+  `plane_refused_by_minute_marker` or `plane_refused_by_time_code` in
+  `standalone_reason`.
+- The marker now confirms a one-second error a minute sooner.
+- Checked on recordings: the true plane stood through 60 consecutive minutes
+  of 5 MHz at WB6CXC, and the same hour labelled 10 s and 60 s late was
+  refused both times.
+- Not covered: a channel that hears neither marker nor code still follows
+  the host clock, and a whole day off shows only when the day bits read.
+
 ### Changed — T4 now ranks above T5 (2026-12-16)
 
 When T6 dropped, the station fell back to T5, which reads about 13 ms off
