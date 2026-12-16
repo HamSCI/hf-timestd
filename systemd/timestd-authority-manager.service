@@ -47,8 +47,13 @@ Restart=always
 RestartSec=5
 RestartPreventExitStatus=78
 
-MemoryMax=300M
-MemoryHigh=200M
+# It runs at about 90 MB.  The first start with no t3_error_record.json reads
+# the shadow record's 14 days into memory at once, about 250 MB.  At the old
+# MemoryHigh=200M the kernel throttled that start until TimeoutStartSec
+# killed it, before it saved the file, so every start failed the same way and
+# authority.json went stale (KJ6MKI, 2026-12-16).
+MemoryMax=700M
+MemoryHigh=500M
 MemorySwapMax=0
 
 # Unified journal sink — see docs/DEBUGGING.md §2 for access patterns.
