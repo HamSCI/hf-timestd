@@ -18,7 +18,10 @@ no timestamp and changes no timing decision.
 Tried live on AI6VN-1 (2026-12-16) with samples dropped on purpose in radiod.
 Its pilot also wobbles and flips for about a second now and then and comes back
 to the same phase.  That loses nothing, so it is logged as a `disturbance`, and
-a slip is judged only once the pilot is calm again.
+a slip is judged only once the pilot is calm again.  A clean half-turn in the
+middle of one looks like a 10-sample slip until it turns back, so a slip found
+within 10 s of another is measured from before both, and is withdrawn when the
+phase is back where it was.
 
 ### Fixed — a disk too small for two days of raw no longer fills (2026-12-17)
 

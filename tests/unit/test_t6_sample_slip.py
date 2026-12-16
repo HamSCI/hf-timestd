@@ -140,6 +140,31 @@ def test_slip_in_or_after_a_burst_is_still_counted(at, lost):
     assert ev[-1]['verdict'] == 'exact' and d.samples_lost == lost
 
 
+def polarity_burst(x, at, dwell=0.9, last=0.35):
+    """AI6VN-1, 2026-12-16 05:49:16Z: the pilot turns over cleanly, stays so
+    long enough to pass for a 10-sample slip, wobbles and turns back."""
+    x = x.copy()
+    a, b, c = (int(t * SR) for t in (at, at + dwell, at + dwell + last))
+    x[a:b] *= -1
+    x[b:c] *= np.exp(1j * np.radians(40 * np.sign(np.sin(2 * np.pi * 9 * np.arange(c - b) / SR))))
+    return x.astype(np.complex64)
+
+
+@pytest.mark.parametrize('dwell', [0.5, 0.9, 1.6, 3.0])
+def test_polarity_flip_that_turns_back_is_withdrawn(dwell):
+    d = detector()
+    ev = feed(d, polarity_burst(pilot(120), 60.4, dwell))
+    assert kinds(ev)[-1] == 'disturbance' and 'count' not in kinds(ev)
+    assert d.slips == d.samples_lost == d.unresolved == 0
+
+
+@pytest.mark.parametrize('at', [60.7, 61.45, 62.5])
+def test_single_sample_lost_in_a_polarity_burst_is_counted(at):
+    d = detector()
+    ev = feed(d, polarity_burst(pilot(200, slips=[(at, 1)]), 60.4))
+    assert (ev[-1]['kind'], ev[-1]['samples_lost'], d.slips) == ('count', 1, 1)
+
+
 def test_pilot_that_stays_disturbed_is_unresolved():
     x = pilot(60)
     t = np.arange(8 * SR) / SR

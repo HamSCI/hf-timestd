@@ -4147,7 +4147,8 @@ class CoreRecorderV2:
                     logger.warning("T6 SAMPLE SLIP: NOT WATCHING (%s)", why)
         for ev in events:
             quiet = ev['kind'] == 'disturbance'     # nothing was lost
-            (logger.info if quiet else logger.critical)(describe_slip(ev))
+            (logger.warning if ev.get('withdrawn') else
+             logger.info if quiet else logger.critical)(describe_slip(ev))
             record_slip(ev)
             if ev['kind'] != 'count' and not quiet:
                 self._t6_capture_anomaly(f"sample-{ev['kind']}")
