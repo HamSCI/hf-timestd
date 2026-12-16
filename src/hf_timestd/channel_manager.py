@@ -8,7 +8,7 @@ import logging
 import time
 import subprocess
 from typing import List, Dict, Optional
-from ka9q import discover_channels, ChannelInfo, RadiodControl, Encoding
+from ka9q import discover_channels, ChannelInfo, RadiodControl, Encoding, parse_encoding
 
 logger = logging.getLogger(__name__)
 
@@ -425,7 +425,7 @@ class ChannelManager:
             frequency_hz: Frequency in Hz
             preset: Preset/mode
             sample_rate: Sample rate in Hz
-            encoding: "float" or "int16"
+            encoding: a name radiod knows, e.g. "f32"
             
         Returns:
             SSRC if successful, None otherwise
@@ -459,7 +459,7 @@ class ChannelManager:
 
         Args:
             ssrc: Channel SSRC
-            encoding: Encoding name, any spelling _encoding_to_int accepts
+            encoding: Encoding name, any spelling ka9q.parse_encoding takes
         """
         value = self._encoding_to_int(encoding)
         try:
@@ -468,35 +468,13 @@ class ChannelManager:
         except Exception as e:
             logger.warning(f"Could not set encoding {encoding} for SSRC {ssrc}: {e}")
 
-    # Spellings accepted by ka9q-radio's own parse_encoding() (src/rtp.c), so
-    # config files can use radiod's names directly.
-    _ENCODING_ALIASES = {
-        'float': Encoding.F32LE, 'f32': Encoding.F32LE, 'f32le': Encoding.F32LE,
-        'f32be': Encoding.F32BE,
-        'int16': Encoding.S16LE, 's16le': Encoding.S16LE,
-        'int': Encoding.S16BE, 's16': Encoding.S16BE, 's16be': Encoding.S16BE,
-        'opus': Encoding.OPUS, 'opus-voip': Encoding.OPUS_VOIP,
-    }
-
-    @classmethod
-    def _encoding_to_int(cls, encoding: str) -> int:
-        """
-        Convert an encoding name to its ka9q-radio integer value.
-
-        Matching is case-insensitive.  The config files spell this "F32" while
-        this used to compare against the literal 'float', so a requested F32
-        channel silently kept radiod's S16 preset default.
-
-        Args:
-            encoding: any spelling parse_encoding() takes, e.g. "F32", "s16le"
-
-        Returns:
-            Integer encoding value for radiod
-        """
+    @staticmethod
+    def _encoding_to_int(encoding) -> int:
+        """The config's encoding as a ka9q number; F32 when the name is unknown."""
         try:
-            return cls._ENCODING_ALIASES[str(encoding).strip().lower()]
-        except KeyError:
-            logger.warning(f"Unknown encoding {encoding!r}, defaulting to F32LE")
+            return parse_encoding(encoding)
+        except ValueError as e:
+            logger.warning("%s; asking for f32", e)
             return Encoding.F32LE
 
     def close(self):

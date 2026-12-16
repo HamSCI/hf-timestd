@@ -51,7 +51,7 @@ except ImportError:
     logger = logging.getLogger(__name__)
     logger.warning("systemd-python not available, watchdog disabled")
 
-from ka9q import discover_channels, RadiodControl, ChannelInfo, StreamQuality, Encoding
+from ka9q import discover_channels, RadiodControl, ChannelInfo, StreamQuality, Encoding, parse_encoding
 
 from .stream_recorder_v2 import StreamRecorderV2, StreamRecorderConfig
 from .batch_rtp import resolve_batch_rtp  # noqa: F401  (re-exported; tests import it here)
@@ -1530,20 +1530,13 @@ class CoreRecorderV2:
 
     @staticmethod
     def _resolve_encoding(encoding_val) -> int:
-        """Map encoding string or value to Encoding constant."""
-        if isinstance(encoding_val, str):
-            return {
-                'S16BE': Encoding.S16BE,
-                'S16LE': Encoding.S16LE,
-                'F32': Encoding.F32,
-                'F32LE': Encoding.F32LE,
-                'F32BE': Encoding.F32BE,
-                'F16': Encoding.F16,
-                'F16LE': Encoding.F16LE,
-                'F16BE': Encoding.F16BE,
-                'OPUS': Encoding.OPUS,
-            }.get(encoding_val.upper(), Encoding.NO_ENCODING)
-        return encoding_val
+        """The config's encoding as a ka9q number; F32 when the name is
+        unknown.  "No encoding" would leave radiod on its S16 preset."""
+        try:
+            return parse_encoding(encoding_val)
+        except ValueError as e:
+            logger.warning("%s; asking for f32", e)
+            return Encoding.F32LE
 
     def _warn_agc_policy_once(self) -> None:
         """Warn once if config sets agc or a non-zero gain.
