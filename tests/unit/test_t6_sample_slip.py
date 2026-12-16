@@ -105,11 +105,46 @@ def test_phase_hit_without_an_edge_shift_is_not_called_a_loss():
     assert ev[1]['verdict'] == 'unmatched' and ev[1]['samples_lost'] is None
 
 
-def test_momentary_glitch_is_unresolved_not_a_slip():
+def test_momentary_glitch_is_a_disturbance_not_a_slip():
     x = pilot(60)
     x[40 * SR:int(40.06 * SR)] *= np.exp(1j * 1.5)
     ev = feed(detector(), x)
-    assert kinds(ev) == ['unresolved']
+    assert kinds(ev) == ['disturbance']
+
+
+def ai6vn_burst(x, at):
+    """AI6VN-1, 2026-12-16 03:18:44Z: 0.6 s of growing wobble at 50 Hz, a quiet
+    patch inside it, then rapid polarity flips; the phase comes back."""
+    x = x.copy()
+    t = np.arange(SR) / SR
+    wobble = 13.0 * np.minimum(1, t / 0.1) * (1 - (t * 50) % 1)
+    wobble[(t > 0.32) & (t < 0.5) | (t > 0.6)] = 0
+    flips = np.where((t > 0.64) & (t < 0.95) & ((t * 60) % 1 < 0.5), -1, 1)
+    x[int(at * SR):int(at * SR) + SR] *= flips * np.exp(1j * np.radians(wobble))
+    return x.astype(np.complex64)
+
+
+def test_pilot_burst_that_comes_back_is_not_a_slip():
+    d = detector()
+    ev = feed(d, ai6vn_burst(pilot(80), 40.4))
+    assert kinds(ev) == ['disturbance'] and d.watching
+    assert d.slips == d.unresolved == d.samples_lost == 0
+    assert 'no ADC sample' in t6_slip_log.describe_slip(ev[0])
+
+
+@pytest.mark.parametrize('at, lost', [(40.7, 1), (41.2, 7), (44.0, 2)])
+def test_slip_in_or_after_a_burst_is_still_counted(at, lost):
+    d = detector()
+    ev = feed(d, ai6vn_burst(pilot(200, slips=[(at, lost)]), 40.4))
+    assert kinds(ev)[-2:] == ['slip', 'count']
+    assert ev[-1]['verdict'] == 'exact' and d.samples_lost == lost
+
+
+def test_pilot_that_stays_disturbed_is_unresolved():
+    x = pilot(60)
+    t = np.arange(8 * SR) / SR
+    x[40 * SR:48 * SR] *= np.exp(1j * np.radians(60) * np.sin(2 * np.pi * 3 * t))
+    assert 'unresolved' in kinds(feed(detector(), x.astype(np.complex64)))
 
 
 def test_block_zero_filled_by_radiod_is_not_a_slip():
