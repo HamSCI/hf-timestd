@@ -566,3 +566,29 @@ def test_buffer_is_released_when_a_sibling_resolves_the_ambiguity():
     )
     assert acq.resolve_ambiguity(sib, 1_000_000, label.sample0_utc) is not None
     assert acq._buf == []
+
+
+def test_a_counter_wrap_inside_the_buffer_keeps_every_minute():
+    """The 32-bit counter wraps every 49.7 h at 24 kHz.  A plain subtraction
+    then read the newer minutes as older than the first and cut them away, so
+    a weak channel could not acquire until the old minute left the buffer."""
+    acq = RegistrationAcquirer("SHARED_10000", SR)
+    reg = None
+    for k in range(3):
+        audio, label, _, m = _minute(k, walk_s=-0.300, snr_db=-16.0)
+        rtp = (2**32 - 30 * SR + k * 60 * SR) % 2**32
+        reg = acq.offer_minute(audio, label, rtp, m, D, "ep-1")
+    assert reg is not None
+    assert reg.sample0_utc_for(rtp) == pytest.approx(T0 + 120, abs=0.003)
+
+
+def test_a_minute_from_before_a_gap_leaves_the_buffer():
+    """A join across a gap pads it with zeros: 115 MB for these ten minutes,
+    and the fold reads only the old end, never the good minute."""
+    acq = RegistrationAcquirer("SHARED_10000", SR)
+    audio, label, rtp, m = _minute(0, walk_s=0.250, stations={})
+    assert acq.offer_minute(audio, label, rtp, m, D, "ep-1") is None
+    audio, label, rtp, m = _minute(10, walk_s=0.250, snr_db=20.0)
+    reg = acq.offer_minute(audio, label, rtp, m, D, "ep-1")
+    assert reg is not None
+    assert reg.sample0_utc_for(rtp) == pytest.approx(T0 + 600, abs=0.002)

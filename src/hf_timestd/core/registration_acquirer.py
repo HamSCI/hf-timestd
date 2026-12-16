@@ -1445,7 +1445,13 @@ class RegistrationAcquirer:
                 int(minute_utc),
             )
         )
-        self._buf = self._buf[-3:]
+        # A minute from before a gap leaves: the join would pad the whole gap
+        # with zeros, and the fold reads only the oldest 180 s.
+        self._buf = [
+            b
+            for b in self._buf[-3:]
+            if 0 <= _rtp_signed_delta(start_rtp, b[2]) < 180 * self.sample_rate
+        ]
         return self._try_acquire(expected_delays_s)
 
     def _epoch_stepped(self, epoch_offset_s: float) -> bool:
@@ -1465,7 +1471,7 @@ class RegistrationAcquirer:
         pieces = []
         for audio, s_lbl, rtp, _ in self._buf:
             # gap/overlap between consecutive buffers, in samples, from RTP
-            want = rtp - rtp0
+            want = _rtp_signed_delta(rtp, rtp0)
             have = sum(len(p) for p in pieces)
             if want > have:
                 pieces.append(np.zeros(want - have))
