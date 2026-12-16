@@ -26,8 +26,8 @@ modulo 180 degrees, so it cannot see a 10-sample slip (179.6 degrees), and
 its 1 Hz bandwidth smears the others.  Here the known once-per-second flip
 is removed instead, which keeps the phase modulo 360.
 
-The pilot can also be disturbed and come back: one TS-1 was seen to wobble and
-flip for a second every minute or so.  Lost samples never come back, so
+The pilot can also be disturbed and come back: seen when radiod's
+fft thread fell behind and its input was overwritten before it was read.  Lost samples never come back, so
 nothing is decided until the pilot is calm again, and a phase that returned is
 a ``disturbance``, not a slip.
 
