@@ -69,8 +69,8 @@ the T6-vs-T4 shadow residual, and T4 is measured through the transport.
 ## 2 · The physics already settles it
 
 The TS-1 flips its carrier on the GPS second: ±~100 ns of GPS plus the
-modulator delay, which Paul Elliott (WB6CXC), who designed the TS-1, puts
-under 200 ns in standard injector mode (2026-08-30).  ⛔ Earlier revisions of
+TS-1's own delay, which Paul Elliott (WB6CXC), who designed it, measured at
+78 ns, ±5 ns, on several units (2026-12-13).  ⛔ Earlier revisions of
 this file cited him for ~10 µs.  He never gave that figure — it came from a
 comment in our own configuration template — and the correction leaves the
 argument below stronger, since ε shrinks by a further factor of fifty against
@@ -89,7 +89,8 @@ the second — so the content-true assertion for the edge-sample is
 
     anchor_utc(edge) = named_second + ε,     ε ≲ 1 µs (analog + modulator)
 
-i.e. `delay_budget_ns ≈ 10 000` and `filter_group_delay_ns = 0` — **which is
+i.e. `delay_budget_ns = 78` (the TS-1, measured by its designer,
+2026-12-13) and `filter_group_delay_ns = 0` — **which is
 the shipped default**.  The ±1 ms `DELAY_BUDGET_BOUND_NS` guard and the
 original §5 "analog path is µs to sub-ms" statement were right all along;
 issue #12 resolves in their favor, not the 250 ms guard's.

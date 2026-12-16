@@ -4,6 +4,15 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Changed — T6 labels assume the TS-1's measured delay, 78 ns (2026-12-16)
+
+- `delay_budget_ns` defaults to 78 ns, down from 200.  Paul Elliott (WB6CXC),
+  who designed the TS-1, measured it on several units: 78 ns, ±5 ns.  T6
+  labels move 122 ns earlier at a station that sets no value of its own.
+- U does not change.  The antenna run ahead of the TS-1 stays unsubtracted.
+- `timing_chain.json` now states the delay the labels carry.  It read
+  "correction 0" while every label carried 200 ns.
+
 ### Added — T3 refuses a plane built on a wrong host clock (2026-12-16)
 
 After a radiod restart the host clock names T3's whole second.  The minute

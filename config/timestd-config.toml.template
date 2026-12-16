@@ -576,10 +576,12 @@ description = "BPSK_PPS"
 # --- T6 anchor inversion (docs/design/T6_ANCHOR_INVERSION_DESIGN.md) ---
 # fine_stage_enabled = true        # coherent zero-crossing fine stage + T6 anchor authority
 # fine_fold_seconds = 30           # coherent fold length K (seconds)
-# delay_budget_ns = 200            # TS-1 modulator path only.  DEFAULT 200 ns.
-#                                  # Source: P. Elliott (WB6CXC), who designed
-#                                  # the TS-1 — under 200 ns in standard
-#                                  # injector mode (2026-08-30).
+# delay_budget_ns = 78             # TS-1 only, GPS pulse to injection point.
+#                                  # DEFAULT 78 ns.  Source: P. Elliott
+#                                  # (WB6CXC), who designed the TS-1, measured
+#                                  # it on several units: 78 ns, +/-5 ns over
+#                                  # 0-50 C (2026-12-13).  The default was 200
+#                                  # until v3.99, from his earlier "under 200".
 #                                  # ⛔ This default read 10000 until 2026-08-30.
 #                                  # That figure originated as THIS COMMENT,
 #                                  # was then cited back as vendor

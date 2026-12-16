@@ -59,10 +59,11 @@ d_mod − d_ant_to_inj` in `[timing.t6_pps]`: d_mod is the TS-1's delay from its
 flip at the injection point, and d_ant_to_inj the antenna run before injection.  Under the content
 labeling convention only this path enters a T6 label; cable after the injection point is common to
 signal and pulse and cancels, and radiod's filter latency is not part of the label.  A station that
-has not measured its chain runs on the 200 ns default for d_mod (the TS-1 designer's "under 200 ns")
-and subtracts no antenna run, so it uses the placeholder u_chain = 100 ns and its snapshot says so
+has not measured its chain runs on the 78 ns default for d_mod (the TS-1 designer measured it on several
+units, +/-5 ns; 2026-12-13, replacing "under 200 ns") and subtracts no antenna run, so it uses the placeholder u_chain = 100 ns and its snapshot says so
 (`time_floor_source = "placeholder"`, else `"chain-delay"`).  (Amended 2026-12-13, Michael: the
-first draft's 5 ns placeholder claimed a calibration no station has.)  u_bias = 150 ns / sqrt(3)
+first draft's 5 ns placeholder claimed a calibration no station has.  Reviewed 2026-12-16 with the 78 ns
+default: it stays, since the antenna run, about 5 ns a metre, is still unsubtracted.)  u_bias = 150 ns / sqrt(3)
 ≈ 87 ns covers the pulse reader's known sub-sample bias of up to ±150 ns (uniform), whose fix
 (hf-timestd c8f9d03e) has shipped but has not been measured on live data; a live measurement retires
 or resizes the term.  So an unmeasured T6 station publishes u_B ≈ 132 ns, and a measured one about

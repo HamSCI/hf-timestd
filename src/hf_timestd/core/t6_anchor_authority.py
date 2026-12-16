@@ -44,6 +44,13 @@ def _wrapped_signed32(delta: int) -> int:
 
 _BILLION = 1_000_000_000
 DELAY_BUDGET_BOUND_NS = 1_000_000  # ±1 ms hard physical bound (spec §5)
+# The TS-1 alone, from its GPS pulse to the injection point.  Paul Elliott
+# (WB6CXC), who designed it, measured 78 ns on several units at ~20 C, +/-5 ns
+# from 0 to 50 C ("TS1 TimeSync Timing", 2026-12-13).  The uncertainty is the
+# GPS pulse's own, under 30 ns (1 sigma).  The antenna run ahead of the TS-1
+# is NOT in it: a site that knows that run subtracts it.
+DEFAULT_DELAY_BUDGET_NS = 78
+DEFAULT_DELAY_BUDGET_U_NS = 30
 # radiod's channel-filter group delay is a DIFFERENT physical term from
 # the TS-1 modulator path, and a much larger one: the coarse cascade
 # already notes it is "the dominant contribution (up to ~150 ms at

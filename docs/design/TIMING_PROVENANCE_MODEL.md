@@ -92,9 +92,9 @@ subsystems, two incompatible answers. At DASI2 the tiers are structurally
 unavailable — they are defined by hardware that station does not have.
 
 **The instrumental terms now divide into three.** Paul Elliott (WB6CXC), who
-designed the TS-1, gives the injector modulator delay as under 200 ns in
-standard injector mode. That settles the largest term the earlier draft
-carried. Two terms remain unevaluated. The first covers the run from the
+designed the TS-1, measured 78 ns from its GPS pulse to the injection point,
+±5 ns, on several units (2026-12-13; the earlier figure was "under
+200 ns"). That settles the largest term the earlier draft carried. Two terms remain unevaluated. The first covers the run from the
 antenna terminals to the injection point, together with any preamplifier and
 filter the signal passes on the way. The second covers the receiver front end.
 Both remain fixed properties of a given installation, so a station can measure
@@ -116,16 +116,11 @@ An inventory flag cannot express "this record's registration disagreed with
 its witness by 11.7 s when it was written." A per-record statement can, and
 that is Phase 1's job.
 
-⛔ **The software still applies 10 µs.** `delay_budget_ns` defaults to 10,000
-in `core_recorder_v2.py`, and B4 does not override it, so every T6 anchor
-carries that correction. Against WB6CXC's figure the station over-corrects by
-roughly 9.8 µs. That exceeds the Type A uncertainty of a 30-second carry by a
-factor of sixty-five, and it exceeds every other term in this budget combined.
-The number entered as a comment in our own configuration template, and this
-document then cited it as vendor documentation. Nothing outside the project
-ever supported it. Correcting a live instrument's published timestamps calls
-for an operator decision, so this document records the defect and proposes the
-change rather than making it.
+**What the software applies.** `delay_budget_ns` defaults to 78 ns, the TS-1's
+measured delay. It read 10,000 until 2026-08-30, a figure that began as a
+comment in our own configuration template and that nothing outside the project
+ever supported, and 200 until 2026-12-16. `timing_chain.json` states the value
+the labels carry, as `ts1_modulator_delay`.
 
 ⛔ **A correction to an earlier draft of this document.** It claimed the radiod
 filter group delay was "a known systematic neither corrected nor reported",
@@ -636,9 +631,9 @@ and are reported separately.
 
 | Term | Correction | u | Type | Basis |
 |---|---|---|---|---|
-| GNSS 1 PPS at the injector | 0 | 100 ns | B | WB6CXC, 2026-08-30; Type A/B open |
+| GNSS 1 PPS at the injector | 0 | 30 ns | B | WB6CXC, 2026-12-13: under 30 ns (1σ), about ±100 ns at most |
 | GNSS antenna feed | **not declared** | — | B | length × velocity factor; a sign-known bias |
-| Injector modulator delay | 0 | ≤ 200 ns | B | P. Elliott WB6CXC (designer), 2026-08-30 |
+| TS-1 delay, GPS pulse to injector | 78 ns | 5 ns | B | measured on several units, P. Elliott WB6CXC (designer), 2026-12-13 |
 | **Antenna to injection point** | **not declared** | **not evaluated** | B | feed, preamp, filter; station-specific |
 | Injection point to receiver | cancels | cancels | — | common to signal and reference |
 | **Receiver front end** | 0 | **not evaluated** (sub-µs) | B | not characterised |
@@ -649,14 +644,11 @@ and are reported separately.
 | Rate reference, carried 1 h | 0 | 1.44 µs | A | −0.0004 ± 0.0004 ppm |
 
 Type A combines to **0.15 µs** over a 30 s carry and **2.4 µs** over 4.5 h.
-Once the modulator settles at 200 ns or below, the Type A terms dominate
+With the TS-1 at 78 ± 5 ns, the Type A terms dominate
 everything this budget has actually evaluated. The uncertainty that remains
 lives in our estimator and in how long we carry the rate, not in the injector.
 Two analogue terms stay unevaluated, and both describe plumbing rather than
 physics: a station closes them by measuring its own cable runs and front end.
-That leaves the largest single error in the payload-anchored chain sitting in
-software — the 10 µs `delay_budget_ns` default described in §2, which no
-measurement supports.
 
 ⚠ **The budget mixes instrument epochs, and it must stop doing that.** The
 1.9 µs origin dispersion dates to 2026-08-24. It measured scatter *across
@@ -918,7 +910,7 @@ WB6CXC documentation, declared." That row inherited the 10 µs from our own
 template comment, which §1 above traces and which no source outside the project
 ever supported. The designer's statement of 2026-08-30 puts the modulator delay
 under 200 ns in standard injector mode, and §4.2 above carries it so. The row in
-the model now reads that way, and its §11 records the 10 µs `delay_budget_ns`
-default as an open defect rather than a declared term. The TS-1 provides the
+the model carried that figure from then on, and since 2026-12-16 both read
+78 ns, as measured, which the software now applies. The TS-1 provides the
 best recovery of UTC this station has; its budget must not carry a number that
 makes it look fifty times worse than its designer measured.

@@ -5999,7 +5999,8 @@ class CoreRecorderV2:
         physical bound — a larger value is absorbing timestamp error,
         not measuring a chain delay, and must refuse loudly."""
         from hf_timestd.core.t6_anchor_authority import (
-            DELAY_BUDGET_BOUND_NS, FILTER_GROUP_DELAY_BOUND_NS,
+            DEFAULT_DELAY_BUDGET_NS, DELAY_BUDGET_BOUND_NS,
+            FILTER_GROUP_DELAY_BOUND_NS,
         )
         # What a T6 label MEANS (docs/design/CONTENT_TIME_LABELING_CONVENTION.md):
         #   content — the antenna instant.  Only the µs-class analog path
@@ -6024,9 +6025,10 @@ class CoreRecorderV2:
             'labeling_convention': convention,
             'fine_stage_enabled': bool(t6_cfg.get('fine_stage_enabled', True)),
             'fine_fold_seconds': int(t6_cfg.get('fine_fold_seconds', 30)),
-            # Default: the TS-1 modulator alone, sourced from the designer
-            # (P. Elliott WB6CXC, 2026-08-30: under 200 ns in standard
-            # injector mode).  The previous 10_000 default originated as a
+            # Default: the TS-1 alone, GPS pulse to injection point, as its
+            # designer measured it (P. Elliott WB6CXC, 2026-12-13: 78 ns
+            # +/-5).  It was 200 from 2026-08-30 ("under 200 ns in standard
+            # injector mode").  The previous 10_000 default originated as a
             # comment in our own config template, was cited back to us as
             # vendor documentation, and over-corrected every anchor by
             # ~9.8 us.  A station that measures its antenna-to-injector run
@@ -6034,7 +6036,8 @@ class CoreRecorderV2:
             # OPPOSITE sign (the injected reference never traverses it), so
             # the site value is d_modulator - d_antenna_to_injector.  See
             # docs/design/TIMING_PROVENANCE_MODEL.md §4.5.
-            'delay_budget_ns': int(t6_cfg.get('delay_budget_ns', 200)),
+            'delay_budget_ns': int(t6_cfg.get(
+                'delay_budget_ns', DEFAULT_DELAY_BUDGET_NS)),
             # Applied only under the legacy convention; the configured value
             # is kept beside it so the operator can see what was retired.
             'filter_group_delay_ns': (
