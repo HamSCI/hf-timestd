@@ -515,6 +515,7 @@ coarse_fold_seconds = 60
                                   # peak-pick FAILED twice (BPSK-PPS-DETECTION-
                                   # METHODS.md §4-5) — do not enable
 description = "BPSK_PPS"
+# sample_slip_enabled = true      # watch the pilot phase for single lost ADC samples
 #
 # chain_delay_calib_s = 0.0       # RETIRED under labeling_convention =
 #                                 # "content" (the default): not applied,

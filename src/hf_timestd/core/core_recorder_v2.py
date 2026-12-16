@@ -59,9 +59,12 @@ from .binary_archive_writer import DEFAULT_ARCHIVE_DTYPE
 from .quality_snapshot import QualitySnapshotWriter
 from .counter_map_probe import CounterMapProbe
 from .ts1_channel import (
+    FLEET_ADC_RATES_HZ,
     MIN_PLAUSIBLE_ADC_HZ, adc_rate_from_status, nyquist_alias_hz, pilot_candidates_hz,
     resolve_t6_pilot,
 )
+from hf_timestd.core.t6_sample_slip import SampleSlipDetector
+from hf_timestd.core.t6_slip_log import describe_slip, record_slip
 from .anchor_pair import read_anchor_pair
 from hamsci_dsp.counter_map import CounterMap
 # Module scope: the coast bound is a class attribute, evaluated
@@ -406,6 +409,11 @@ class CoreRecorderV2:
         # archived, so nothing else counts its losses.
         self._t6_zero_fill = None
         self._t6_zero_fill_logged = 0.0
+        # Single-ADC-sample slips, read from the pilot's phase.  Built once
+        # T6 has resolved its pilot, because it needs radiod's ADC rate.
+        self._t6_slip = None
+        self._t6_slip_off_reason = 'T6 not started'
+        self._t6_slip_said = None
         self.output_dir = Path(config['output_dir'])
         self.output_dir.mkdir(parents=True, exist_ok=True)
         
@@ -1824,6 +1832,7 @@ class CoreRecorderV2:
         self._t6_pilot = resolve_t6_pilot(t6, probe=self._probe_adc_rate)
         self._t6_rate_mismatches = 0
         self._log_t6_pilot(self._t6_pilot)
+        self._t6_start_slip_detector(self._t6_pilot, t6)
         self._bind_chain_delay_identity(self._t6_pilot)
         freq_hz = self._t6_pilot.frequency_hz
         sr = int(t6.get('sample_rate',
@@ -4087,6 +4096,68 @@ class CoreRecorderV2:
         except Exception:  # noqa: BLE001 — diagnostics never break capture
             pass
 
+    def _t6_start_slip_detector(self, pilot, t6_cfg) -> None:
+        """Build the sample-slip detector for the resolved pilot."""
+        self._t6_slip = None
+        if not t6_cfg.get('sample_slip_enabled', True):
+            self._t6_slip_off_reason = 'turned off in config'
+            return
+        try:
+            adc_hz = pilot.adc_hz or next(
+                (r for r in FLEET_ADC_RATES_HZ
+                 if nyquist_alias_hz(pilot.tx_hz, r) == pilot.frequency_hz), None)
+            if adc_hz is None:
+                self._t6_slip_off_reason = 'ADC rate unknown'
+            else:
+                self._t6_slip = SampleSlipDetector(
+                    int(t6_cfg.get('sample_rate', 96_000)),
+                    pilot.frequency_hz, adc_hz)
+        except Exception as exc:  # noqa: BLE001 -- never costs T6 its start
+            self._t6_slip_off_reason = f'failed to start: {exc}'
+        if self._t6_slip is None:
+            logger.warning("T6 SAMPLE SLIP: NOT WATCHING (%s)",
+                           self._t6_slip_off_reason)
+
+    def _t6_watch_slips(self, samples, quality) -> None:
+        """Run the slip detector; log and record what it finds.
+
+        A detector that fails is dropped and says so: "no slips" may only
+        ever be read from one that is watching.
+        """
+        det = getattr(self, '_t6_slip', None)
+        if det is None:
+            return
+        try:
+            events = det.process(samples, resolve_batch_rtp(quality))
+            why = det.not_watching_reason
+        except Exception as exc:  # noqa: BLE001 -- never breaks the sample path
+            self._t6_slip = None
+            self._t6_slip_off_reason = f'failed: {exc}'
+            logger.exception("T6 SAMPLE SLIP: NOT WATCHING, the detector failed")
+            return
+        if why != self._t6_slip_said:
+            now = time.monotonic()
+            if why is None or now - getattr(self, '_t6_slip_said_at', -1e9) > 60.0:
+                self._t6_slip_said, self._t6_slip_said_at = why, now
+                if why is None:
+                    logger.info("T6 SAMPLE SLIP: watching (pilot phase noise "
+                                "%.2f deg, alarm at %.1f deg)",
+                                det.snapshot()['noise_deg'], det.threshold_deg)
+                else:
+                    logger.warning("T6 SAMPLE SLIP: NOT WATCHING (%s)", why)
+        for ev in events:
+            logger.critical(describe_slip(ev))
+            record_slip(ev)
+            if ev['kind'] != 'count':
+                self._t6_capture_anomaly(f"sample-{ev['kind']}")
+
+    def _t6_slip_status(self) -> dict:
+        det = getattr(self, '_t6_slip', None)
+        if det is None:
+            return {'watching': False, 'not_watching_reason':
+                    getattr(self, '_t6_slip_off_reason', 'not started')}
+        return det.snapshot()
+
     def _t6_observe_channel_epochs(self, mono_now=None) -> None:
         """Feed one (GPS_TIME, RTP_TIMESNAP) pair per channel to the
         least-late epoch estimators (see ``cross_channel_rtp``).
@@ -6339,6 +6410,8 @@ class CoreRecorderV2:
                 self._t6_input_summary_wall = wall
             self._t6_input_bad = bad_now
 
+        self._t6_watch_slips(samples, quality)
+
         result = self._t6_calibrator.process_samples(
             samples, resolve_batch_rtp(quality)
         )
@@ -7524,6 +7597,9 @@ class CoreRecorderV2:
                         self._t6_calibrator, 'pps_phantom', None
                     ),
                     'pps_consecutive': self._t6_calibrator.pps_consecutive,
+                    # ADC samples lost ahead of every other counter.  Zero
+                    # slips means nothing unless ``watching`` is true.
+                    'sample_slip': self._t6_slip_status(),
                     # Where the recovered edge falls inside the named second.
                     # Emitted under both names for one release — see
                     # `_t6_pps_edge_phase_keys`.

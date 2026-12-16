@@ -4,6 +4,17 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added — a counter for single ADC samples lost before USB
+
+A sample lost between the ADC and the FX3, or a slip of the sampling clock,
+left no trace in any existing counter.  `core/t6_sample_slip.py` now reads it
+from the TS-1 pilot: each lost sample steps the pilot's phase by 126 degrees at
+129.6 Msps (108 at 64.8).  A slip is logged within a quarter second, its exact
+count about a minute later once the edge has been averaged.  Events go to the
+journal and `state/t6-sample-slips.jsonl`; `t6_pps.sample_slip` in the status
+file carries the counters and says whether the detector is watching.  It moves
+no timestamp and changes no timing decision.
+
 ### Fixed — a disk too small for two days of raw no longer fills (2026-12-17)
 
 - With the disk at 95% and no older raw left, `storage final` deletes
