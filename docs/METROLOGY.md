@@ -479,6 +479,7 @@ Every hf-timestd host continuously publishes its authority state at `/run/hf-tim
   "t_level_available": ["T3", "T2"],
   "t_level_witnesses": ["T2"],
   "rtp_to_utc_offset_ns": 812345,
+  "chain_delay_ns": null,
   "sigma_ns": 940000,
   "stations_contributing": ["WWV", "CHU"],
   "last_transition_utc": "2026-04-22T16:13:44Z",
@@ -486,6 +487,8 @@ Every hf-timestd host continuously publishes its authority state at `/run/hf-tim
   "governor_radiod": "bee1-hf-status.local"
 }
 ```
+
+`chain_delay_ns` (additive, 2026-12-16) states the pulse-path delay **already inside** `rtp_to_utc_offset_ns`: the TS-1's delay minus the antenna run ahead of it, in ns, as the recorder's T6 anchor applied it. Record it; never apply it. With it, a reader can correct old data once someone measures the station: `new UTC = old UTC + (measured delay − chain_delay_ns)`. It reads null when the offset carries no such delay (any tier but T6, or a coast from one). A coast that holds T6's offset holds its delay as well.
 
 `governor_radiod` is optional and additive within schema v1 — legacy consumers that don't know the field simply ignore it. When present it names the radiod whose RTP timebase the offset is computed against (see multi-radiod clarification in §4.5.1).
 

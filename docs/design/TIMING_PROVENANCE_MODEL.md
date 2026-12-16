@@ -767,6 +767,14 @@ the `chain_delay_ns` entry from `_t6_pps_edge_phase_keys` and the
 matching assertions from `tests/test_chain_delay_ns_rename.py`. Leaving them
 longer re-opens the collision this rename closed.
 
+**`authority.json` `chain_delay_ns` (2026-12-16)** republishes
+`applied_delay_budget_ns` at the top level of the timing snapshot, for the
+per-cycle timing record.  It is the first kind of quantity, an analogue path
+delay, so it takes the contract's name.  One difference matters: the
+contract's fact waits to be applied, and this value already has been.  A
+client must not subtract it again.  The sqlite column `t6_chain_delay_ns`
+still holds the second kind, the edge's place in its second.
+
 **What none of this supplies is a measurement of the analogue chain.** The
 contract asks hf-timestd to calibrate one, and hf-timestd does not. Section 4
 should propose an estimator that does — most plausibly a two-point method that

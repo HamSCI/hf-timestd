@@ -4817,6 +4817,18 @@ class CoreRecorderV2:
                 self, '_t6_naming_vs_radiod_pair_s', None),
         }
 
+    @staticmethod
+    def _t6_authority_probe_keys(auth: Optional[dict]) -> dict:
+        """The flat ``t6_pps`` keys that carry the authority block to the
+        probe, and so to authority.json.  Empty while there is no authority."""
+        if auth is None:
+            return {}
+        return {
+            'authority_state': auth['state'],
+            'authority_violations': auth['violations'],
+            'applied_delay_budget_ns': auth['applied_delay_budget_ns'],
+        }
+
     def _t6_disambiguate_via_t5_lb1421(self, result) -> bool:
         """Disambiguate against T5 (LB-1421 GPSDO NMEA over USB-CDC).
 
@@ -7630,15 +7642,12 @@ class CoreRecorderV2:
                 # Spec §4: authority transitions must reach
                 # authority.json, not just this status file.  The only
                 # block BpskPpsProbe reads is ``t6_pps``, so the state
-                # rides here (probe → ProbeResult.detail →
-                # AuthorityManager → authority.json).  Kept as two flat
+                # rides here, with the delay its anchor applies (probe → ProbeResult.detail →
+                # AuthorityManager → authority.json).  Kept as flat
                 # additive keys so older probes ignore them harmlessly.
                 _t6_auth_status = self._t6_authority_status()
-                if _t6_auth_status is not None:
-                    status['t6_pps']['authority_state'] = (
-                        _t6_auth_status['state'])
-                    status['t6_pps']['authority_violations'] = (
-                        _t6_auth_status['violations'])
+                status['t6_pps'].update(
+                    self._t6_authority_probe_keys(_t6_auth_status))
                 # What we believe about the HPPS feed itself, so
                 # hpps-watchdog can tell a wedge from an honest
                 # withdrawal instead of restarting into both.

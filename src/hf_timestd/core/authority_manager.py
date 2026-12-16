@@ -305,6 +305,9 @@ class AuthorityState:
     #: (review section 15, step 5), and a T3-only station falls to T2;
     #: this field is where authority.json says so.
     t3_unavailable_reason: Optional[str] = None
+    #: The pulse-path delay already inside ``rtp_to_utc_offset_ns``, in ns.
+    #: None when the offset carries none.
+    chain_delay_ns: Optional[int] = None
 
 
 class AuthorityManager:
@@ -365,6 +368,7 @@ class AuthorityManager:
         self._last_good_tier: Optional[str] = None
         self._last_good_mono: Optional[float] = None
         self._last_good_offset_ns: Optional[int] = None
+        self._last_good_chain_delay_ns: Optional[int] = None
         # The A0 coast (Option 2, 2026-12-14): the host-clock time of the
         # last good tick (display only; the coast's length runs on mono_fn),
         # the standard fields that tick published (its U is the coast's
@@ -1433,6 +1437,7 @@ class AuthorityManager:
         available = [lvl for lvl in T_LEVELS_RANKED if results[lvl].available]
 
         offset_ns: Optional[int] = None
+        chain_delay_ns: Optional[int] = None
         sigma_ns: Optional[int] = None
         trust_default = False
         sigma_unknown = False
@@ -1459,6 +1464,10 @@ class AuthorityManager:
             )
             if active == "T6" and isinstance(anchor_offset_ns, int):
                 offset_ns = anchor_offset_ns
+                # Only the anchor's offset carries the pulse-path delay.
+                applied = a_res.detail.get("applied_delay_budget_ns")
+                if isinstance(applied, int) and not isinstance(applied, bool):
+                    chain_delay_ns = applied
             elif a_res.offset_ms is not None:
                 offset_ns = int(round(a_res.offset_ms * 1_000_000))
             if _finite(a_res.sigma_ms):
@@ -1504,10 +1513,12 @@ class AuthorityManager:
         # throw away a T3 or T6 offset the moment its probe fell.
         if active in ("T2", "T3", "T4", "T5", "T6"):
             self._last_good_offset_ns = offset_ns
+            self._last_good_chain_delay_ns = chain_delay_ns
         elif ((active == "T1" and not results["T1"].available)
               or (active is None and self._a0_coast)):
             # The A0 coast holds it too: its labels are not corrected.
             offset_ns = self._last_good_offset_ns
+            chain_delay_ns = self._last_good_chain_delay_ns
 
         # §4.5 hardening: when the active tier was kept despite an unresolved
         # cross-check disagreement, widen the published uncertainty to cover
@@ -1531,6 +1542,7 @@ class AuthorityManager:
             last_transition_utc=self._last_transition_utc,
             disagreement_flags=disagreement_flags,
             host_clock=host_clock,
+            chain_delay_ns=chain_delay_ns,
         )
 
     def _assess_host_clock(self, results: Dict[str, ProbeResult]) -> Dict[str, Any]:
@@ -1857,6 +1869,8 @@ class AuthorityManager:
             "t_level_available": state.t_level_available,
             "t_level_witnesses": state.t_level_witnesses,
             "rtp_to_utc_offset_ns": state.rtp_to_utc_offset_ns,
+            # Already inside the offset: a consumer records it, never adds it.
+            "chain_delay_ns": getattr(state, "chain_delay_ns", None),
             "sigma_ns": state.sigma_ns,
             "stations_contributing": state.stations_contributing,
             "last_transition_utc": state.last_transition_utc,

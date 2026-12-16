@@ -4,6 +4,18 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added — the timing snapshot says what chain delay the labels carry (2026-12-16)
+
+- `authority.json` gains `chain_delay_ns`: the delay of the injected pulse's
+  path that is already inside `rtp_to_utc_offset_ns`.  A reader records it
+  and never applies it again.  If someone later measures a station's antenna
+  cable, old records can be corrected by the difference.
+- The value comes from the recorder's T6 anchor, not from the config file,
+  which may have changed since the recorder started.
+- It is null when the labels carry no such delay: at T4, T5, T3 and T2, at
+  T6 before the anchor is captured, and with an older recorder.  A coast
+  that keeps T6's offset keeps its delay too.
+
 ### Changed — T6 labels assume the TS-1's measured delay, 78 ns (2026-12-16)
 
 - `delay_budget_ns` defaults to 78 ns, down from 200.  Paul Elliott (WB6CXC),

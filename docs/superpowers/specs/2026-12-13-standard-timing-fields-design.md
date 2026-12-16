@@ -27,6 +27,10 @@ and later the PSWS uploads all say the same thing the same way.  Nothing is remo
 | `time_floor_source` | `chain-delay`, `chain-model`, `placeholder`, `method` | Where the Type B floor came from: the station's own measured chain record (T6), a chain modelled from typical values plus its reported cables (T6), a placeholder, or the method's table value |
 | `traceability_ref` | string or null | The station-facts record of its timing chain (option D); null until that dataset exists |
 
+Beside these nine, the snapshot carries `chain_delay_ns` (2026-12-16, Michael): the pulse-path delay its
+labels already contain, or null.  It comes from the recorder, not from `standard_timing()`, because only the
+recorder knows what its anchor applied.
+
 ## The mapping from today's labels
 
 | T-level | `time_source` | `clock_state` | `time_method` | Type B floor in u_c |

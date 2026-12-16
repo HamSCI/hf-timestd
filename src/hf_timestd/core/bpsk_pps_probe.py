@@ -350,6 +350,13 @@ class BpskPpsProbe:
                 str(v) for v in authority_violations
             ]
 
+        # The pulse-path delay the recorder's anchor applies, for
+        # authority.json's ``chain_delay_ns``.  Not this block's own
+        # ``chain_delay_ns``, which says where the edge sits in its second.
+        applied = t6.get("applied_delay_budget_ns")
+        if isinstance(applied, int) and not isinstance(applied, bool):
+            detail["applied_delay_budget_ns"] = applied
+
         # Whether the producer BELIEVES it is feeding HPPS, forwarded so
         # hpps-watchdog can tell a wedged push gate (believes it is
         # pushing, chrony sees nothing → restart is the cure) from an
