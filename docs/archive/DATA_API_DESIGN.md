@@ -114,8 +114,8 @@ All endpoints follow same JSON schema:
     "tec_estimator_version": "1.0.0",
     "generated_at": "2025-12-23T18:00:00Z",
     "station_location": {
-      "latitude": 38.918461,
-      "longitude": -92.127974,
+      "latitude": 38.9375,
+      "longitude": -92.125,
       "callsign": "AC0G"
     },
     "broadcast_location": {
@@ -340,8 +340,8 @@ All endpoints follow same JSON schema:
     "data_source": "Phase 2 clock_offset CSVs",
     "gpsdo_locked": true,
     "receiver_location": {
-      "latitude": 38.918461,
-      "longitude": -92.127974
+      "latitude": 38.9375,
+      "longitude": -92.125
     }
   }
 }

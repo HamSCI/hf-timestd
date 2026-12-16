@@ -123,7 +123,7 @@ The F2 layer height (hmF2) varies from **250-400 km** depending on:
 
 ### Issue 2: **Number of Hops Misidentification**
 
-From receiver location (EM38ww: 38.918°N, 92.128°W):
+From receiver location (EM38ww: 38.94°N, 92.13°W):
 
 ```
 WWV (Fort Collins, CO): ~629 km

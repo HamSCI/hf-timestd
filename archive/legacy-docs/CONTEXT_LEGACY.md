@@ -355,7 +355,7 @@ data_root = "/var/lib/timestd"   # vs /tmp/timestd-test
 
 [station]
 callsign = "AC0G"
-grid_square = "EM38ww40pk"
+grid_square = "EM38ww"
 latitude = 38.xxxx
 longitude = -90.xxxx
 ```

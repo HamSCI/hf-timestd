@@ -45,7 +45,7 @@ WWV-only:
 
 ### Expected vs Actual Propagation Delays
 
-From receiver location (EM38ww: 38.918°N, 92.128°W):
+From receiver location (EM38ww: 38.94°N, 92.13°W):
 
 ```
 Station    Distance    Expected Delay    Mode

@@ -48,19 +48,19 @@ required       = true
 [station.grid_square]
 title          = "Maidenhead grid square"
 help           = """Your Maidenhead locator (6 characters minimum)."""
-example        = "EM38ww40pk"
+example        = "EM38ww"
 validator_hint = "2 letters + 2 digits + 2-8 alphanumeric chars"
 required       = true
 
 [station.latitude]
 title          = "Station latitude (decimal degrees)"
-example        = "38.918461"
+example        = "38.9375"
 validator_hint = "decimal degrees, -90.0 to 90.0"
 required       = true
 
 [station.longitude]
 title          = "Station longitude (decimal degrees)"
-example        = "-92.127974"
+example        = "-92.125"
 validator_hint = "decimal degrees, -180.0 to 180.0"
 required       = true
 

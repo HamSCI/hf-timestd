@@ -399,8 +399,8 @@ def generate_fig5():
 
     # Solar zenith angle overlay on twin axis
     # Midpoint of CHU→EM38ww path
-    mid_lat = (45.2958 + 38.918461) / 2.0  # ~42.1°N
-    mid_lon = (-75.7533 + -92.127974) / 2.0  # ~-83.9°W
+    mid_lat = (45.2958 + 38.9375) / 2.0  # ~42.1°N
+    mid_lon = (-75.7533 + -92.125) / 2.0  # ~-83.9°W
     doy = datetime(int(TARGET_DATE[:4]), int(TARGET_DATE[4:6]),
                    int(TARGET_DATE[6:])).timetuple().tm_yday
     sza_hours = np.linspace(0, 24, 1441)
@@ -896,7 +896,7 @@ def _try_pylap_raytrace():
 
     # WWV → EM38ww geometry (exact coordinates from timestd-config.toml)
     tx_lat, tx_lon = 40.6773, -105.0421
-    rx_lat, rx_lon = 38.918461, -92.127974
+    rx_lat, rx_lon = 38.9375, -92.125
 
     # Great-circle bearing and distance
     import math
@@ -1267,7 +1267,7 @@ def generate_fig8():
     date_label = f'{TARGET_DATE[:4]}-{TARGET_DATE[4:6]}-{TARGET_DATE[6:]}'
 
     # Receiver coordinates
-    rx_lat, rx_lon = 38.918461, -92.127974
+    rx_lat, rx_lon = 38.9375, -92.125
     # TX coordinates and path midpoints for SZA
     tx_coords = {
         'WWV':  (40.6773, -105.0421),
@@ -1575,7 +1575,7 @@ def generate_fig9():
     print("Generating Fig 9: 3D globe ray arcs (all four stations)...")
 
     R_E = 6371.0
-    RX_LAT, RX_LON = 38.918461, -92.127974
+    RX_LAT, RX_LON = 38.9375, -92.125
 
     # Station definitions: name, lat, lon, color, representative freq MHz, detected
     STATIONS = [

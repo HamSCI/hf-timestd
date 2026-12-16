@@ -8,7 +8,7 @@
 ## A Priori Knowledge (Before Turning On Radio)
 
 ### 1. Geography
-- **Receiver location:** Missouri (38.918°N, 92.128°W)
+- **Receiver location:** Missouri (38.94°N, 92.13°W)
 - **Station locations:**
   - WWV: Colorado (~1120 km, bearing ~280°)
   - CHU: Ottawa (~1522 km, bearing ~40°)

@@ -8,7 +8,7 @@
 **Inputs:**
 - Raw IQ samples
 - System time, RTP timestamp
-- **Precise receiver coordinates from config** (38.918461°N, -92.127974°W)
+- **Precise receiver coordinates from config** (38.9375°N, -92.125°W)
 
 **Processing:**
 1. Tone detection → T_arrival

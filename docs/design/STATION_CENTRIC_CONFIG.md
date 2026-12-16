@@ -43,12 +43,12 @@ description = "SHARED_5000"  # User must know WWV+WWVH+BPM share this
 # =============================================================================
 [receiver]
 callsign = "AC0G"
-grid_square = "EM38ww40pk"
+grid_square = "EM38ww"
 id = "S000171"
 instrument_id = "172"
 description = "beelink rx888 SAS"
-latitude = 38.918461
-longitude = -92.127974
+latitude = 38.9375
+longitude = -92.125
 
 # =============================================================================
 # TIME SIGNAL STATIONS (The Physics Truth)

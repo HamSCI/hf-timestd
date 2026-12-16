@@ -227,8 +227,8 @@ mean_bias = np.mean(vtec_hf - vtec_gps)
 
 ```python
 # Receiver location (from config)
-rx_lat = 38.918461
-rx_lon = -92.127974
+rx_lat = 38.9375
+rx_lon = -92.125
 
 # Transmitter location (from STATIONS dict)
 tx_lat, tx_lon = STATIONS[station]['lat'], STATIONS[station]['lon']

@@ -82,7 +82,7 @@ Instead of detecting features and voting, run a **bank of correlators** centered
 Each station's correlator is centered on its **predicted ToA**, not a generic search window:
 
 ```python
-# For receiver at EM38ww (38.918°N, 92.128°W)
+# For receiver at EM38ww (38.94°N, 92.13°W)
 PREDICTED_TOA_MS = {
     'WWV':  8.0,   # 1,119 km → ~3.7ms light + ~4ms ionospheric
     'WWVH': 35.0,  # 6,600 km → ~22ms light + ~13ms ionospheric
