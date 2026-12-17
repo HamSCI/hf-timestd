@@ -475,3 +475,66 @@ def test_a_held_back_item_writes_nothing(tmp_path, monkeypatch):
     item = [i for i in si.list_items(tmp_path) if i.cls == "raw"][0]
     assert si.delete_item(item, NOW) is False and d.exists()
     assert lines == []
+
+
+# ------------------------------------------- two days of raw overfill the disk
+# KJ6MKI, 2026-12-17: 85 GB of raw a day on a 221 GB disk.  Only yesterday and
+# today were left, final held both back, and the disk filled.
+
+def _two_days(tmp_path, monkeypatch, pct):
+    monkeypatch.setattr(archiver, "ARCHIVE_TOML", tmp_path / "no-archive.toml")
+    monkeypatch.setattr(archiver, "STATUS_PATH", tmp_path / "none.json")
+    monkeypatch.setattr(si, "_disk_used_pct", lambda root: pct)
+    data = tmp_path / "data"
+    f = {}
+    for ch in ("A", "B"):
+        for stem, age in (("1000", 1.5), ("2000", 1.4)):
+            f[ch, stem] = _mk(data, f"raw_buffer/{ch}/{_day(1)}/{stem}.bin.zst", 100, age)
+            _mk(data, f"raw_buffer/{ch}/{_day(1)}/{stem}.json", 10, age)
+        f[ch, "today"] = _mk(data, f"raw_buffer/{ch}/{_day(0)}/3000.bin.zst", 100, 0.5)
+    return data, f
+
+
+def test_final_on_a_full_disk_gives_up_yesterdays_oldest_hours_only_as_needed(tmp_path, monkeypatch):
+    data, f = _two_days(tmp_path, monkeypatch, 99.0)
+    ans = si.final_raw(data, 440, NOW)                    # 640 held
+    assert not f["A", "1000"].exists() and not f["B", "1000"].exists()
+    assert not f["A", "1000"].with_name("1000.json").exists()
+    assert f["A", "2000"].exists() and f["B", "2000"].exists()
+    assert ans["held_bytes"] == 420 and ans["bytes_by_class"] == {"raw": 420}
+    assert ans["reason"] == ""
+
+
+def test_final_never_gives_up_today(tmp_path, monkeypatch):
+    data, f = _two_days(tmp_path, monkeypatch, 99.0)
+    ans = si.final_raw(data, 0, NOW)
+    assert f["A", "today"].exists() and f["B", "today"].exists()
+    assert not f["A", "2000"].exists() and ans["held_bytes"] == 200
+    assert "held back" in ans["reason"]
+
+
+def test_final_keeps_yesterday_while_the_disk_has_room(tmp_path, monkeypatch):
+    data, f = _two_days(tmp_path, monkeypatch, 60.0)
+    ans = si.final_raw(data, 0, NOW)
+    assert all(p.exists() for p in f.values()) and ans["held_bytes"] == 640
+
+
+def test_final_gives_up_older_days_before_yesterday(tmp_path, monkeypatch):
+    data, f = _two_days(tmp_path, monkeypatch, 99.0)
+    old = _mk(data, f"raw_buffer/A/{_day(3)}/a.bin.zst", 100, 3)
+    si.final_raw(data, 640, NOW)
+    assert not old.exists() and all(p.exists() for p in f.values())
+
+
+def test_final_leaves_yesterdays_file_still_being_written(tmp_path, monkeypatch):
+    data, f = _two_days(tmp_path, monkeypatch, 99.0)
+    live = _mk(data, f"raw_buffer/A/{_day(1)}/2500.bin.zst", 100, 0.001)
+    si.final_raw(data, 0, NOW)
+    assert live.exists() and not f["A", "2000"].exists()
+
+
+def test_final_holds_yesterday_when_the_archive_gate_does(tmp_path, monkeypatch):
+    data, f = _two_days(tmp_path, monkeypatch, 99.0)
+    monkeypatch.setattr(archiver, "raw_day_may_leave", lambda *a, **k: False)
+    si.final_raw(data, 0, NOW)
+    assert all(p.exists() for p in f.values())

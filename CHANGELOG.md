@@ -4,6 +4,14 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed — a disk too small for two days of raw no longer fills (2026-12-17)
+
+- With the disk at 95% and no older raw left, `storage final` deletes
+  yesterday's closed raw files, oldest first, only as many as needed, and
+  says so in the journal.  Before, it refused, and the disk filled (KJ6MKI).
+- Today's raw never goes.  The archive drive's hold still applies.
+- The cost: GRAPE loses any hour deleted before its daily run.
+
 ### Added — the timing snapshot says what chain delay the labels carry (2026-12-16)
 
 - `authority.json` gains `chain_delay_ns`: the delay of the injected pulse's

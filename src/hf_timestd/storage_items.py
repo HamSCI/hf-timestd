@@ -12,7 +12,7 @@ import re
 import shutil
 import sys
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, List, Optional
@@ -24,6 +24,9 @@ DAY = 86400.0
 LIVE_WINDOW = 2 * 3600.0
 RAW_DIR = "raw_buffer"
 RAW_POLICY = "give-up-oldest:raw"
+# Yesterday's raw may go only with the disk this full: sigmond's FINAL level.
+FINAL_DISK_PCT = 95.0
+_HELD_BACK = "held back (recent, pinned, or not yet archived)"
 
 # Where a station keeps sigmond's library; tests may point it elsewhere.
 SIGMOND_LIB = "/opt/git/sigmond/sigmond/lib"
@@ -298,6 +301,15 @@ def _deleted(item) -> bool:
     return True
 
 
+def _disk_used_pct(root: Path) -> float:
+    """Percent of root's filesystem in use; 0 when it cannot be read."""
+    try:
+        du = shutil.disk_usage(root)
+        return 100.0 * du.used / du.total if du.total else 0.0
+    except OSError:
+        return 0.0
+
+
 def delete_item(item, now: float) -> bool:
     """Delete one item, and say so in the journal.  False means it stays:
     pinned, a recent raw day, or a raw day the archive gate holds."""
@@ -314,11 +326,7 @@ def delete_item(item, now: float) -> bool:
         if day in recent:
             return False
         data_root = p.parent.parent.parent
-        try:
-            du = shutil.disk_usage(data_root)
-            pct = 100.0 * du.used / du.total if du.total else 0.0
-        except OSError:
-            pct = 0.0
+        pct = _disk_used_pct(data_root)
         from . import archiver
         if not archiver.raw_day_may_leave(data_root, day, pct):
             return False
@@ -408,10 +416,63 @@ def apply_final(kit, data_root: Path, policy: str, fit_bytes: int, floor_bytes: 
                        ("could not delete " + ", ".join(errors)) if errors else "")
 
 
+def _give_up_yesterday(data_root: Path, days: List[Item], excess: int, now: float):
+    """Delete yesterday's closed raw chunks, oldest first across the channels,
+    until `excess` bytes are gone.  Returns ({day path: bytes freed}, errors).
+
+    The last resort, for a station whose disk cannot hold two days of raw
+    (KJ6MKI, 2026-12-17).  It costs GRAPE the hours it deletes; a full disk
+    costs every client everything.  So it runs only with the disk itself at
+    FINAL_DISK_PCT, and today's raw never goes.  A chunk is its .bin* file and
+    the .json beside it, so both leave together.
+    """
+    pct = _disk_used_pct(data_root)
+    yesterday = _utc_day(now - DAY)
+    if pct < FINAL_DISK_PCT:
+        return {}, []
+    from . import archiver
+    if not archiver.raw_day_may_leave(data_root, yesterday, pct):
+        return {}, []
+    chunks: Dict[tuple, list] = {}  # (stem, day path) -> [(file, bytes, mtime)]
+    for d in days:
+        if Path(d.path).name != yesterday:
+            continue
+        for f in Path(d.path).iterdir():
+            try:
+                st = f.lstat()
+            except OSError:
+                continue
+            if f.is_file() and not f.is_symlink():
+                chunks.setdefault((f.name.split(".")[0], d.path), []).append(
+                    (f, st.st_size, st.st_mtime))
+    freed: Dict[str, int] = {}
+    errors: List[str] = []
+    count = 0
+    for (_stem, day), files in sorted(
+            chunks.items(), key=lambda kv: (max(m for _f, _n, m in kv[1]), kv[0])):
+        if sum(freed.values()) >= excess:
+            break
+        if now - max(m for _f, _n, m in files) < LIVE_WINDOW:
+            continue
+        for f, n, _m in files:
+            try:
+                f.unlink()
+            except OSError as exc:
+                errors.append(f"{f}: {exc}")
+                continue
+            freed[day] = freed.get(day, 0) + n
+        count += 1
+    if freed:
+        _journal(f"storage final: disk at {pct:.1f}% and no older raw left; deleted "
+                 f"{count} of yesterday's raw chunks ({sum(freed.values())} B, {yesterday})")
+    return freed, errors
+
+
 def final_raw(data_root: Path, fit_bytes: int, now: Optional[float] = None) -> dict:
     """give-up-oldest:raw with the spec's order: archived raw days (`sent`)
-    first, then the rest, oldest first.  May go below the floor; delete_item
-    still holds today, yesterday and the archive gate."""
+    first, then the rest, oldest first.  May go below the floor.  Yesterday's
+    chunks go last, and only on a full disk (_give_up_yesterday); today and
+    the archive gate hold."""
     t = now if now is not None else time.time()
     items = list_items(data_root, t)
     remaining = sum(i.bytes for i in items)
@@ -431,7 +492,14 @@ def final_raw(data_root: Path, fit_bytes: int, now: Optional[float] = None) -> d
             gone.add(it.path)
             remaining -= it.bytes
         else:
-            errors.append(f"{it.path}: held back (recent, pinned, or not yet archived)")
+            errors.append(f"{it.path}: {_HELD_BACK}")
+    if remaining > fit_bytes:
+        freed, errs = _give_up_yesterday(data_root, days, remaining - fit_bytes, t)
+        errors += errs
+        items = [replace(i, bytes=i.bytes - freed.get(i.path, 0)) for i in items]
+        remaining -= sum(freed.values())
+        if remaining <= fit_bytes and not errs:
+            errors = [e for e in errors if not e.endswith(_HELD_BACK)]
     left = [i for i in items if i.path not in gone]
     by: Dict[str, int] = {}
     for i in left:
