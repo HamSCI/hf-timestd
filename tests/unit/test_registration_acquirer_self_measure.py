@@ -104,13 +104,11 @@ def test_a_plane_one_second_off_is_rejected_by_the_marker(caplog):
     acq, _ = _acquired()
     acq.registration.utc_ref += 1.0
     caplog.set_level(logging.WARNING)
-    # Minute 3 has no run-up ahead of its label minute, so its marker
-    # cannot be searched; minutes 4 and 5 can, and the second confirms.
-    first = _measure(acq, 3)["WWV"]
-    assert abs(first.residual_ms) < 0.5, "the fold alone cannot see a whole second"
-    unconfirmed = _measure(acq, 4)["WWV"]
+    # Minute 3 has no run-up ahead of its label minute, so the search at the
+    # label cannot run there; the whole-minute search can.  Minute 4 confirms.
+    unconfirmed = _measure(acq, 3)["WWV"]
     assert abs(unconfirmed.residual_ms) < 0.5, "one minute of marker is not enough"
-    confirmed = _measure(acq, 5)["WWV"]
+    confirmed = _measure(acq, 4)["WWV"]
     # r - 1000 k with k = -1: magnitude 1000 ms plus the fold's fraction,
     # whose noise (< 0.5 ms here) may sit on either side.
     assert confirmed.residual_ms == pytest.approx(+1000.0, abs=0.5)
@@ -130,8 +128,8 @@ def test_a_one_second_plane_resets_corroboration():
     outcomes = [
         acq.corroborate(ra.residuals_for_verify(_measure(acq, k))) for k in (3, 4, 5, 6)
     ]
-    # The minute that confirms the whole second resets at once (minute 5).
-    assert outcomes[:3] == ["tightened", "tightened", "reacquire"], outcomes
+    # The minute that confirms the whole second resets at once (minute 4).
+    assert outcomes[:2] == ["tightened", "reacquire"], outcomes
     assert acq.state == acq.STATE_BOOTSTRAP
 
 
@@ -278,17 +276,16 @@ def test_the_confirming_minute_logs_its_detail_once(caplog):
     acq, _ = _acquired()
     acq.registration.utc_ref += 1.0
     caplog.set_level(logging.INFO)
-    _measure(acq, 3)
-    _measure(acq, 4)  # first sighting
+    _measure(acq, 3)  # first sighting
     first = [r for r in caplog.records if "whole second" in r.getMessage()]
     assert first and all(r.levelno < logging.WARNING for r in first)
     caplog.clear()
-    _measure(acq, 5)  # confirmation
+    _measure(acq, 4)  # confirmation
     detail = [r for r in caplog.records if "confirms on two consecutive" in r.getMessage()]
     assert len(detail) == 1 and detail[0].levelno == logging.INFO
     assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
     caplog.clear()
-    _measure(acq, 6)
+    _measure(acq, 5)
     assert not [r for r in caplog.records if "whole second" in r.getMessage()]
 
 
@@ -328,7 +325,7 @@ def test_a_whole_second_event_logs_one_warning(caplog):
     acq.registration.utc_ref += 1.0
     caplog.set_level(logging.INFO)
     outcomes = []
-    for k in (3, 4, 5):
+    for k in (3, 4):
         outcomes.append(acq.corroborate(ra.residuals_for_verify(_measure(acq, k))))
     assert outcomes[-1] == "reacquire", outcomes
     loud = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]

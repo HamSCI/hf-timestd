@@ -68,8 +68,8 @@ they're routinely confused.
 | `radiod_clock` | the clock radiod reads when emitting `gps_time` into its status protocol | `system_time` (same kernel clock) | = `system_time` |
 | `rtp_grid` | the monotonic RTP timestamp counter per SSRC, ticking at `sample_rate` | radiod's DSP loop; origin anchored to `(gps_time, rtp_timesnap)` at SSRC creation | **rate-accurate from A1** (the GPSDO); **origin-accurate only to `radiod_clock` at the anchor moment** |
 | `raw_wall_time` | output of `ka9q.rtp_recorder.rtp_to_wallclock(rtp_ts, channel)` with `chain_delay_correction_ns = None` | projects `rtp_grid` forward from the anchor using `sample_rate` | tracks `system_time` *as it was when the anchor was captured* — frozen at anchor time |
-| `utc_time` | true UTC; the thing science requires | nobody currently — that is the architectural bug | should be set by the **authority cascade** (T6 → T5 → T4 → T3 → T2 → T1 → T0) |
-| `wall_clock` | the time stamped on our data | **hf-timestd**, by publishing `rtp_to_utc_offset_ns` from the active T-level | T6 if available, else T5, …, else T0 |
+| `utc_time` | true UTC; the thing science requires | nobody currently — that is the architectural bug | should be set by the **authority cascade** (T6 → T4 → T5 → T3 → T2 → T1 → T0) |
+| `wall_clock` | the time stamped on our data | **hf-timestd**, by publishing `rtp_to_utc_offset_ns` from the active T-level | T6 if available, else T4, then T5, …, else T0 |
 
 In the steady-state success case, **`wall_clock = utc_time`** by
 definition. We compute the offset between `system_time` (or

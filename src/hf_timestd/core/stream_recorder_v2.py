@@ -57,6 +57,7 @@ from .pair_step_arbiter import (
     t6_predicted_utc_s,
 )
 from .counter_epoch_tracker import map_fits_raw_pair
+from .rtp_domain import roll_seconds
 
 # NOTE (2026-02-03): Bootstrap functionality migrated into MetrologyEngine.
 # The recorder now always archives immediately. MetrologyEngine's fusion_state
@@ -230,6 +231,8 @@ class StreamRecorderV2:
         # revalidation tick can re-anchor when the judge's correction
         # moves.  (gps_time_ns, rtp_timesnap, offset_ns) or None.
         self._ring_anchor_state: Optional[tuple] = None
+        # RTP just past the newest delivered sample; ages the held pairs.
+        self._newest_rtp: Optional[int] = None
         # Spec §11 (2026-09-07): the label-plane anchor provider (the
         # station's verified registration, or None) and the
         # (NativeAnchor, epoch_id) actually written into the ring.
@@ -1397,7 +1400,45 @@ class StreamRecorderV2:
                 f"{self.config.description}: revalidation tick failed: {exc}"
             )
 
+    def _roll_pairs_forward(self) -> None:
+        """Keep every held pair within the counter's signed 32-bit reach.
+
+        The archive writer, the judge and the ring each hold a pair adopted
+        once and read samples as a signed difference from it.  Past 2**31
+        samples (24 h 51 m at 24 kHz) that difference aliases (B4
+        2026-11-28).  Each pair moves along its own line by whole seconds,
+        at half that age.  Runs whether or not radiod's status is fresh.
+        """
+        newest = getattr(self, '_newest_rtp', None)
+        if newest is None:
+            return
+        moved = 0
+        if self.archive_writer is not None:
+            moved = self.archive_writer.roll_mapping_forward(newest)
+        if self._offset_judge is not None and self._judge_source_key:
+            self._offset_judge.roll_pair_forward(self._judge_source_key, newest)
+        state = getattr(self, '_ring_anchor_state', None)
+        if self.ring_buffer is not None and state is not None:
+            sr = int(self.config.sample_rate)
+            s = roll_seconds(state[1], newest, sr)
+            if s:
+                # Same offset as applied: the judge's drift is followed
+                # separately, by _reanchor_ring_if_offset_drifted.
+                self._restore_ring_anchor((
+                    state[0] + s * 1_000_000_000,
+                    (state[1] + s * sr) & 0xFFFFFFFF, state[2]))
+                moved = moved or s
+        if moved:
+            logger.info(
+                f"{self.config.description}: pair moved {moved} s along its "
+                f"line (labels unchanged)")
+
     def _revalidate_radiod_pair_inner(self) -> None:
+        try:
+            self._roll_pairs_forward()
+        except Exception as exc:  # noqa: BLE001 -- must not stop revalidation
+            logger.error(
+                f"{self.config.description}: pair roll-forward failed: {exc}")
         ci = self.channel_info
         if ci is None:
             return
@@ -1784,7 +1825,8 @@ class StreamRecorderV2:
             # at 24 kHz, making any comparison against time.time() unreliable.
             # Always use the OS clock here; the archive writer will correct it.
             system_time = time.time()
-            
+            self._newest_rtp = (resolve_batch_rtp(quality) + len(samples)) & 0xFFFFFFFF
+
             # Calculate gap samples for this batch
             # ka9q-python fills gaps with zeros which breaks phase continuity
             batch_gap_samples = 0

@@ -282,8 +282,9 @@ class TestIntegration:
             
             # Simulate first session
             kalman1 = BroadcastKalmanFilter("WWV_10000", "WWV", 10.0)
+            rng = np.random.default_rng(0)  # unseeded, it failed 1 run in 12
             for i in range(20):
-                kalman1.update(35.0 + np.random.normal(0, 0.5), snr_db=15.0)
+                kalman1.update(35.0 + rng.normal(0, 0.5), snr_db=15.0)
             
             final_state_1 = kalman1.state.copy()
             kalman1.save_state(state_dir)

@@ -189,6 +189,43 @@ def test_adopt_sibling_registration():
     assert acq.registration.method == "adopted"
 
 
+def test_an_adopted_plane_survives_the_next_minute():
+    """SIGMA, 2026-12-15: three channels reset every minute for a day.
+
+    An epoch name is ``ep-<int(offset_s)>`` from this process's own first
+    pair.  Siblings on one radiod run whose offsets straddle a whole second
+    name it differently (ep-1481333706 / ep-1481333707).  adopt() took the
+    sibling's name, so the next minute read as a new counter and dropped
+    the plane, and the channel adopted it again: 180 resets an hour."""
+    acq = RegistrationAcquirer("WWV_20000", SR)
+    audio, label, rtp, m = _minute(0, walk_s=0.0, snr_db=-40.0)
+    assert acq.offer_minute(audio, label, rtp, m, D, "ep-1481333707",
+                            epoch_offset_s=1481333707.1) is None
+    acq.adopt(Registration(
+        counter_epoch_id="ep-1481333706", rtp_ref=rtp, utc_ref=T0,
+        sample_rate=SR, sigma_ms=1.2, channel="fused", verified=True,
+        epoch_offset_s=1481333706.9))
+    assert acq.registration.counter_epoch_id == "ep-1481333707"
+    audio, label, rtp, m = _minute(1, walk_s=0.0, snr_db=-40.0)
+    reg = acq.offer_minute(audio, label, rtp, m, D, "ep-1481333707",
+                           epoch_offset_s=1481333707.1)
+    assert acq.state == acq.STATE_ACQUIRED
+    assert reg is not None and reg.method == "adopted"
+
+
+def test_an_adopted_plane_still_ends_with_its_counter_run():
+    acq = RegistrationAcquirer("WWV_20000", SR)
+    audio, label, rtp, m = _minute(0, walk_s=0.0, snr_db=-40.0)
+    acq.offer_minute(audio, label, rtp, m, D, "ep-100", epoch_offset_s=100.2)
+    acq.adopt(Registration(
+        counter_epoch_id="ep-99", rtp_ref=rtp, utc_ref=T0, sample_rate=SR,
+        sigma_ms=1.2, channel="fused", verified=True, epoch_offset_s=99.9))
+    audio, label, rtp, m = _minute(1, walk_s=0.0, snr_db=-40.0)
+    assert acq.offer_minute(audio, label, rtp, m, D, "ep-5000",
+                            epoch_offset_s=5000.2) is None
+    assert acq.state == acq.STATE_BOOTSTRAP
+
+
 def test_corroborate_moves_the_plane_toward_truth_not_away():
     """C2: timing_error_ms = front_edge - expected (tick_edge_detector.py):
     a POSITIVE residual means the plane's labels ran LATE, so corroborate
@@ -529,3 +566,29 @@ def test_buffer_is_released_when_a_sibling_resolves_the_ambiguity():
     )
     assert acq.resolve_ambiguity(sib, 1_000_000, label.sample0_utc) is not None
     assert acq._buf == []
+
+
+def test_a_counter_wrap_inside_the_buffer_keeps_every_minute():
+    """The 32-bit counter wraps every 49.7 h at 24 kHz.  A plain subtraction
+    then read the newer minutes as older than the first and cut them away, so
+    a weak channel could not acquire until the old minute left the buffer."""
+    acq = RegistrationAcquirer("SHARED_10000", SR)
+    reg = None
+    for k in range(3):
+        audio, label, _, m = _minute(k, walk_s=-0.300, snr_db=-16.0)
+        rtp = (2**32 - 30 * SR + k * 60 * SR) % 2**32
+        reg = acq.offer_minute(audio, label, rtp, m, D, "ep-1")
+    assert reg is not None
+    assert reg.sample0_utc_for(rtp) == pytest.approx(T0 + 120, abs=0.003)
+
+
+def test_a_minute_from_before_a_gap_leaves_the_buffer():
+    """A join across a gap pads it with zeros: 115 MB for these ten minutes,
+    and the fold reads only the old end, never the good minute."""
+    acq = RegistrationAcquirer("SHARED_10000", SR)
+    audio, label, rtp, m = _minute(0, walk_s=0.250, stations={})
+    assert acq.offer_minute(audio, label, rtp, m, D, "ep-1") is None
+    audio, label, rtp, m = _minute(10, walk_s=0.250, snr_db=20.0)
+    reg = acq.offer_minute(audio, label, rtp, m, D, "ep-1")
+    assert reg is not None
+    assert reg.sample0_utc_for(rtp) == pytest.approx(T0 + 600, abs=0.002)

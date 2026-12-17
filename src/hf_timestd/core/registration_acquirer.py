@@ -23,6 +23,8 @@ Sign convention (pinned in the plan's Global Constraints):
 
 from __future__ import annotations
 
+import calendar
+import datetime
 import logging
 import math
 from dataclasses import dataclass, replace
@@ -34,6 +36,7 @@ from scipy.signal import butter, sosfiltfilt
 
 from .counter_epoch_tracker import COUNTER_EPOCH_SKEW_ALLOWANCE_S, COUNTER_EPOCH_STEP_S
 from .tick_edge_detector import TickEdgeDetector
+from .wwv_minute_code import MinuteCode, read_minute_code
 
 logger = logging.getLogger(__name__)
 
@@ -591,7 +594,18 @@ def marker_in_envelope(
     b = centre + half + L
     if a < 0 or b > len(env):
         return None
-    seg = env[a:b]
+    found = _marker_onset(env[a:b], sample_rate)
+    if found is None:
+        return None
+    onset, snr_db = found
+    return ((a + onset) / sample_rate) - (minute_utc - sample0_utc_label), snr_db
+
+
+def _marker_onset(seg: np.ndarray, sample_rate: int) -> Optional[Tuple[int, float]]:
+    """The 800 ms marker's onset in ``seg`` (samples) and its SNR, or None."""
+    bin_len = max(1, int(round(sample_rate * MARKER_BIN_S)))
+    window_bins = int(round(MARKER_LEN_S / MARKER_BIN_S))
+    L = window_bins * bin_len
     # Score is a sliding MEDIAN over the 800 ms window, taken on a 1 ms
     # decimation of the envelope -- not a windowed MEAN over the raw
     # envelope, and not a ratio against the raw envelope's per-sample
@@ -624,8 +638,53 @@ def marker_in_envelope(
     win = seg[onset_bin_sample : onset_bin_sample + L]
     thr = baseline + 0.5 * (np.max(win) - baseline)
     rise = int(np.argmax(win > thr))
-    onset_sample = a + onset_bin_sample + rise
-    return (onset_sample / sample_rate) - (minute_utc - sample0_utc_label), snr_db
+    return onset_bin_sample + rise, snr_db
+
+
+# The whole-minute search runs on 10 ms bins: a 5 ms tick fills one or two
+# of the 80 bins a marker fills, and the search costs a few milliseconds.
+_WIDE_BIN_S = 0.010
+# A marker stands alone.  The window that starts this long before or after
+# it lies wholly outside it and may hold at most this share of its level.
+_WIDE_CLEAR_S = 0.900
+_WIDE_CLEAR_SHARE = 0.25
+
+
+def marker_anywhere(env: np.ndarray, sample_rate: int) -> Optional[Tuple[float, float]]:
+    """The 800 ms minute marker anywhere in ``env``: (onset in seconds from
+    the first sample, SNR dB), or None.
+
+    ``marker_in_envelope`` looks where the label puts the marker.  This one
+    asks where the marker stands when it is not there.  It must tell the
+    marker from a long tone: WWV's 500 Hz tone lasts 45 s, and an envelope
+    detector turns part of it into 1000 Hz.  So the level just before and
+    just after has to fall away."""
+    n_bin = int(round(sample_rate * _WIDE_BIN_S))
+    n = len(env) // n_bin
+    w = int(round(MARKER_LEN_S / _WIDE_BIN_S))
+    if n <= w:
+        return None
+    level = np.asarray(env[: n * n_bin]).reshape(n, n_bin).mean(axis=1)
+    score = np.median(np.lib.stride_tricks.sliding_window_view(level, w), axis=1)
+    score = score - np.median(level)
+    gap = int(round(_WIDE_CLEAR_S / _WIDE_BIN_S))
+    beside = np.full(len(score), -np.inf)
+    beside[gap:] = score[:-gap]
+    beside[:-gap] = np.maximum(beside[:-gap], score[gap:])
+    alone = np.where(beside <= _WIDE_CLEAR_SHARE * score, score, -np.inf)
+    k = int(np.argmax(alone))
+    if not alone[k] > 0:
+        return None
+    a = max(0, int((k * _WIDE_BIN_S - MARKER_SEARCH_HALF_S) * sample_rate))
+    b = int((k * _WIDE_BIN_S + MARKER_SEARCH_HALF_S + MARKER_LEN_S) * sample_rate)
+    found = _marker_onset(env[a:b], sample_rate)
+    if found is None:
+        return None
+    onset, snr_db = found
+    onset_s = (a + onset) / sample_rate
+    if abs(onset_s - k * _WIDE_BIN_S) > 5 * _WIDE_BIN_S:
+        return None
+    return onset_s, snr_db
 
 
 MARKER_HYPOTHESIS_AGREE_MS = 10.0
@@ -995,6 +1054,27 @@ SELF_TAIL_KEEP_S = 5.0
 # exactly half a second from its expected delay wraps to +500.0 ms, which
 # is no whole second; a true whole second reads near 1000 ms.
 WHOLE_SECOND_GUARD_MS = 900.0
+# The time code condemns a plane on this many readings that name the same
+# wrong minute, within this span, with no right reading between them.  On
+# recordings one reading in twenty or thirty comes out wrong, by one bit and
+# never twice by the same amount.
+MINUTE_CODE_READINGS = 3
+MINUTE_CODE_SPAN_S = 15 * 60
+# Two planes closer than this are one plane to a refusal.
+REFUSED_SAME_PLANE_S = 0.5
+
+
+def _minute_code_error(minute_utc: int, code: MinuteCode) -> Tuple[int, bool]:
+    """Minutes by which ``minute_utc`` runs ahead of what the code says, and
+    whether the code's day took part.  Without the day, whole days stay
+    unseen."""
+    t = datetime.datetime.fromtimestamp(int(minute_utc), datetime.timezone.utc)
+    off = t.hour * 60 + t.minute - code.minute_of_day
+    if code.day_of_year is None:
+        return (off + 720) % 1440 - 720, False
+    year = 1440 * (366 if calendar.isleap(t.year) else 365)
+    off += 1440 * (t.timetuple().tm_yday - code.day_of_year)
+    return (off + year // 2) % year - year // 2, True
 
 
 class RegistrationAcquirer:
@@ -1052,6 +1132,12 @@ class RegistrationAcquirer:
         # counter epoch, a map step, a failed verification) drops it.
         self._acq_k_int: Optional[int] = None
         self._overruling_second: Optional[int] = None
+        # The plane the marker or the time code refused: {"rtp", "utc",
+        # "by", "whole_days"}.  It outlives ``reset``: the label that named the wrong
+        # time is still there and would build the same plane again.
+        self._refused: Optional[Dict[str, object]] = None
+        # (minute, minutes off, day read) of the time code's recent readings
+        self._code_errors: List[Tuple[int, int, bool]] = []
         # Task 7: this channel's counter map, as the recorder last
         # published it (``note_counter_map``).  It survives ``reset``: the
         # map describes the counter, not the plane.
@@ -1083,6 +1169,7 @@ class RegistrationAcquirer:
         self._acq_k_int = None
         self._self_marker_k = {}
         self._self_marker_logged = {}
+        self._code_errors = []
 
     @property
     def state(self) -> str:
@@ -1135,11 +1222,20 @@ class RegistrationAcquirer:
         derived plane -- otherwise an adopted echo of the fusion re-enters
         the next fusion as if it were independent corroborating evidence,
         understating sigma by sqrt(n_adopters+1) (T3 self-registration
-        review, C1, 2026-09-06)."""
-        self._reg = self._stamped(Registration(
-            **{**reg.__dict__, "channel": self.channel, "method": "adopted"}
-        ))
-        self._epoch = reg.counter_epoch_id
+        review, C1, 2026-09-06).
+
+        This channel also keeps its own name for the counter epoch.  Each
+        process rounds its own first pair to name it, so siblings on one
+        run can differ by a second; under the donor's name the next
+        ``offer_minute`` saw a new counter and dropped the plane, every
+        minute (SIGMA 2026-12-15, 180 resets an hour)."""
+        own = {"channel": self.channel, "method": "adopted"}
+        if self._epoch is not None:
+            own["counter_epoch_id"] = self._epoch
+            if not math.isnan(self._epoch_offset_s):
+                own["epoch_offset_s"] = self._epoch_offset_s
+        self._reg = self._stamped(Registration(**{**reg.__dict__, **own}))
+        self._epoch = self._reg.counter_epoch_id
         self._state = self.STATE_ACQUIRED
         self._buf.clear()
         self._bad_minutes = 0
@@ -1324,6 +1420,7 @@ class RegistrationAcquirer:
         on it.  NaN keeps the pre-C1 id-string behaviour."""
         if self._epoch is not None and counter_epoch_id != self._epoch:
             self.reset(f"counter epoch {self._epoch} -> {counter_epoch_id}")
+            self._refused = None
         elif self._epoch_stepped(epoch_offset_s):
             # The id string is only ``ep-<int(offset_s)>`` (C1), so a
             # re-anchor that moves the mapping DOWN by 0.5-1.0 s opens a new
@@ -1337,6 +1434,7 @@ class RegistrationAcquirer:
             )
         self._epoch = counter_epoch_id
         self._epoch_offset_s = float(epoch_offset_s)
+        self._advance_refusal(start_rtp)
         if self._state == self.STATE_ACQUIRED and self._reg is not None:
             return self._reg
         self._buf.append(
@@ -1347,7 +1445,13 @@ class RegistrationAcquirer:
                 int(minute_utc),
             )
         )
-        self._buf = self._buf[-3:]
+        # A minute from before a gap leaves: the join would pad the whole gap
+        # with zeros, and the fold reads only the oldest 180 s.
+        self._buf = [
+            b
+            for b in self._buf[-3:]
+            if 0 <= _rtp_signed_delta(start_rtp, b[2]) < 180 * self.sample_rate
+        ]
         return self._try_acquire(expected_delays_s)
 
     def _epoch_stepped(self, epoch_offset_s: float) -> bool:
@@ -1367,7 +1471,7 @@ class RegistrationAcquirer:
         pieces = []
         for audio, s_lbl, rtp, _ in self._buf:
             # gap/overlap between consecutive buffers, in samples, from RTP
-            want = rtp - rtp0
+            want = _rtp_signed_delta(rtp, rtp0)
             have = sum(len(p) for p in pieces)
             if want > have:
                 pieces.append(np.zeros(want - have))
@@ -1576,6 +1680,13 @@ class RegistrationAcquirer:
                 f"second stays overruled"
             )
         corr = h.correction_s + k_int
+        if self._still_refused(
+            s0 + corr, rtp0, expected_delays_s[st0],
+            marker_agrees=(mk is not None and marker_resolved and k_int == 0
+                           and dec.agrees
+                           and mk[1] >= MARKER_INT_SECOND_MIN_SNR_DB),
+        ):
+            return None
         if named is not None:
             # The marker RESOLVED the ambiguity: the hypotheses it did not
             # name are excluded, not still open (as on the
@@ -1626,6 +1737,100 @@ class RegistrationAcquirer:
             f"stations {[a[0] for a in h.assignments]}, fold {n_sec} s"
         )
         return self._reg
+
+    # ── a refused plane ────────────────────────────────────────────
+    @property
+    def refused_by(self) -> Optional[str]:
+        """What refused the plane this acquirer stays off; None without one."""
+        return None if self._refused is None else str(self._refused["by"])
+
+    def refuses(self, plane: Registration, at_rtp: int) -> bool:
+        """Is ``plane`` the one this channel's marker or time code refused?"""
+        r = self._refused
+        if r is None:
+            return False
+        at_rtp = int(at_rtp) & 0xFFFFFFFF
+        held = r["utc"] + _rtp_signed_delta(at_rtp, r["rtp"]) / self.sample_rate
+        return abs(plane.sample0_utc_for(at_rtp) - held) < REFUSED_SAME_PLANE_S
+
+    def _still_refused(
+        self, utc: float, rtp: int, delay_s: float, *, marker_agrees: bool
+    ) -> bool:
+        """May the plane that puts ``utc`` at ``rtp`` be acquired again?
+
+        A plane somewhere else may: the label has moved.  The same plane may
+        only once the witness that refused it agrees with it, so a false
+        refusal ends by itself and silence ends nothing."""
+        r = self._refused
+        if r is None:
+            return False
+        rtp = int(rtp) & 0xFFFFFFFF
+        held = r["utc"] + _rtp_signed_delta(rtp, r["rtp"]) / self.sample_rate
+        if abs(utc - held) >= REFUSED_SAME_PLANE_S:
+            logger.info(
+                f"[{self.channel}] the label moved {utc - held:+.3f} s; the "
+                f"plane the {r['by']} refused no longer stands in the way"
+            )
+            self._refused = None
+            return False
+        agrees = marker_agrees
+        if r["by"] == "time code":
+            audio, _lbl, start_rtp, minute = self._buf[-1]
+            first = utc + _rtp_signed_delta(start_rtp, rtp) / self.sample_rate
+            code = read_minute_code(audio, self.sample_rate, minute - first + delay_s)
+            agrees = False
+            if code is not None:
+                off, with_day = _minute_code_error(minute, code)
+                # A plane whole days off matches the clock digits as it
+                # stands; only a reading with the day can clear that one.
+                agrees = off == 0 and (with_day or not r["whole_days"])
+        if agrees:
+            logger.info(
+                f"[{self.channel}] the {r['by']} now agrees with the plane it "
+                f"refused; acquiring it again"
+            )
+            self._refused = None
+            return False
+        return True
+
+    def _advance_refusal(self, start_rtp: int) -> None:
+        """Carry the refused plane to this minute, heard or not, so the
+        counter's signed reach (24.85 h at 24 kHz) never loses it.  The
+        comparison is half a second wide; a minute's rounding is nothing."""
+        r = self._refused
+        if r is None:
+            return
+        rtp = int(start_rtp) & 0xFFFFFFFF
+        r["utc"] += _rtp_signed_delta(rtp, r["rtp"]) / self.sample_rate
+        r["rtp"] = rtp
+
+    def _whole_minutes_off(
+        self, full: np.ndarray, label0: float, minute_utc: int,
+        expected_delays_s: Dict[str, float],
+    ) -> int:
+        """Minutes by which the time code says the held plane runs late,
+        once ``MINUTE_CODE_READINGS`` readings say the same; else 0."""
+        delays = [d for s, d in expected_delays_s.items() if s in MARKER_STATIONS]
+        if not delays:
+            return 0
+        code = read_minute_code(
+            full, self.sample_rate, minute_utc - label0 + float(min(delays)))
+        if code is None:
+            return 0
+        off, with_day = _minute_code_error(minute_utc, code)
+        seen = [e for e in self._code_errors
+                if 0 < minute_utc - e[0] <= MINUTE_CODE_SPAN_S]
+        if off == 0:
+            # Without the day, agreement on the clock says nothing about a
+            # plane that looks whole days off.
+            self._code_errors = (
+                [e for e in seen if e[1] % 1440 == 0] if not with_day else [])
+            return 0
+        seen.append((minute_utc, off, with_day))
+        self._code_errors = seen = seen[-MINUTE_CODE_READINGS:]
+        if len(seen) < MINUTE_CODE_READINGS or len({e[1] for e in seen}) > 1:
+            return 0
+        return off
 
     def resolve_ambiguity(
         self,
@@ -1708,10 +1913,13 @@ class RegistrationAcquirer:
         subtracts.
 
         Ticks repeat every second, so no fold can see a plane that is off
-        by a whole second.  The minute marker, searched on the same plane,
-        can.  A whole second the marker implies on two consecutive minutes,
-        at ``MARKER_INT_SECOND_MIN_SNR_DB`` or better and no larger than
-        ``MARKER_INT_SECOND_MAX_K``, belongs to the PLANE, not to the one
+        by a whole second.  The minute marker can, looked for first where
+        the plane puts it and then through the whole minute
+        (``marker_anywhere``).  The marker repeats every minute, so only the
+        time code (``_whole_minutes_off``) sees a plane whole minutes off.
+        Whole seconds the marker implies on two consecutive minutes, at
+        ``MARKER_INT_SECOND_MIN_SNR_DB`` or better, or whole minutes the
+        code names three times, belong to the PLANE, not to the one
         station whose marker showed it: it becomes 1000 ms per second on
         EVERY station's residual this minute, so ``verify`` rejects and
         ``corroborate`` resets (both refuse any residual past
@@ -1759,6 +1967,7 @@ class RegistrationAcquirer:
         label0 = self._reg.sample0_utc_for((start_rtp - n_run) & 0xFFFFFFFF)
         envelopes = band_envelopes(full, sr)
         n_full = len(full)
+        minutes_off = self._whole_minutes_off(full, label0, m, expected_delays_s)
         del full
         offset_s = n_run / sr
         n_seconds = len(audio) // sr
@@ -1843,6 +2052,9 @@ class RegistrationAcquirer:
         k = next(iter(confirmed.values()), 0)
         if not confirmed:
             self._self_marker_logged.pop("__plane__", None)
+        if k == 0:
+            # ``k`` counts seconds the plane runs EARLY.
+            k = -60 * minutes_off
         out: Dict[str, MinuteArrival] = {}
         for s, r_s in fracs.items():
             p = chosen[s]
@@ -1902,8 +2114,14 @@ class RegistrationAcquirer:
             mk = marker_in_envelope(env, sr, label0, mm)
             if mk is not None:
                 break
-        if mk is None:
-            return 0
+        far_found = mk is None
+        if far_found:
+            # Not where the label puts it: look through the whole minute.
+            far = marker_anywhere(env, sr)
+            if far is None or not far[1] >= MARKER_INT_SECOND_MIN_SNR_DB:
+                return 0
+            off = far[0] + label0 - minute_utc
+            mk = ((off + 30.0) % 60.0 - 30.0, far[1])
         mk_off, mk_snr = mk
         predicted_s = delay_s + residual_s
         miss_ms = wrap_half_second(mk_off - predicted_s) * 1000.0
@@ -1916,6 +2134,8 @@ class RegistrationAcquirer:
                 f"(SNR {mk_snr:.1f} dB) does not stand on {station}'s ticks "
                 f"on the held plane ({predicted_s * 1000:+.1f} ms, "
                 f"{miss_ms:+.1f} ms off); ignored, never applied",
+                # A stray burst somewhere in the minute is no news.
+                level=logging.INFO if far_found else logging.WARNING,
             )
             return 0
         k = integer_second_correction(mk_off, delay_s, -residual_s)
@@ -1927,8 +2147,6 @@ class RegistrationAcquirer:
         confirmed = prev is not None and prev == (minute_utc - 60, k)
         if not (float(mk_snr) >= MARKER_INT_SECOND_MIN_SNR_DB):
             why = f"SNR {mk_snr:.1f} dB under {MARKER_INT_SECOND_MIN_SNR_DB:.0f} dB"
-        elif abs(k) > MARKER_INT_SECOND_MAX_K:
-            why = f"more than {MARKER_INT_SECOND_MAX_K} s"
         elif not confirmed:
             why = "awaiting a second consecutive minute"
         else:
@@ -1994,8 +2212,12 @@ class RegistrationAcquirer:
         # every station, so the stations agree; if they do not, keep none.
         fix = None
         whole = {int(round(e / 1000.0)) for e in bad.values()}
-        if self._acq_k_int is not None and len(whole) == 1:
-            fix = self._acq_k_int - whole.pop()
+        off_s = whole.pop() if len(whole) == 1 else None
+        if off_s is not None and abs(off_s) > MARKER_INT_SECOND_MAX_K:
+            self._refuse_held_plane(off_s)
+            return True
+        if self._acq_k_int is not None and off_s is not None:
+            fix = self._acq_k_int - off_s
         # Fix round 2 (MINOR 4): on an ADOPTED plane the service names the
         # event a CONFLICT with the donors, a line that carries these
         # ~±1000 ms residuals; the reset stays at INFO there, as in
@@ -2007,6 +2229,31 @@ class RegistrationAcquirer:
         )
         self._overruling_second = fix
         return True
+
+    def _refuse_held_plane(self, off_s: int) -> None:
+        """The marker or the time code says the held plane sits ``off_s``
+        seconds late.  Drop it and stay off it.  One second may be repaired
+        from the marker; more than that says the host clock was wrong when
+        radiod started, and nothing here repairs a clock."""
+        reg = self._reg
+        if off_s % 60 == 0:
+            by, says = "time code", f"{off_s // 60:+d} min"
+        else:
+            by, says = "minute marker", f"{off_s:+d} s"
+        # A second the marker already repaired stays repaired, or the next
+        # plane would stand a second from the one refused here.
+        fix = self._acq_k_int or None
+        loud = reg.method != "adopted"
+        rtp, utc = reg.rtp_ref, reg.utc_ref
+        self.reset(
+            f"held plane refused: the {by} says it runs {says} off; the host "
+            f"clock was probably wrong when radiod started.  T3 stays off this "
+            f"plane until the label moves or the {by} agrees with it",
+            loud=loud,
+        )
+        self._refused = {"rtp": int(rtp) & 0xFFFFFFFF, "utc": float(utc), "by": by,
+                         "whole_days": off_s % 86400 == 0}
+        self._overruling_second = fix
 
     # ── verification ───────────────────────────────────────────────
     def verify(self, residuals_ms: Dict[str, Tuple[float, float]]) -> str:

@@ -286,14 +286,14 @@ class TestCrossBenchGate:
         judge = make_judge(clock, tmp_path, [t4, t5, t6])
         register_healthy(judge, clock)
         judge.tick()
-        assert tier_of(judge) == "T5"      # highest CONSISTENT tier
+        assert tier_of(judge) == "T4"      # highest CONSISTENT tier
         snap = read_json(tmp_path / "offset_judge.json")
         c = snap["cross_bench_conflict"]
-        assert c["upper"] == "T6" and c["lower"] == "T5"
+        assert c["upper"] == "T6" and c["lower"] == "T4"
 
     def test_reference_loss_does_not_admit_blocked_candidate(self, tmp_path):
-        """T5 (the reference) dies while a biased T6 is blocked: the
-        gate re-references the next lower tier (T4) instead of letting
+        """T4 (the reference) dies while a biased T6 is blocked: the
+        gate re-references the next lower tier (T5) instead of letting
         the candidate through on the degrade path."""
         clock = FakeClock()
         t4 = FakeBench(clock, tier="T4", sigma_ns=1e5)
@@ -303,15 +303,15 @@ class TestCrossBenchGate:
         judge = make_judge(clock, tmp_path, [t4, t5, t6])
         register_healthy(judge, clock)
         judge.tick()
-        assert tier_of(judge) == "T5"
+        assert tier_of(judge) == "T4"
         t6.available = True
         tick_n(judge, clock, 4)
-        assert tier_of(judge) == "T5"      # blocked, as above
-        t5.available = False               # reference lost
+        assert tier_of(judge) == "T4"      # blocked, as above
+        t4.available = False               # reference lost
         tick_n(judge, clock, 1)
-        assert tier_of(judge) == "T4"      # NOT the biased T6
+        assert tier_of(judge) == "T5"      # NOT the biased T6
         snap = read_json(tmp_path / "offset_judge.json")
-        assert snap["cross_bench_conflict"]["lower"] == "T4"
+        assert snap["cross_bench_conflict"]["lower"] == "T5"
 
     def test_degrade_on_loss_unchanged_and_immediate(self, tmp_path):
         clock = FakeClock()
@@ -362,46 +362,48 @@ class TestCrossBenchGate:
 class TestPrecisionNonRegression:
     """Sigma non-regression clause: a voluntary upgrade must not
     materially regress the judge's precision (the AC0G-B4 deploy
-    shape: T4 chrony at ~200 µs vs the stream-arrival T5 pairing's
-    25 ms floor — tier-rank adoption would widen the k*sigma
-    violation bound ~100x and stop flagging ms-scale anomalies)."""
+    shape: T4 chrony at ~200 µs vs a stream-arrival pairing's 25 ms
+    floor — tier-rank adoption would widen the k*sigma violation bound
+    ~100x and stop flagging ms-scale anomalies).  The wide candidate
+    here is a T6 with no edge precision; it was a T5 until T4 came to
+    outrank T5 (2026-12-16)."""
 
-    def _t4_incumbent_wide_t5(self, clock, tmp_path, t5_sigma=25e6, **cfg):
+    def _t4_incumbent_wide_t6(self, clock, tmp_path, t6_sigma=25e6, **cfg):
         t4 = FakeBench(clock, tier="T4", sigma_ns=2e5)     # ~200 us chrony
-        t5 = FakeBench(clock, tier="T5", sigma_ns=t5_sigma,
+        t6 = FakeBench(clock, tier="T6", sigma_ns=t6_sigma,
                        available=False)                    # agreeing, wide
-        judge = make_judge(clock, tmp_path, [t4, t5], **cfg)
+        judge = make_judge(clock, tmp_path, [t4, t6], **cfg)
         register_healthy(judge, clock)
         judge.tick()
         assert tier_of(judge) == "T4"
-        t5.available = True
-        return judge, t4, t5
+        t6.available = True
+        return judge, t4, t6
 
     def test_wide_sigma_candidate_refused_over_tight_incumbent(self, tmp_path):
         clock = FakeClock()
-        judge, t4, t5 = self._t4_incumbent_wide_t5(clock, tmp_path)
+        judge, t4, t6 = self._t4_incumbent_wide_t6(clock, tmp_path)
         tick_n(judge, clock, 6)            # >> upgrade_polls
         assert tier_of(judge) == "T4"      # precision hold, not adopted
         snap = read_json(tmp_path / "offset_judge.json")
         h = snap["precision_hold"]
-        assert h["candidate"] == "T5" and h["incumbent"] == "T4"
+        assert h["candidate"] == "T6" and h["incumbent"] == "T4"
         assert h["sigma_candidate_ns"] == pytest.approx(25e6, rel=1e-3)
         assert h["sigma_incumbent_ns"] == pytest.approx(2e5, rel=1e-3)
         # A hold is not a cross-bench fault; the refused bench stays
         # under shadow measurement.
         assert snap["cross_bench_conflict"] is None
-        assert snap["shadow_residuals"]["T5"]["vs_tier"] == "T4"
+        assert snap["shadow_residuals"]["T6"]["vs_tier"] == "T4"
 
     def test_hold_warning_rate_limited_and_not_critical(self, tmp_path, caplog):
         clock = FakeClock()
-        judge, t4, t5 = self._t4_incumbent_wide_t5(clock, tmp_path)
+        judge, t4, t6 = self._t4_incumbent_wide_t6(clock, tmp_path)
         with caplog.at_level(logging.WARNING, logger=oj.__name__):
             tick_n(judge, clock, 5)        # 50 s < 60 s log interval
         holds = [r for r in caplog.records
                  if "PRECISION HOLD" in r.message]
         assert len(holds) == 1             # rate-limited to one
         assert holds[0].levelno == logging.WARNING   # a hold, not a fault
-        assert "T5" in holds[0].message and "T4" in holds[0].message
+        assert "T6" in holds[0].message and "T4" in holds[0].message
         caplog.clear()
         with caplog.at_level(logging.WARNING, logger=oj.__name__):
             tick_n(judge, clock, 7)        # crosses the 60 s interval
@@ -409,23 +411,23 @@ class TestPrecisionNonRegression:
 
     def test_adopted_when_sigma_within_margin(self, tmp_path):
         clock = FakeClock()
-        judge, t4, t5 = self._t4_incumbent_wide_t5(
-            clock, tmp_path, t5_sigma=3.5e5)   # 1.75x <= margin 2.0
+        judge, t4, t6 = self._t4_incumbent_wide_t6(
+            clock, tmp_path, t6_sigma=3.5e5)   # 1.75x <= margin 2.0
         tick_n(judge, clock, 2)
         assert tier_of(judge) == "T4"      # hysteresis still applies
         tick_n(judge, clock, 1)
-        assert tier_of(judge) == "T5"
+        assert tier_of(judge) == "T6"
         snap = read_json(tmp_path / "offset_judge.json")
         assert snap["precision_hold"] is None
 
     def test_adopted_regardless_on_incumbent_loss(self, tmp_path):
         clock = FakeClock()
-        judge, t4, t5 = self._t4_incumbent_wide_t5(clock, tmp_path)
+        judge, t4, t6 = self._t4_incumbent_wide_t6(clock, tmp_path)
         tick_n(judge, clock, 4)
         assert tier_of(judge) == "T4"      # held while T4 answers
         t4.available = False               # incumbent dies
         tick_n(judge, clock, 1)
-        assert tier_of(judge) == "T5"      # wide honest bench beats none
+        assert tier_of(judge) == "T6"      # wide honest bench beats none
         snap = read_json(tmp_path / "offset_judge.json")
         assert snap["precision_hold"] is None   # hold released on adoption
 
@@ -473,26 +475,26 @@ class TestPrecisionNonRegression:
     def test_margin_configurable(self, tmp_path):
         clock = FakeClock()
         assert make_judge(clock, tmp_path, []).sigma_regression_margin == 2.0
-        judge, t4, t5 = self._t4_incumbent_wide_t5(
+        judge, t4, t6 = self._t4_incumbent_wide_t6(
             clock, tmp_path, sigma_regression_margin=1000.0)
         assert judge.sigma_regression_margin == 1000.0
         tick_n(judge, clock, 3)            # 25e6 <= 2e5 * 1000 -> admitted
-        assert tier_of(judge) == "T5"
+        assert tier_of(judge) == "T6"
 
     def test_hold_released_when_candidate_sigma_tightens(self, tmp_path):
         """A DCD-grounded pairing (or converged bench) tightening its
         sigma lifts the hold; adoption then needs the full window."""
         clock = FakeClock()
-        judge, t4, t5 = self._t4_incumbent_wide_t5(clock, tmp_path)
+        judge, t4, t6 = self._t4_incumbent_wide_t6(clock, tmp_path)
         tick_n(judge, clock, 4)
         assert tier_of(judge) == "T4"
-        t5.sigma_ns = 3e5                  # tightens to 1.5x incumbent
+        t6.sigma_ns = 3e5                  # tightens to 1.5x incumbent
         tick_n(judge, clock, 1)
         assert tier_of(judge) == "T4"      # window restarts
         snap = read_json(tmp_path / "offset_judge.json")
         assert snap["precision_hold"] is None
         tick_n(judge, clock, 2)
-        assert tier_of(judge) == "T5"
+        assert tier_of(judge) == "T6"
 
 
 # ────────────────────────────────────────────────────────────────────
@@ -513,7 +515,7 @@ class TestPrecisionNonRegression:
         as the candidate's current precision.
         """
         clock = FakeClock()
-        judge, t4, t5 = self._t4_incumbent_wide_t5(clock, tmp_path)
+        judge, t4, t6 = self._t4_incumbent_wide_t6(clock, tmp_path)
         tick_n(judge, clock, 6)
         assert read_json(tmp_path / "offset_judge.json")[
             "precision_hold"]["sigma_candidate_ns"] == pytest.approx(25e6,
@@ -521,8 +523,8 @@ class TestPrecisionNonRegression:
 
         # The candidate's sigma is measured honestly now, and that same
         # honesty exposes a real disagreement — so the CROSS gate blocks.
-        t5.sigma_ns = 1e5
-        t5.bench_error_s = 0.012
+        t6.sigma_ns = 1e5
+        t6.bench_error_s = 0.012
         tick_n(judge, clock, 3)
 
         snap = read_json(tmp_path / "offset_judge.json")
@@ -702,7 +704,7 @@ class TestT5BenchDecoupling:
 
 
 class TestJudgeTierViaFallback:
-    def test_judge_reaches_t5_when_agreeing_with_t4(self, tmp_path):
+    def test_judge_reaches_t5_when_t4_goes(self, tmp_path):
         clock = FakeClock()
         cr = make_core(clock)
         add_fallback(cr, clock, "WWV_10_MHz")
@@ -712,15 +714,19 @@ class TestJudgeTierViaFallback:
                                    mono_fn=clock.mono))
         register_healthy(judge, clock)
         judge.tick()
+        assert tier_of(judge) == "T4"      # T4 outranks T5
+        t4.available = False
+        judge.tick()                       # same instant: the arrival is fresh
         assert tier_of(judge) == "T5"      # fallback-grounded T5 judged
         snap = read_json(tmp_path / "offset_judge.json")
         assert snap["cross_bench_conflict"] is None
         assert snap["judge"]["bench_detail"]["source"] == "stream:WWV_10_MHz"
 
     def test_judge_stays_t4_when_fallback_t5_disagrees(self, tmp_path):
-        """The gate applies to the fallback-grounded T5 exactly as to
-        any candidate: a 0.2 s disagreement (> 5*sqrt(sigma^2 sums)
-        with the T5 latency floor of 25 ms) blocks advancement."""
+        """A T5 0.2 s away from T4 neither displaces T4 nor keeps it
+        from being adopted.  The gap stays on show as T5's shadow
+        residual; it is no conflict, since T5 vouches for nothing
+        while T4 answers."""
         clock = FakeClock()
         cr = make_core(clock)
         add_fallback(cr, clock, "WWV_10_MHz")
@@ -732,8 +738,6 @@ class TestJudgeTierViaFallback:
         judge.tick()
         assert tier_of(judge) == "T4"
         snap = read_json(tmp_path / "offset_judge.json")
-        c = snap["cross_bench_conflict"]
-        assert c["upper"] == "T5" and c["lower"] == "T4"
-        assert c["delta_ns"] == pytest.approx(-0.2e9, rel=1e-2)
+        assert snap["cross_bench_conflict"] is None
         assert snap["shadow_residuals"]["T5"]["shadow_residual_ns"] == \
             pytest.approx(-0.2e9, rel=1e-2)

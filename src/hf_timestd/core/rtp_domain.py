@@ -58,3 +58,21 @@ class RtpUnwrapper:
         else:
             self._last = self._last + wrapped_signed32(v - self._last)
         return self._last
+
+
+#: Move a held (time, rtp) pair forward once the counter stands this far
+#: past it.  Readers take the difference as signed 32 bits, so a pair fails
+#: at 2**31 samples (24 h 51 m at 24 kHz).  Half of that leaves 12 h of
+#: 60 s ticks in which to act.
+ROLL_AFTER_SAMPLES = 1 << 30
+
+
+def roll_seconds(rtp_ref: int, newest_rtp: int, sample_rate: int) -> int:
+    """Whole seconds to move a pair at ``rtp_ref`` along its own line.
+
+    0 while the pair is young, or when ``newest_rtp`` lies behind it.
+    Whole seconds keep the move exact: ``s`` seconds is ``s * sample_rate``
+    counts, so every sample keeps its UTC.
+    """
+    ahead = wrapped_signed32(int(newest_rtp) - int(rtp_ref))
+    return ahead // int(sample_rate) if ahead >= ROLL_AFTER_SAMPLES else 0

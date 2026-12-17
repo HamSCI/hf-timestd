@@ -1562,3 +1562,35 @@ def test_a_sibling_joining_at_a_new_plane_is_a_warning(tmp_path, caplog):
     loud = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
     assert len(loud) == 1, loud
     assert "WWV_25000" in loud[0] and "WWV_15000" in loud[0]
+
+
+def test_a_refused_plane_is_published_as_refused_and_no_sibling_brings_it_back(tmp_path):
+    """The host clock was 10 s fast when radiod started: the marker stands
+    10 s from its label.  This channel gives the plane up, says why in the
+    summary, and does not adopt the same plane from a sibling that has no
+    marker to check it with."""
+    svc = _service(tmp_path)
+    late = 10.0
+    for k in range(8):
+        bt = _minute(svc, k, walk=late)
+    assert svc.acquirer.registration is None
+    assert bt.origin_source == "label"
+    s = svc.reg_store.read_summary()
+    assert s["state"] == "BOOTSTRAP"
+    assert s["standalone_reason"] == "plane_refused_by_minute_marker"
+
+    k = 8
+    rtp = 1_000_000 + k * 60 * SR
+    sib = ra_registration(rtp, T0 + 60 * k + late, "WWV_15000")
+    svc.reg_store.write_channel(sib, "ACQUIRED", {})
+    bt = _minute(svc, k, walk=late)
+    assert svc.acquirer.registration is None
+    assert bt.origin_source == "label"
+
+
+def ra_registration(rtp, utc, channel):
+    from hf_timestd.core.registration_acquirer import Registration
+    return Registration(
+        counter_epoch_id="ep-x", rtp_ref=rtp, utc_ref=utc, sample_rate=SR,
+        sigma_ms=1.0, channel=channel, stations=("WWV",), verified=True,
+        rtp_domain=channel, counter_map=_SIB_MAP.rolled_forward(rtp))

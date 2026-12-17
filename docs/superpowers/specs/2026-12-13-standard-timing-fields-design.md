@@ -27,18 +27,30 @@ and later the PSWS uploads all say the same thing the same way.  Nothing is remo
 | `time_floor_source` | `chain-delay`, `chain-model`, `placeholder`, `method` | Where the Type B floor came from: the station's own measured chain record (T6), a chain modelled from typical values plus its reported cables (T6), a placeholder, or the method's table value |
 | `traceability_ref` | string or null | The station-facts record of its timing chain (option D); null until that dataset exists |
 
+Beside these nine, the snapshot carries `chain_delay_ns` (2026-12-16, Michael): the pulse-path delay its
+labels already contain, or null.  It comes from the recorder, not from `standard_timing()`, because only the
+recorder knows what its anchor applied.
+
 ## The mapping from today's labels
 
 | T-level | `time_source` | `clock_state` | `time_method` | Type B floor in u_c |
 |---|---|---|---|---|
 | T6 | GNSS | locked | `hamsci:injected-pulse-calibration` | per station, below |
-| T5 | GNSS | locked | `hamsci:host-pps` | 0.5 ms (USB delivery) |
-| T4 | GNSS (the LAN server's source) | locked | `hamsci:ptp-lan` where PTP is present, else `hamsci:ntp-lan-stratum1` | 1 ms |
+| T5 | GNSS | locked | `hamsci:host-pps` | 20 ms: 0.5 ms (USB delivery) and the uncorrected processing delay, below |
+| T4 | GNSS (the LAN server's source) | locked | `hamsci:ptp-lan` where PTP is present, else `hamsci:ntp-lan-stratum1` | 20 ms: 1 ms and the uncorrected processing delay, below |
 | T3 | TERRESTRIAL_RADIO | locked | `hamsci:broadcast-time-signal` | 1 ms |
 | T2 | NTP | locked | `hamsci:ntp-internet` | 25 ms |
 | T1 | the source it coasts on | holdover | the method it coasts on | grows: floor + drift × time since last good |
 | none at A0, coasting (2026-12-14) | the source of the last good tier | holdover | `hamsci:internal-oscillator-coast` | grows: U_last + k × rate × time since last good |
 | T0 | INTERNAL_OSCILLATOR | free-run | `hamsci:none` | null (no uncertainty claimed) |
+
+**The processing delay (2026-12-16).**  radiod stamps each block after it has processed the block, so its labels
+run late.  T6 measures that delay and corrects it.  T3 reads its offset from the broadcasts in the samples, so it
+does not carry the delay.  T5 and T4 correct nothing: until this date they claimed a U of 1 ms and 2 ms over
+labels that ran 11 to 21 ms late (station medians).  Their floor now adds 20 ms in quadrature, the rms of the
+delay over six stations (12-02 to 12-16; station rms 11.5 to 33.3 ms), and U comes to 40 ms.  U at T2, 50 ms,
+already exceeds that.  The delay follows the machine and its load, so no one constant corrects it.  The next step
+lets a station apply its own last T6-measured delay when it leaves T6, which would narrow U again.
 
 | A-level | `frequency_source` |
 |---|---|
@@ -51,10 +63,11 @@ d_mod − d_ant_to_inj` in `[timing.t6_pps]`: d_mod is the TS-1's delay from its
 flip at the injection point, and d_ant_to_inj the antenna run before injection.  Under the content
 labeling convention only this path enters a T6 label; cable after the injection point is common to
 signal and pulse and cancels, and radiod's filter latency is not part of the label.  A station that
-has not measured its chain runs on the 200 ns default for d_mod (the TS-1 designer's "under 200 ns")
-and subtracts no antenna run, so it uses the placeholder u_chain = 100 ns and its snapshot says so
+has not measured its chain runs on the 78 ns default for d_mod (the TS-1 designer measured it on several
+units, +/-5 ns; 2026-12-13, replacing "under 200 ns") and subtracts no antenna run, so it uses the placeholder u_chain = 100 ns and its snapshot says so
 (`time_floor_source = "placeholder"`, else `"chain-delay"`).  (Amended 2026-12-13, Michael: the
-first draft's 5 ns placeholder claimed a calibration no station has.)  u_bias = 150 ns / sqrt(3)
+first draft's 5 ns placeholder claimed a calibration no station has.  Reviewed 2026-12-16 with the 78 ns
+default: it stays, since the antenna run, about 5 ns a metre, is still unsubtracted.)  u_bias = 150 ns / sqrt(3)
 ≈ 87 ns covers the pulse reader's known sub-sample bias of up to ±150 ns (uniform), whose fix
 (hf-timestd c8f9d03e) has shipped but has not been measured on live data; a live measurement retires
 or resizes the term.  So an unmeasured T6 station publishes u_B ≈ 132 ns, and a measured one about

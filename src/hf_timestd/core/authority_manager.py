@@ -62,7 +62,13 @@ SCHEMA_VERSION = "v1"
 # T-levels in descending authority order. This is the single source of
 # truth for rank comparisons; helpers that need to ask "is X ranked higher
 # than Y?" should consult this tuple.
-T_LEVELS_RANKED: tuple = ("T6", "T5", "T4", "T3", "T2", "T1", "T0")
+#
+# T4 ranks above T5: the order follows measured accuracy.  Over 83,713
+# snapshots on AC0G-B4 (2026-11-16 to 12-16) with T6 active, T4 sat
+# +0.002 ms from T6 (median) and T5 sat -12.9 ms from it.  T5 names the
+# second from GPS, but takes its sub-second value from the moment the
+# host received the data.
+T_LEVELS_RANKED: tuple = ("T6", "T4", "T5", "T3", "T2", "T1", "T0")
 
 # Mapping from active T-level to the SHM refid hf-timestd feeds into chrony
 # under that tier.  Used by _check_chrony_self_feedback (V7): when our
@@ -299,6 +305,9 @@ class AuthorityState:
     #: (review section 15, step 5), and a T3-only station falls to T2;
     #: this field is where authority.json says so.
     t3_unavailable_reason: Optional[str] = None
+    #: The pulse-path delay already inside ``rtp_to_utc_offset_ns``, in ns.
+    #: None when the offset carries none.
+    chain_delay_ns: Optional[int] = None
 
 
 class AuthorityManager:
@@ -359,6 +368,7 @@ class AuthorityManager:
         self._last_good_tier: Optional[str] = None
         self._last_good_mono: Optional[float] = None
         self._last_good_offset_ns: Optional[int] = None
+        self._last_good_chain_delay_ns: Optional[int] = None
         # The A0 coast (Option 2, 2026-12-14): the host-clock time of the
         # last good tick (display only; the coast's length runs on mono_fn),
         # the standard fields that tick published (its U is the coast's
@@ -1029,14 +1039,15 @@ class AuthorityManager:
         """T_LEVELS_RANKED, with T3 above T4 while the standing admission
         decision says T3's measured record beats T4's this hour (Michael's
         ruling 2, 2026-12-15: the data decide).  Both records answer to T6
-        alone (``T3ErrorRecord.t4_versus_t3``).  T6 and T5 keep their
-        places, and the witness cross-check below still runs: a majority
+        alone (``T3ErrorRecord.t4_versus_t3``).  T3 moves to just above T4;
+        the two do not trade places, for that would drop T4 below T5.  The
+        witness cross-check below still runs: a majority
         of witnesses against T3 still takes the rung away."""
         if not getattr(self.t3_decision, "t3_outranks_t4", False):
             return T_LEVELS_RANKED
         order = list(T_LEVELS_RANKED)
-        i3, i4 = order.index("T3"), order.index("T4")
-        order[i3], order[i4] = order[i4], order[i3]
+        order.remove("T3")
+        order.insert(order.index("T4"), "T3")
         return tuple(order)
 
     def _coasting(self) -> bool:
@@ -1076,9 +1087,12 @@ class AuthorityManager:
         active: Optional[str],
         results: Dict[str, ProbeResult],
     ) -> tuple:
-        """Phase 2B — demote T6→T5 when T6's drift monitor reports a
+        """Phase 2B — demote T6 when its drift monitor reports a
         sustained breach for ``demote_t6_on_breach_min_cycles``
-        consecutive ticks AND T5 is available past hysteresis.
+        consecutive ticks AND T5 is available past hysteresis.  The
+        station lands on the better of T4 and T5 that qualifies, so on T4
+        where T4 is live.  T5 must still be live for any demotion: that
+        condition predates T4's place above T5 and stays as it was.
 
         Returns ``(active_after_demotion, disagreement_flag_or_None)``.
         The flag, when emitted, lands in ``state.disagreement_flags``
@@ -1122,11 +1136,16 @@ class AuthorityManager:
             return active, None
         if self._avail_counters.get("T5", 0) < self.upgrade_hysteresis:
             return active, None
+        target = next(
+            lvl for lvl in self._ranked_levels()
+            if lvl in ("T4", "T5")
+            and results.get(lvl) is not None and results[lvl].available
+            and self._avail_counters.get(lvl, 0) >= self.upgrade_hysteresis)
         flag = (
-            f"demote-t6-breach->t5:"
+            f"demote-t6-breach->{target.lower()}:"
             f"{self._t6_consecutive_breach_ticks}cycles"
         )
-        return "T5", flag
+        return target, flag
 
     def _cross_check(
         self, active: Optional[str], results: Dict[str, ProbeResult]
@@ -1418,6 +1437,7 @@ class AuthorityManager:
         available = [lvl for lvl in T_LEVELS_RANKED if results[lvl].available]
 
         offset_ns: Optional[int] = None
+        chain_delay_ns: Optional[int] = None
         sigma_ns: Optional[int] = None
         trust_default = False
         sigma_unknown = False
@@ -1444,6 +1464,10 @@ class AuthorityManager:
             )
             if active == "T6" and isinstance(anchor_offset_ns, int):
                 offset_ns = anchor_offset_ns
+                # Only the anchor's offset carries the pulse-path delay.
+                applied = a_res.detail.get("applied_delay_budget_ns")
+                if isinstance(applied, int) and not isinstance(applied, bool):
+                    chain_delay_ns = applied
             elif a_res.offset_ms is not None:
                 offset_ns = int(round(a_res.offset_ms * 1_000_000))
             if _finite(a_res.sigma_ms):
@@ -1489,10 +1513,12 @@ class AuthorityManager:
         # throw away a T3 or T6 offset the moment its probe fell.
         if active in ("T2", "T3", "T4", "T5", "T6"):
             self._last_good_offset_ns = offset_ns
+            self._last_good_chain_delay_ns = chain_delay_ns
         elif ((active == "T1" and not results["T1"].available)
               or (active is None and self._a0_coast)):
             # The A0 coast holds it too: its labels are not corrected.
             offset_ns = self._last_good_offset_ns
+            chain_delay_ns = self._last_good_chain_delay_ns
 
         # §4.5 hardening: when the active tier was kept despite an unresolved
         # cross-check disagreement, widen the published uncertainty to cover
@@ -1516,6 +1542,7 @@ class AuthorityManager:
             last_transition_utc=self._last_transition_utc,
             disagreement_flags=disagreement_flags,
             host_clock=host_clock,
+            chain_delay_ns=chain_delay_ns,
         )
 
     def _assess_host_clock(self, results: Dict[str, ProbeResult]) -> Dict[str, Any]:
@@ -1842,6 +1869,8 @@ class AuthorityManager:
             "t_level_available": state.t_level_available,
             "t_level_witnesses": state.t_level_witnesses,
             "rtp_to_utc_offset_ns": state.rtp_to_utc_offset_ns,
+            # Already inside the offset: a consumer records it, never adds it.
+            "chain_delay_ns": getattr(state, "chain_delay_ns", None),
             "sigma_ns": state.sigma_ns,
             "stations_contributing": state.stations_contributing,
             "last_transition_utc": state.last_transition_utc,

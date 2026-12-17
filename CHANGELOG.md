@@ -4,6 +4,66 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added — the timing snapshot says what chain delay the labels carry (2026-12-16)
+
+- `authority.json` gains `chain_delay_ns`: the delay of the injected pulse's
+  path that is already inside `rtp_to_utc_offset_ns`.  A reader records it
+  and never applies it again.  If someone later measures a station's antenna
+  cable, old records can be corrected by the difference.
+- The value comes from the recorder's T6 anchor, not from the config file,
+  which may have changed since the recorder started.
+- It is null when the labels carry no such delay: at T4, T5, T3 and T2, at
+  T6 before the anchor is captured, and with an older recorder.  A coast
+  that keeps T6's offset keeps its delay too.
+
+### Changed — T6 labels assume the TS-1's measured delay, 78 ns (2026-12-16)
+
+- `delay_budget_ns` defaults to 78 ns, down from 200.  Paul Elliott (WB6CXC),
+  who designed the TS-1, measured it on several units: 78 ns, ±5 ns.  T6
+  labels move 122 ns earlier at a station that sets no value of its own.
+- U does not change.  The antenna run ahead of the TS-1 stays unsubtracted.
+- `timing_chain.json` now states the delay the labels carry.  It read
+  "correction 0" while every label carried 200 ns.
+
+### Added — T3 refuses a plane built on a wrong host clock (2026-12-16)
+
+After a radiod restart the host clock names T3's whole second.  The minute
+marker could repair an error of one second.  Beyond that nothing looked: a
+replay with the clock 2 s to 1 h wrong ended "verified" every time.
+
+- **The marker, anywhere in the minute.**  When the 800 ms marker does not
+  stand where the plane puts it, T3 searches the whole minute.  A marker
+  found elsewhere on two consecutive minutes, standing on the station's own
+  ticks, refuses the plane, and the log says by how many seconds.
+- **The time code.**  WWV and WWVH send the minute, hour and day on a 100 Hz
+  tone.  Three readings that name the same wrong minute, with no right one
+  between them, refuse the plane.  No readable code means no verdict.
+- A refusal only exposes.  T3 never moves the plane; it stays off it until
+  the label moves or the witness that refused it agrees with it, and it does
+  not adopt the same plane from another channel.  `registration.json` says
+  `plane_refused_by_minute_marker` or `plane_refused_by_time_code` in
+  `standalone_reason`.
+- The marker now confirms a one-second error a minute sooner.
+- Checked on recordings: the true plane stood through 60 consecutive minutes
+  of 5 MHz at WB6CXC, and the same hour labelled 10 s and 60 s late was
+  refused both times.
+- Not covered: a channel that hears neither marker nor code still follows
+  the host clock, and a whole day off shows only when the day bits read.
+
+### Changed — T4 now ranks above T5 (2026-12-16)
+
+When T6 dropped, the station fell back to T5, which reads about 13 ms off
+(AC0G-B4, 83,713 snapshots), while T4 sat within 0.04 ms of T6.  The
+fallback now follows the measurements: T6, T4, T5, T3.
+
+- The offset judge, the authority manager and the T6 breach demotion all
+  use the new order.  A breach flag may now read `demote-t6-breach->t4:`.
+- Where T3's record beats T4's, T3 moves to just above T4.  The two used to
+  trade places, which would now drop T4 below T5.
+- At start-up T5 no longer vouches for T4 or T6 while T4 answers.  A badly
+  late T5 would otherwise have kept both out.
+- T5 still names the whole second before T4 does.
+
 ### Removed — hf-timestd's uploader config, which nothing read (2026-10-01)
 
 hf-timestd uploads nothing.  hs-uploader has been a station's single path to

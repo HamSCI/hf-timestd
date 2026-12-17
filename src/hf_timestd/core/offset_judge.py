@@ -1284,7 +1284,9 @@ class OffsetJudge:
     """
 
     # Tier preference, best first (P1 bench set + holdover).
-    TIER_ORDER = ("T6", "T5", "T4", "T3", "T2", "T1", "T0")
+    # T4 above T5 by measured accuracy: authority_manager.T_LEVELS_RANKED
+    # holds the figures, and the two orders must agree.
+    TIER_ORDER = ("T6", "T4", "T5", "T3", "T2", "T1", "T0")
 
     # Benches that witness but are never adopted while T3 lacks admission
     # (review of T3 steps 2-5, finding C1, 2026-10-22; final review I-1,
@@ -1906,6 +1908,27 @@ class OffsetJudge:
             if self._best is not None:
                 self._measure_source_locked(st, self._best, mono_now)
 
+    def roll_pair_forward(self, source_key: SourceKey, newest_rtp: int) -> int:
+        """Move a source's pair along its own line once it ages.
+
+        Not a new pair: radiod's line, the segment and the filtered offset
+        all stay.  ``radiod_utc_of_rtp`` reads a signed 32-bit difference
+        and fails 2**31 samples past the pair.  Returns the seconds moved.
+        """
+        from .rtp_domain import roll_seconds
+        source_key = (str(source_key[0]), int(source_key[1]))
+        with self._lock:
+            st = self._sources.get(source_key)
+            if st is None:
+                return 0
+            s = roll_seconds(st.rtp_timesnap, newest_rtp, st.sample_rate)
+            if s:
+                st.gps_time_ns += s * BILLION
+                st.gps_unix += s
+                st.rtp_timesnap = (st.rtp_timesnap + s * st.sample_rate) & 0xFFFFFFFF
+                st.mono_at_pair += s
+            return s
+
     def mark_fracture(self, source_key: SourceKey, cause: str) -> None:
         """Explicitly fracture a source's segment (spec §5)."""
         source_key = (str(source_key[0]), int(source_key[1]))
@@ -2195,13 +2218,16 @@ class OffsetJudge:
     def _tier_rank(self, tier: Optional[str]) -> int:
         """TIER_ORDER index (lower = better); unknown tiers rank last.
 
-        Michael's ruling 2 (2026-12-15): T3 and T4 trade places while the
-        admission gate says T3's measured record beats T4's this hour
-        (``T3AdmissionGate.outranks_t4``).  T6 and T5 keep theirs.  The
-        upgrade gates (cross-bench, precision) still apply to the change."""
+        Michael's ruling 2 (2026-12-15): T3 moves to just above T4 while
+        the admission gate says T3's measured record beats T4's this hour
+        (``T3AdmissionGate.outranks_t4``).  T4 keeps its place above T5.
+        The upgrade gates (cross-bench, precision) still apply to the
+        change."""
         order = self.TIER_ORDER
-        if tier in ("T3", "T4") and self._t3_outranks_t4_now():
-            tier = "T4" if tier == "T3" else "T3"
+        if self._t3_outranks_t4_now():
+            rest = [t for t in order if t != "T3"]
+            rest.insert(rest.index("T4"), "T3")
+            order = tuple(rest)
         return order.index(tier) if tier in order else len(order)
 
     def _t3_outranks_t4_now(self) -> bool:
@@ -2430,7 +2456,14 @@ class OffsetJudge:
         The lowest-tier reading is vacuously trusted; each higher tier
         is trusted only if it passes the gate against the reading
         trusted so far.  A single reading passes vacuously.
+
+        T5 takes no part while T4 answers.  T5 reads late by however long
+        the host took to receive the data, so a badly late T5 at the foot
+        of the chain would refuse T4 and T6 alike.  Its gap still shows in
+        the shadow residuals.
         """
+        if any(r.tier == "T4" for r in by_rank):
+            by_rank = [r for r in by_rank if r.tier != "T5"]
         chain = list(reversed(by_rank))     # lowest tier first
         trusted = chain[0]
         for cand in chain[1:]:

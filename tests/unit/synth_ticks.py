@@ -26,8 +26,10 @@ def make_tick_audio(
     snr_db: float,
     seed: int = 7,
     marker: bool = True,
+    code_level: float = 0.0,
 ) -> np.ndarray:
-    """``stations`` maps station name -> propagation delay in seconds."""
+    """``stations`` maps station name -> propagation delay in seconds.
+    ``code_level``: amplitude of WWV's 100 Hz time code (tick = 1.0)."""
     rng = np.random.default_rng(seed)
     n = int(n_seconds * sample_rate)
     noise_std = 10.0 ** (-snr_db / 20.0)  # tick amplitude is 1.0
@@ -49,7 +51,45 @@ def make_tick_audio(
             i1 = i0 + int(dur * sample_rate)
             if i0 >= 0 and i1 <= n:
                 audio[i0:i1] += np.cos(2 * np.pi * f * t[i0:i1])
+        if code_level and station != "BPM":
+            for utc_sec in range(first_sec, last_sec):
+                dur = code_pulse_s(utc_sec)
+                onset = (utc_sec + delay_s + 0.030) - true_sample0_utc
+                i0 = int(round(onset * sample_rate))
+                i1 = i0 + int(dur * sample_rate)
+                if dur and i0 >= 0 and i1 <= n:
+                    audio[i0:i1] += code_level * np.sin(2 * np.pi * 100.0 * (t[i0:i1] - onset))
     return audio
+
+
+def code_pulse_s(utc_sec: int) -> float:
+    """How long WWV's 100 Hz tone lasts in this second.  Each pulse starts
+    30 ms after the second: 170 ms for a 0, 470 ms for a 1, 770 ms for a
+    position marker, and none at all in second 0.  Read off AC0G-B4's
+    10 MHz recording of 2026-09-06 18:00-18:05 UTC."""
+    import datetime
+
+    s = utc_sec % 60
+    if s == 0:
+        return 0.0
+    if s % 10 == 9:
+        return 0.770
+    t = datetime.datetime.fromtimestamp(utc_sec - s, datetime.timezone.utc)
+    day = t.timetuple().tm_yday
+    ones = set()
+    for first, weights, value in (
+        (4, (1, 2, 4, 8), t.year % 10),
+        (10, (1, 2, 4, 8), t.minute % 10),
+        (15, (1, 2, 4), t.minute // 10),
+        (20, (1, 2, 4, 8), t.hour % 10),
+        (25, (1, 2), t.hour // 10),
+        (30, (1, 2, 4, 8), day % 10),
+        (35, (1, 2, 4, 8), day // 10 % 10),
+        (40, (1, 2), day // 100),
+        (51, (1, 2, 4, 8), t.year // 10 % 10),
+    ):
+        ones |= {first + i for i, w in enumerate(weights) if value & w}
+    return 0.470 if s in ones else 0.170
 
 
 def label_timing(

@@ -51,7 +51,7 @@ except ImportError:
     logger = logging.getLogger(__name__)
     logger.warning("systemd-python not available, watchdog disabled")
 
-from ka9q import discover_channels, RadiodControl, ChannelInfo, StreamQuality, Encoding
+from ka9q import discover_channels, RadiodControl, ChannelInfo, StreamQuality, Encoding, parse_encoding
 
 from .stream_recorder_v2 import StreamRecorderV2, StreamRecorderConfig
 from .batch_rtp import resolve_batch_rtp  # noqa: F401  (re-exported; tests import it here)
@@ -1530,20 +1530,13 @@ class CoreRecorderV2:
 
     @staticmethod
     def _resolve_encoding(encoding_val) -> int:
-        """Map encoding string or value to Encoding constant."""
-        if isinstance(encoding_val, str):
-            return {
-                'S16BE': Encoding.S16BE,
-                'S16LE': Encoding.S16LE,
-                'F32': Encoding.F32,
-                'F32LE': Encoding.F32LE,
-                'F32BE': Encoding.F32BE,
-                'F16': Encoding.F16,
-                'F16LE': Encoding.F16LE,
-                'F16BE': Encoding.F16BE,
-                'OPUS': Encoding.OPUS,
-            }.get(encoding_val.upper(), Encoding.NO_ENCODING)
-        return encoding_val
+        """The config's encoding as a ka9q number; F32 when the name is
+        unknown.  "No encoding" would leave radiod on its S16 preset."""
+        try:
+            return parse_encoding(encoding_val)
+        except ValueError as e:
+            logger.warning("%s; asking for f32", e)
+            return Encoding.F32LE
 
     def _warn_agc_policy_once(self) -> None:
         """Warn once if config sets agc or a non-zero gain.
@@ -4824,6 +4817,18 @@ class CoreRecorderV2:
                 self, '_t6_naming_vs_radiod_pair_s', None),
         }
 
+    @staticmethod
+    def _t6_authority_probe_keys(auth: Optional[dict]) -> dict:
+        """The flat ``t6_pps`` keys that carry the authority block to the
+        probe, and so to authority.json.  Empty while there is no authority."""
+        if auth is None:
+            return {}
+        return {
+            'authority_state': auth['state'],
+            'authority_violations': auth['violations'],
+            'applied_delay_budget_ns': auth['applied_delay_budget_ns'],
+        }
+
     def _t6_disambiguate_via_t5_lb1421(self, result) -> bool:
         """Disambiguate against T5 (LB-1421 GPSDO NMEA over USB-CDC).
 
@@ -5338,15 +5343,19 @@ class CoreRecorderV2:
         milliseconds settle a ±250 ms question and nothing finer, so the
         T6 authority's own anchor supersedes this capture.
 
-        ⛔ T5 outranks T4.  While a T5 reading exists this refuses, so T4
-        never overrules a GPS-direct answer, including a T5 refusal.
+        ⛔ T5 names the second before T4 does.  Its second comes from GPS
+        itself, where T4's comes from the host clock, so while a T5 reading
+        exists this refuses, and T4 never overrules a GPS-direct answer,
+        including a T5 refusal.  This order concerns the whole second
+        alone.  Below the second T4 measures better, and there it outranks
+        T5 (``authority_manager.T_LEVELS_RANKED``).
         """
         from .offset_judge import _rtp_delta_signed
         from .t4_reference import t4_reference_refusal
         from .t5_rtp_pairing import T5RtpPairing
         probe = getattr(self, '_lb1421_probe', None)
         if probe is not None and probe.get_latest() is not None:
-            return None, {'refused': "T5 is live, and T5 outranks T4"}
+            return None, {'refused': "T5 is live, and T5 names the second first"}
         judge = getattr(self, '_offset_judge', None)
         read_host = getattr(judge, 'latest_host_clock_reading', None)
         if read_host is None:
@@ -6002,7 +6011,8 @@ class CoreRecorderV2:
         physical bound — a larger value is absorbing timestamp error,
         not measuring a chain delay, and must refuse loudly."""
         from hf_timestd.core.t6_anchor_authority import (
-            DELAY_BUDGET_BOUND_NS, FILTER_GROUP_DELAY_BOUND_NS,
+            DEFAULT_DELAY_BUDGET_NS, DELAY_BUDGET_BOUND_NS,
+            FILTER_GROUP_DELAY_BOUND_NS,
         )
         # What a T6 label MEANS (docs/design/CONTENT_TIME_LABELING_CONVENTION.md):
         #   content — the antenna instant.  Only the µs-class analog path
@@ -6027,9 +6037,10 @@ class CoreRecorderV2:
             'labeling_convention': convention,
             'fine_stage_enabled': bool(t6_cfg.get('fine_stage_enabled', True)),
             'fine_fold_seconds': int(t6_cfg.get('fine_fold_seconds', 30)),
-            # Default: the TS-1 modulator alone, sourced from the designer
-            # (P. Elliott WB6CXC, 2026-08-30: under 200 ns in standard
-            # injector mode).  The previous 10_000 default originated as a
+            # Default: the TS-1 alone, GPS pulse to injection point, as its
+            # designer measured it (P. Elliott WB6CXC, 2026-12-13: 78 ns
+            # +/-5).  It was 200 from 2026-08-30 ("under 200 ns in standard
+            # injector mode").  The previous 10_000 default originated as a
             # comment in our own config template, was cited back to us as
             # vendor documentation, and over-corrected every anchor by
             # ~9.8 us.  A station that measures its antenna-to-injector run
@@ -6037,7 +6048,8 @@ class CoreRecorderV2:
             # OPPOSITE sign (the injected reference never traverses it), so
             # the site value is d_modulator - d_antenna_to_injector.  See
             # docs/design/TIMING_PROVENANCE_MODEL.md §4.5.
-            'delay_budget_ns': int(t6_cfg.get('delay_budget_ns', 200)),
+            'delay_budget_ns': int(t6_cfg.get(
+                'delay_budget_ns', DEFAULT_DELAY_BUDGET_NS)),
             # Applied only under the legacy convention; the configured value
             # is kept beside it so the operator can see what was retired.
             'filter_group_delay_ns': (
@@ -7630,15 +7642,12 @@ class CoreRecorderV2:
                 # Spec §4: authority transitions must reach
                 # authority.json, not just this status file.  The only
                 # block BpskPpsProbe reads is ``t6_pps``, so the state
-                # rides here (probe → ProbeResult.detail →
-                # AuthorityManager → authority.json).  Kept as two flat
+                # rides here, with the delay its anchor applies (probe → ProbeResult.detail →
+                # AuthorityManager → authority.json).  Kept as flat
                 # additive keys so older probes ignore them harmlessly.
                 _t6_auth_status = self._t6_authority_status()
-                if _t6_auth_status is not None:
-                    status['t6_pps']['authority_state'] = (
-                        _t6_auth_status['state'])
-                    status['t6_pps']['authority_violations'] = (
-                        _t6_auth_status['violations'])
+                status['t6_pps'].update(
+                    self._t6_authority_probe_keys(_t6_auth_status))
                 # What we believe about the HPPS feed itself, so
                 # hpps-watchdog can tell a wedge from an honest
                 # withdrawal instead of restarting into both.

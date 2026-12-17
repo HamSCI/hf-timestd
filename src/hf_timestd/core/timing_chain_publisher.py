@@ -15,15 +15,23 @@ import os
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import List
+from typing import List, Optional
 
 from hamsci_dsp.timing_map import PAYLOAD_CHAIN_ID, SCHEMA, SYSCLOCK_CHAIN_ID, BudgetTerm, Chain
 
 from hf_timestd.core.t3_admission import AdmissionMode
+from hf_timestd.core.t6_anchor_authority import (
+    DEFAULT_DELAY_BUDGET_NS, DEFAULT_DELAY_BUDGET_U_NS,
+)
 
 logger = logging.getLogger(__name__)
 
 DEFAULT_PATH = Path("/run/hf-timestd/timing_chain.json")
+
+# The same placeholder and limit hamsci-dsp's T6 floor applies to a site's
+# delay_budget_sigma_ns.
+_PLACEHOLDER_U_NS = 100.0
+_MAX_SITE_U_NS = 1000.0
 
 
 def default_payload_chain() -> Chain:
@@ -35,8 +43,9 @@ def default_payload_chain() -> Chain:
         traceability={"claim": "UTC(USNO) via GPS", "qualified": True,
                       "qualification": "antenna-to-injector path not declared; receiver front end not characterised"},
         budget=(
-            BudgetTerm("ts1_modulator_delay", type="B", correction_ns=0, u_ns=200,
-                       method="designer statement, P. Elliott WB6CXC, 2026-08-30; standard injector mode"),
+            BudgetTerm("ts1_modulator_delay", type="B", correction_ns=DEFAULT_DELAY_BUDGET_NS,
+                       u_ns=DEFAULT_DELAY_BUDGET_U_NS,
+                       method="GPS pulse to injection point, measured on several units by the designer, P. Elliott WB6CXC, 2026-12-13; u is the GPS pulse's own"),
             BudgetTerm("antenna_to_injector", type="B", disposition="not_declared",
                        spans=("antenna_terminals", "ts1_injection_point"),
                        method="feed, preamp and filter ahead of the injection point; station-specific"),
@@ -78,11 +87,36 @@ def default_sysclock_chain() -> Chain:
     )
 
 
+def _site_delay_term(cfg: dict) -> Optional[BudgetTerm]:
+    """The site's own ``[timing.t6_pps] delay_budget_ns``, or None for the default.
+
+    Every T6 label carries that value, so the record has to state it."""
+    t6 = ((cfg.get("timing", {}) or {}).get("t6_pps", {}) or {})
+    if t6.get("delay_budget_ns") is None:
+        return None
+    try:
+        correction = int(t6["delay_budget_ns"])
+    except (TypeError, ValueError, OverflowError):
+        return None   # the recorder refuses the config; a record must not
+    try:
+        u = float(t6["delay_budget_sigma_ns"])
+    except (KeyError, TypeError, ValueError):
+        u = 0.0
+    if not 0.0 < u <= _MAX_SITE_U_NS:
+        u = _PLACEHOLDER_U_NS
+    return BudgetTerm(
+        "ts1_modulator_delay", type="B", correction_ns=correction, u_ns=u,
+        method="[timing.t6_pps] delay_budget_ns, set by the site: TS-1 delay minus the antenna run ahead of it")
+
+
 def chains_from_config(cfg: dict) -> List[Chain]:
     prov = ((cfg.get("timing", {}) or {}).get("provenance", {}) or {})
     payload = default_payload_chain()
     overrides = [BudgetTerm.from_dict(t) for t in (prov.get("budget") or [])]
     by_name = {t.term: t for t in payload.budget}
+    site_delay = _site_delay_term(cfg)
+    if site_delay is not None:
+        by_name[site_delay.term] = site_delay
     for t in overrides:
         by_name[t.term] = t
     traceability = dict(payload.traceability)
