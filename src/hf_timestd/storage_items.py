@@ -311,6 +311,35 @@ def _disk_used_pct(root: Path) -> float:
         return 0.0
 
 
+_DIR_NOFOLLOW = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+
+
+def _made_by_root(p: Path) -> bool:
+    return p.lstat().st_uid == 0
+
+
+def _open_channel(day: Path) -> int:
+    """A descriptor on raw_buffer/<channel>, following no link timestd could
+    have made: the ledger may run as root over directories timestd owns.  An
+    operator may keep raw_buffer on another drive through a link root made."""
+    raw = day.parent.parent
+    follow = raw.is_symlink() and _made_by_root(raw)
+    fd = os.open(raw, _DIR_NOFOLLOW & ~os.O_NOFOLLOW if follow else _DIR_NOFOLLOW)
+    try:
+        return os.open(day.parent.name, _DIR_NOFOLLOW, dir_fd=fd)
+    finally:
+        os.close(fd)
+
+
+def _open_day(day: Path) -> int:
+    """A descriptor on raw_buffer/<channel>/<day>, under the same rule."""
+    ch = _open_channel(day)
+    try:
+        return os.open(day.name, _DIR_NOFOLLOW, dir_fd=ch)
+    finally:
+        os.close(ch)
+
+
 def delete_item(item, now: float) -> bool:
     """Delete one item, and say so in the journal.  False means it stays:
     pinned, a recent raw day, or a raw day the archive gate holds."""
@@ -331,7 +360,12 @@ def delete_item(item, now: float) -> bool:
         from . import archiver
         if not archiver.raw_day_may_leave(data_root, day, pct):
             return False
-        shutil.rmtree(p)
+        ch = _open_channel(p)
+        try:
+            # Through the descriptor; rmtree's own dir_fd needs Python 3.11.
+            shutil.rmtree(f"/proc/self/fd/{ch}/{p.name}")
+        finally:
+            os.close(ch)
         return _deleted(item)
     if p.is_dir():
         return False
@@ -415,17 +449,6 @@ def apply_final(kit, data_root: Path, policy: str, fit_bytes: int, floor_bytes: 
     left, errors = kit._delete_all(chosen, lambda it: _delete_or_raise(it), items)
     return kit._answer(left, False,
                        ("could not delete " + ", ".join(errors)) if errors else "")
-
-
-def _open_day(day: Path) -> int:
-    """A descriptor on raw_buffer/<channel>/<day>, following no link at either
-    level: the ledger may run as root over directories timestd owns."""
-    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-    ch = os.open(day.parent, flags)
-    try:
-        return os.open(day.name, flags, dir_fd=ch)
-    finally:
-        os.close(ch)
 
 
 def _give_up_yesterday(data_root: Path, days: List[Item], excess: int, now: float):

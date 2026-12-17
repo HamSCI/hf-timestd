@@ -564,3 +564,24 @@ def test_final_overrides_the_archive_drive_only_past_its_emergency_mark(tmp_path
         monkeypatch.setattr(archiver, "raw_day_archived", lambda *a: False)
         si.final_raw(data, 0, NOW)
         assert f["A", "1000"].exists() is kept
+
+
+def test_an_old_raw_day_behind_a_linked_channel_is_not_deleted(tmp_path, monkeypatch):
+    data, _f = _two_days(tmp_path, monkeypatch, 99.0)
+    out = _mk(tmp_path, f"elsewhere/{_day(4)}/precious.bin", 100, 4)
+    (data / "raw_buffer/C").symlink_to(out.parent.parent)
+    si.final_raw(data, 0, NOW)
+    assert out.exists()
+
+
+def test_a_raw_buffer_link_counts_only_when_root_made_it(tmp_path, monkeypatch):
+    data, _f = _two_days(tmp_path, monkeypatch, 99.0)
+    (data / "raw_buffer").rename(tmp_path / "drive")
+    (data / "raw_buffer").symlink_to(tmp_path / "drive")
+    old = _mk(data, f"raw_buffer/A/{_day(4)}/a.bin.zst", 100, 4)
+    monkeypatch.setattr(si, "_made_by_root", lambda p: False)
+    si.final_raw(data, 0, NOW)
+    assert old.exists()
+    monkeypatch.setattr(si, "_made_by_root", lambda p: True)
+    si.final_raw(data, 0, NOW)
+    assert not old.exists()
