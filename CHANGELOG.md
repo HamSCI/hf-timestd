@@ -9,7 +9,8 @@ All notable changes to this project will be documented in this file.
 - With the disk at 95% and no older raw left, `storage final` deletes
   yesterday's closed raw files, oldest first, only as many as needed, and
   says so in the journal.  Before, it refused, and the disk filled (KJ6MKI).
-- Today's raw never goes.  The archive drive's hold still applies.
+- Today's raw never goes.  At 95% an archive drive that has not copied
+  yesterday yet does not hold it back; the journal says so.
 - The cost: GRAPE loses any hour deleted before its daily run.
 
 ### Added — the timing snapshot says what chain delay the labels carry (2026-12-16)

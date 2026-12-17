@@ -10,6 +10,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import sys
 import time
 from dataclasses import dataclass, replace
@@ -416,6 +417,17 @@ def apply_final(kit, data_root: Path, policy: str, fit_bytes: int, floor_bytes: 
                        ("could not delete " + ", ".join(errors)) if errors else "")
 
 
+def _open_day(day: Path) -> int:
+    """A descriptor on raw_buffer/<channel>/<day>, following no link at either
+    level: the ledger may run as root over directories timestd owns."""
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    ch = os.open(day.parent, flags)
+    try:
+        return os.open(day.name, flags, dir_fd=ch)
+    finally:
+        os.close(ch)
+
+
 def _give_up_yesterday(data_root: Path, days: List[Item], excess: int, now: float):
     """Delete yesterday's closed raw chunks, oldest first across the channels,
     until `excess` bytes are gone.  Returns ({day path: bytes freed}, errors).
@@ -423,8 +435,13 @@ def _give_up_yesterday(data_root: Path, days: List[Item], excess: int, now: floa
     The last resort, for a station whose disk cannot hold two days of raw
     (KJ6MKI, 2026-12-17).  It costs GRAPE the hours it deletes; a full disk
     costs every client everything.  So it runs only with the disk itself at
-    FINAL_DISK_PCT, and today's raw never goes.  A chunk is its .bin* file and
-    the .json beside it, so both leave together.
+    FINAL_DISK_PCT, and today's raw never goes.  An archive drive that lacks
+    the day does NOT hold it: archiver.EVICT_EMERGENCY_PERCENT is the same
+    95 %, where the recorder's own room wins for every raw day, and the
+    archiver logs a warning.  The gate is asked in case that mark moves.  `excess`
+    is counted once: it aims below FINAL_DISK_PCT, so that the next minutes'
+    writes do not bring the store straight back.  A chunk is its .bin* file
+    and the .json beside it, so both leave together.
     """
     pct = _disk_used_pct(data_root)
     yesterday = _utc_day(now - DAY)
@@ -433,35 +450,46 @@ def _give_up_yesterday(data_root: Path, days: List[Item], excess: int, now: floa
     from . import archiver
     if not archiver.raw_day_may_leave(data_root, yesterday, pct):
         return {}, []
-    chunks: Dict[tuple, list] = {}  # (stem, day path) -> [(file, bytes, mtime)]
-    for d in days:
-        if Path(d.path).name != yesterday:
-            continue
-        for f in Path(d.path).iterdir():
-            try:
-                st = f.lstat()
-            except OSError:
-                continue
-            if f.is_file() and not f.is_symlink():
-                chunks.setdefault((f.name.split(".")[0], d.path), []).append(
-                    (f, st.st_size, st.st_mtime))
+    chunks: Dict[tuple, list] = {}  # (stem, day path) -> [(name, bytes, mtime)]
+    fds: Dict[str, int] = {}
     freed: Dict[str, int] = {}
     errors: List[str] = []
     count = 0
-    for (_stem, day), files in sorted(
-            chunks.items(), key=lambda kv: (max(m for _f, _n, m in kv[1]), kv[0])):
-        if sum(freed.values()) >= excess:
-            break
-        if now - max(m for _f, _n, m in files) < LIVE_WINDOW:
-            continue
-        for f, n, _m in files:
-            try:
-                f.unlink()
-            except OSError as exc:
-                errors.append(f"{f}: {exc}")
+    try:
+        for d in days:
+            if Path(d.path).name != yesterday:
                 continue
-            freed[day] = freed.get(day, 0) + n
-        count += 1
+            try:
+                fds[d.path] = fd = _open_day(Path(d.path))
+                names = os.listdir(fd)
+            except OSError as exc:
+                errors.append(f"{d.path}: {exc}")
+                continue
+            for name in names:
+                try:
+                    st = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                except OSError:
+                    continue
+                if stat.S_ISREG(st.st_mode):
+                    chunks.setdefault((name.split(".")[0], d.path), []).append(
+                        (name, st.st_size, st.st_mtime))
+        for (_stem, day), files in sorted(
+                chunks.items(), key=lambda kv: (max(m for _f, _n, m in kv[1]), kv[0])):
+            if sum(freed.values()) >= excess:
+                break
+            if now - max(m for _f, _n, m in files) < LIVE_WINDOW:
+                continue
+            for name, n, _m in files:
+                try:
+                    os.unlink(name, dir_fd=fds[day])
+                except OSError as exc:
+                    errors.append(f"{day}/{name}: {exc}")
+                    continue
+                freed[day] = freed.get(day, 0) + n
+            count += 1
+    finally:
+        for fd in fds.values():
+            os.close(fd)
     if freed:
         _journal(f"storage final: disk at {pct:.1f}% and no older raw left; deleted "
                  f"{count} of yesterday's raw chunks ({sum(freed.values())} B, {yesterday})")
@@ -471,8 +499,8 @@ def _give_up_yesterday(data_root: Path, days: List[Item], excess: int, now: floa
 def final_raw(data_root: Path, fit_bytes: int, now: Optional[float] = None) -> dict:
     """give-up-oldest:raw with the spec's order: archived raw days (`sent`)
     first, then the rest, oldest first.  May go below the floor.  Yesterday's
-    chunks go last, and only on a full disk (_give_up_yesterday); today and
-    the archive gate hold."""
+    chunks go last, and only on a full disk (_give_up_yesterday); today's
+    never go."""
     t = now if now is not None else time.time()
     items = list_items(data_root, t)
     remaining = sum(i.bytes for i in items)

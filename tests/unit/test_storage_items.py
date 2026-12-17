@@ -538,3 +538,29 @@ def test_final_holds_yesterday_when_the_archive_gate_does(tmp_path, monkeypatch)
     monkeypatch.setattr(archiver, "raw_day_may_leave", lambda *a, **k: False)
     si.final_raw(data, 0, NOW)
     assert all(p.exists() for p in f.values())
+
+
+@pytest.mark.parametrize("link", ["day", "channel"])
+def test_final_never_follows_a_link_out_of_the_raw_tree(tmp_path, monkeypatch, link):
+    """The ledger may run this as root over directories timestd owns."""
+    data, _f = _two_days(tmp_path, monkeypatch, 99.0)
+    out = _mk(tmp_path, f"elsewhere/{_day(1)}/precious.bin", 100, 1.5)
+    if link == "day":
+        (data / "raw_buffer/C").mkdir()
+        (data / f"raw_buffer/C/{_day(1)}").symlink_to(out.parent)
+    else:
+        (data / "raw_buffer/C").symlink_to(out.parent.parent)
+    si.final_raw(data, 0, NOW)
+    assert out.exists()
+
+
+def test_final_overrides_the_archive_drive_only_past_its_emergency_mark(tmp_path, monkeypatch):
+    for pct, kept in ((archiver.EVICT_EMERGENCY_PERCENT - 0.1, True),
+                      (archiver.EVICT_EMERGENCY_PERCENT, False)):
+        data, f = _two_days(tmp_path / str(kept), monkeypatch, pct)
+        toml = tmp_path / "archive.toml"
+        toml.write_text("")
+        monkeypatch.setattr(archiver, "ARCHIVE_TOML", toml)
+        monkeypatch.setattr(archiver, "raw_day_archived", lambda *a: False)
+        si.final_raw(data, 0, NOW)
+        assert f["A", "1000"].exists() is kept
