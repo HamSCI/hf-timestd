@@ -585,3 +585,54 @@ def test_a_raw_buffer_link_counts_only_when_root_made_it(tmp_path, monkeypatch):
     monkeypatch.setattr(si, "_made_by_root", lambda p: True)
     si.final_raw(data, 0, NOW)
     assert not old.exists()
+
+
+# KC4AAA-2, 2026-12-18 00:50Z: packaged GRAPE days parked by hand outside upload/
+# (grape-held-relabel, grape-relabelled) read "derived", and the trim deleted ten
+# days whose raw was long gone.  A package outside upload/ cannot be rebuilt there.
+_PKG = "GRAPE@AC0G_1_1/OBS2026-12-06T00-00/ch0/rf@1765000000.000.h5"
+
+
+def test_grape_package_outside_upload_is_pinned(tmp_path):
+    _mk(tmp_path, f"grape-held-relabel/20261206/SPA_EM38ww/{_PKG}", age_days=3)
+    _mk(tmp_path, "grape-held-relabel/notes.txt", age_days=3)
+    items = {Path(i.path).name: i.cls for i in si.list_items(tmp_path)}
+    assert items["rf@1765000000.000.h5"] == "pinned"
+    assert items["notes.txt"] == "derived"
+
+
+def test_hold_marker_pins_its_tree(tmp_path):
+    _mk(tmp_path, "parked/x/.hold", 0, age_days=3)
+    _mk(tmp_path, "parked/x/y/z.bin", age_days=3)
+    _mk(tmp_path, "parked/other.bin", age_days=3)
+    items = {Path(i.path).name: i.cls for i in si.list_items(tmp_path)}
+    assert items["z.bin"] == "pinned" and items[".hold"] == "pinned"
+    assert items["other.bin"] == "derived"
+
+
+def test_delete_refuses_a_forged_held_item(tmp_path):
+    pkg = _mk(tmp_path, f"grape-relabelled/20261206/KC4AAA_JA00/{_PKG}", age_days=3)
+    _mk(tmp_path, "parked/.hold", 0, age_days=3)
+    held = _mk(tmp_path, "parked/a/b.bin", age_days=3)
+    for p in (pkg, held):
+        assert si.delete_item(si.Item(str(p), 1, "derived", NOW - 3 * 86400), NOW) is False
+        assert p.exists()
+
+
+@needs_kit
+def test_trim_spares_held_grape_and_hold_trees(tmp_path, monkeypatch):
+    cfgdir, tmp_path = tmp_path, tmp_path / "data"
+    monkeypatch.setattr(archiver, "ARCHIVE_TOML", tmp_path / "no-archive.toml")
+    keep = [_mk(tmp_path, f"grape-held-relabel/20261206/SPA_EM38ww/{_PKG}", age_days=3),
+            _mk(tmp_path, f"grape-relabelled/20261206/KC4AAA_JA00/{_PKG}", age_days=3),
+            _mk(tmp_path, "parked/.hold", 0, age_days=3),
+            _mk(tmp_path, "parked/a/b.bin", age_days=3)]
+    gone = _mk(tmp_path, "phase2/WWV_10/old.csv", age_days=3)
+    cfg = cfgdir / "c.toml"
+    cfg.write_text(f'[recorder]\nproduction_data_root = "{tmp_path}"\n')
+    env = dict(os.environ, TIMESTD_CONFIG=str(cfg), PYTHONPATH=_SIG)
+    out = subprocess.run([sys.executable, "-m", "hf_timestd.cli", "storage", "trim",
+                          "--fit-bytes", "1"], env=env, capture_output=True, text=True)
+    assert out.returncode == 0, out.stderr
+    assert all(k.exists() for k in keep)
+    assert not gone.exists()

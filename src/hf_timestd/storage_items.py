@@ -50,6 +50,14 @@ FOREIGN_ENTRIES: Dict[str, str] = {
 }
 
 
+# Held data (KC4AAA-2, 2026-12-18: the trim deleted ten packaged GRAPE days parked by
+# hand outside upload/, whose raw was gone).  Under an entry the trim would otherwise
+# delete, a file is pinned when a directory on its path is a GRAPE package
+# (GRAPE@<station>_<instrument>) or holds a HOLD_MARKER file.  Nothing rebuilds a
+# package outside upload/, so it stays until a person removes it; holdings count it.
+HOLD_MARKER = ".hold"
+_PACKAGE_PREFIX = "GRAPE@"
+
 _DAY_RE = re.compile(r"\d{8}")
 _SQLITE_SUFFIXES = (".db", ".db-wal", ".db-shm", ".db-journal")
 
@@ -188,6 +196,20 @@ def written_per_day(data_root: Path, items: List[Item], now: Optional[float] = N
     return other + raw_written_24h(data_root, t)
 
 
+def _held_path(p: Path) -> bool:
+    """True when p lies in a GRAPE package or under a directory holding HOLD_MARKER.
+    Walks every ancestor: delete_item has no data root to stop at."""
+    if any(part.startswith(_PACKAGE_PREFIX) for part in p.parts):
+        return True
+    for d in p.parents:
+        try:
+            if (d / HOLD_MARKER).is_file():
+                return True
+        except OSError:
+            return True     # an unreadable ancestor: keep the file
+    return False
+
+
 def list_items(data_root: Path, now: Optional[float] = None,
                status_path: Optional[Path] = None) -> List[Item]:
     """Every holding of the data root as a client_kit.Item.
@@ -200,7 +222,9 @@ def list_items(data_root: Path, now: Optional[float] = None,
     A raw day directory must be named YYYYMMDD.  A raw day older than
     yesterday (UTC) that the archiver's status file reports copied is class
     `sent`: it goes first.  Files under any `state` directory, and derived
-    files written in the last two hours, are listed as pinned.
+    files written in the last two hours, are listed as pinned.  So is held
+    data: a file in a GRAPE@ package directory, or under a directory holding
+    a .hold file (HOLD_MARKER).
     """
     t = now if now is not None else time.time()
     root = Path(data_root)
@@ -237,8 +261,16 @@ def list_items(data_root: Path, now: Optional[float] = None,
             items.append(Item(str(e), n, "pinned", m))
         else:
             if e.is_dir() and not e.is_symlink():
+                held_dirs = set()
                 for dirpath, _dn, files in os.walk(e):
-                    in_state = "state" in Path(dirpath).relative_to(e).parts
+                    rel = Path(dirpath).relative_to(e)
+                    in_state = "state" in rel.parts
+                    held = (str(Path(dirpath).parent) in held_dirs
+                            or HOLD_MARKER in files
+                            or Path(dirpath).name.startswith(_PACKAGE_PREFIX)
+                            or e.name.startswith(_PACKAGE_PREFIX))
+                    if held:
+                        held_dirs.add(dirpath)
                     for f in files:
                         p = Path(dirpath) / f
                         try:
@@ -247,7 +279,7 @@ def list_items(data_root: Path, now: Optional[float] = None,
                             continue
                         kind = cls
                         if _is_sqlite(f) or (cls == "derived" and (
-                                in_state or t - st.st_mtime < LIVE_WINDOW)):
+                                in_state or held or t - st.st_mtime < LIVE_WINDOW)):
                             kind = "pinned"
                         items.append(Item(str(p), st.st_size, kind, st.st_mtime))
             else:
@@ -368,6 +400,8 @@ def delete_item(item, now: float) -> bool:
             os.close(ch)
         return _deleted(item)
     if p.is_dir():
+        return False
+    if _held_path(p):
         return False
     try:
         if now - p.lstat().st_mtime < LIVE_WINDOW:
