@@ -196,11 +196,10 @@ def test_unsupported_without_sigmond(verb, monkeypatch, capsys):
     assert json.loads(capsys.readouterr().out.strip().splitlines()[-1]) == {"unsupported": True}
 
 
-def _archive_all(monkeypatch, days, tmp=None):
+def _archive_all(monkeypatch, days, tmp):
     """Make the archiver's status file report these days copied (channel C)."""
-    from pathlib import Path as _P
-    import tempfile
-    d = _P(tempfile.mkdtemp())
+    d = tmp / "archiver"
+    d.mkdir(exist_ok=True)
     status = d / "archive-status.json"
     ds = sorted(days)
     _write_status(status, oldest=ds[0], newest=ds[-1])
@@ -259,7 +258,7 @@ def test_tiny_fit_trim_spares_state_events_and_fresh(tmp_path, monkeypatch):
 
 
 def test_archived_raw_day_is_sent_and_others_stay_raw(tmp_path, monkeypatch):
-    _archive_all(monkeypatch, {_day(5), _day(1), _day(0)})
+    _archive_all(monkeypatch, {_day(5), _day(1), _day(0)}, tmp_path)
     _mk(tmp_path, f"raw_buffer/C/{_day(5)}/a.bin.zst")
     _mk(tmp_path, f"raw_buffer/C/{_day(4)}/a.bin.zst")
     _mk(tmp_path, f"raw_buffer/C/{_day(1)}/a.bin.zst")
@@ -273,7 +272,7 @@ def test_archived_raw_day_is_sent_and_others_stay_raw(tmp_path, monkeypatch):
 @needs_kit
 def test_sent_raw_day_goes_before_derived_and_gate_holds(tmp_path, monkeypatch):
     monkeypatch.setattr(archiver, "ARCHIVE_TOML", tmp_path / "no-archive.toml")
-    _archive_all(monkeypatch, {_day(5)})
+    _archive_all(monkeypatch, {_day(5)}, tmp_path)
     _mk(tmp_path, "phase2/WWV_10/old.csv", age_days=3)
     _mk(tmp_path, f"raw_buffer/C/{_day(5)}/a.bin.zst", 100, 5)
     items = si.list_items(tmp_path, NOW)
@@ -358,7 +357,7 @@ def test_listing_never_touches_archive_drive(tmp_path, monkeypatch):
     for n in ("raw_day_archived", "gate", "_is_mount", "_uuid_matches", "_load_config"):
         monkeypatch.setattr(archiver, n, boom)
     monkeypatch.setattr(os.path, "ismount", boom)
-    _archive_all(monkeypatch, {_day(5)})
+    _archive_all(monkeypatch, {_day(5)}, tmp_path)
     _mk(tmp_path, f"raw_buffer/C/{_day(5)}/a.bin.zst")
     assert [i.cls for i in si.list_items(tmp_path, NOW) if "raw_buffer" in i.path] == ["sent"]
 

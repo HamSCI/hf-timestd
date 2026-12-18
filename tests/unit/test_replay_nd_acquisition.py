@@ -31,6 +31,7 @@ needed.
 import dataclasses
 import json
 import os
+import shutil
 import tempfile
 from pathlib import Path
 
@@ -45,6 +46,17 @@ SIDECAR = FIX / "1788729000.json"
 
 pytestmark = pytest.mark.skipif(not CHUNK.exists(), reason="ND fixture not present")
 
+# Every _engine() output dir, removed after the test that made it (these
+# leaked, one hf_timestd_replay_* dir per engine, into the devbox /tmp).
+_OUT_DIRS: list = []
+
+
+@pytest.fixture(autouse=True)
+def _remove_engine_out_dirs():
+    yield
+    while _OUT_DIRS:
+        shutil.rmtree(_OUT_DIRS.pop(), ignore_errors=True)
+
 
 def _engine(meta: dict):
     """Build the engine the way ``metrology_service.py`` does (task-11
@@ -58,6 +70,7 @@ def _engine(meta: dict):
 
     st = meta["station"]
     out_dir = Path(tempfile.mkdtemp(prefix="hf_timestd_replay_"))
+    _OUT_DIRS.append(out_dir)
     return MetrologyEngine(
         raw_buffer_dir=Path("/dev/null"),
         output_dir=out_dir,

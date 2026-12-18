@@ -1,5 +1,4 @@
 import json
-import tempfile
 from pathlib import Path
 
 import pytest
@@ -358,7 +357,7 @@ def test_fused_n_minutes_is_the_minimum_over_the_kept_members():
 # ── Task 16c: an uncorroborated newcomer waits OUTSIDE the plane ──────
 
 
-def test_an_uncorroborated_newcomer_waits_outside_the_fused_plane():
+def test_an_uncorroborated_newcomer_waits_outside_the_fused_plane(tmp_path):
     """ND re-acquires a channel several times an hour.  Taking the
     minimum over every kept member would drop the whole station's fused
     ``n_minutes`` to 0 each time and stand every surface down for two
@@ -390,7 +389,7 @@ def test_an_uncorroborated_newcomer_waits_outside_the_fused_plane():
     assert fused.n_minutes == ADOPT_MIN_CORROBORATED_MINUTES  # min of the five
 
     st = RegistrationStore(
-        Path(tempfile.mkdtemp()) / "reg", Path(tempfile.mkdtemp()) / "registration.json"
+        tmp_path / "reg", tmp_path / "registration.json"
     )
     st.write_summary(fused, kept, "ACQUIRED", {"waiting": waiting})
     import time as _time
