@@ -113,6 +113,49 @@ def resync_minute_after(exc: Exception, head_utc: float, jump_min: int) -> int:
     return (int(head_utc) // 60) * 60 - int(jump_min) * 60
 
 
+# How long after a minute ends this channel starts its signal processing.
+# All six channels used to process at +0.5 s together, which put about two
+# cores of work into the first seconds of every minute, where the decoders
+# and radiod's FFT peak too (W2NAF, 2026-12-20).  A per-channel delay
+# (TIMESTD_METROLOGY_PROCESS_DELAY_SEC in metrology-channels/<channel>.env)
+# spreads that work out.
+#
+# Only the processing waits.  The window's extraction, its timing and the
+# registration step (with its authority and sibling reads) still run at
+# +0.5 s, so every input that decides a label stays as it was at the
+# minute's end, and a radiod restart during the wait cannot take the window
+# away.  The delay costs freshness only: rows for the minute, and fusion's
+# use of them, arrive later by the delay.
+PROCESS_DELAY_MAX_SEC = 40.0   # delay + processing must finish inside the minute
+
+
+def process_delay_sec(environ) -> float:
+    """The process delay from ``environ``; 0 for unset or bad values."""
+    raw = environ.get("TIMESTD_METROLOGY_PROCESS_DELAY_SEC", "")
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return 0.0
+    if not math.isfinite(val) or val <= 0:
+        return 0.0
+    return min(val, PROCESS_DELAY_MAX_SEC)
+
+
+def process_wait_s(minute_utc: float, head_utc: float, delay_s: float) -> float:
+    """Seconds still to wait, in ring data time: the minute ends at
+    ``minute_utc + 60``; processing starts ``delay_s`` after that."""
+    return max(0.0, float(minute_utc) + 60.0 + float(delay_s) - float(head_utc))
+
+
+def sample_time_iso(minute_boundary: int) -> str:
+    """``timestamp_utc`` for a tick-table row: the start of the minute its
+    samples cover, in the stored '+00:00' form.  The write time goes in
+    ``processed_at``.  Readers select a minute by ``timestamp_utc``
+    (hamsci-physics asks for [M, M+59.999]), so it must not drift with
+    when metrology gets round to writing."""
+    return datetime.fromtimestamp(int(minute_boundary), tz=timezone.utc).isoformat()
+
+
 class MetrologyService:
     """
     Metrology Service: The "Instrument" layer.
@@ -475,6 +518,10 @@ class MetrologyService:
             except Exception as e:
                 logger.warning(f"SpaceWeatherService not available: {e}")
 
+        self._process_delay_sec = process_delay_sec(os.environ)
+        if self._process_delay_sec:
+            logger.info(f"[{channel_name}] processes each minute "
+                        f"{self._process_delay_sec:.1f} s after it ends")
         logger.info(f"MetrologyService initialized for {channel_name}")
 
     # Poll interval for the ring-buffer consumer loop.
@@ -592,6 +639,20 @@ class MetrologyService:
                 )
                 time.sleep(2.0)
         return None
+
+    def _wait_process_delay(self, minute_utc: int, head_utc: float) -> None:
+        """Sleep out this channel's process delay, measured from the ring head
+        read when the window came out (data time, not the host clock)."""
+        wait = process_wait_s(minute_utc, head_utc,
+                              getattr(self, "_process_delay_sec", 0.0))
+        if wait <= 0:
+            return
+        end = time.monotonic() + wait
+        while self.running:
+            left = end - time.monotonic()
+            if left <= 0:
+                return
+            time.sleep(min(left, self._RING_POLL_SEC))
 
     def _run_ringbuffer_mode(self):
         """Consume sample windows from the producer's per-channel ring buffer.
@@ -740,6 +801,9 @@ class MetrologyService:
                 rtp_timestamp = int(metadata.get('start_rtp_timestamp', 0))
 
                 if next_minute not in self.processed_minutes:
+                    self._wait_process_delay(next_minute, head_utc)
+                    if not self.running:
+                        break
                     logger.info(
                         f"[{self.channel_name}] processing minute {next_minute}"
                     )
@@ -1926,6 +1990,10 @@ class MetrologyService:
         This is the tail of the old file-mode ``process_minute`` — every
         caller now feeds samples from the ring buffer.
         """
+        # Every tick-table row carries the time of its samples; the write
+        # time goes in processed_at (see sample_time_iso).
+        row_time = sample_time_iso(minute_boundary)
+
         # Run Engine
         try:
             results = self.engine.process_minute(
@@ -2029,7 +2097,7 @@ class MetrologyService:
                     d_clock_uncertainty_ms = edge_result.ensemble_uncertainty_ms if d_clock_ms is not None else None
                     
                     tick_rec = {
-                        'timestamp_utc': datetime.now(timezone.utc).isoformat(),
+                        'timestamp_utc': row_time,
                         'minute_boundary_utc': minute_boundary,
                         'channel': self.channel_name,
                         'station': station_name,
@@ -2072,7 +2140,7 @@ class MetrologyService:
                     for station_name, tick_analysis in tick_results.items():
                         for wr in tick_analysis.window_results:
                             phase_batch.append({
-                                'timestamp_utc': now_iso,
+                                'timestamp_utc': row_time,
                                 'minute_boundary_utc': minute_boundary,
                                 'channel': self.channel_name,
                                 'station': station_name,
@@ -2110,7 +2178,7 @@ class MetrologyService:
                     now_iso = datetime.now(timezone.utc).isoformat()
                     attempt_batch = [
                         {
-                            'timestamp_utc': now_iso,
+                            'timestamp_utc': row_time,
                             'minute_boundary_utc': minute_boundary,
                             'channel': self.channel_name,
                             'station': attempt.get('station', ''),
@@ -2165,7 +2233,7 @@ class MetrologyService:
                         expected_ms = attempt.get('expected_delay_ms', 0.0)
                         for arr in arrivals:
                             arrival_batch.append({
-                                'timestamp_utc': now_iso,
+                                'timestamp_utc': row_time,
                                 'minute_boundary_utc': minute_boundary,
                                 'channel': self.channel_name,
                                 'station': station,
@@ -2226,7 +2294,7 @@ class MetrologyService:
                         if not tick.detected:
                             continue
                         edge_batch.append({
-                            'timestamp_utc': now_iso,
+                            'timestamp_utc': row_time,
                             'minute_boundary_utc': minute_boundary,
                             'channel': self.channel_name,
                             'station': station_name,
@@ -2252,7 +2320,7 @@ class MetrologyService:
                             if comp.peak_rank == 0:
                                 continue
                             edge_batch.append({
-                                'timestamp_utc': now_iso,
+                                'timestamp_utc': row_time,
                                 'minute_boundary_utc': minute_boundary,
                                 'channel': self.channel_name,
                                 'station': station_name,
