@@ -117,7 +117,8 @@ def resync_minute_after(exc: Exception, head_utc: float, jump_min: int) -> int:
 # All six channels used to process at +0.5 s together, which put about two
 # cores of work into the first seconds of every minute, where the decoders
 # and radiod's FFT peak too (W2NAF, 2026-12-20).  A per-channel delay
-# (TIMESTD_METROLOGY_PROCESS_DELAY_SEC in metrology-channels/<channel>.env)
+# (TIMESTD_METROLOGY_PROCESS_DELAY_SEC, set in a systemd drop-in for the
+# channel's unit; sigmond-site-timing regenerates metrology-channels/*.env)
 # spreads that work out.
 #
 # Only the processing waits.  The window's extraction, its timing and the
