@@ -58,6 +58,7 @@ from .pair_step_arbiter import (
 )
 from .counter_epoch_tracker import map_fits_raw_pair
 from .rtp_domain import roll_seconds
+from .recreation_line import line_from_status, move_samples
 
 # NOTE (2026-02-03): Bootstrap functionality migrated into MetrologyEngine.
 # The recorder now always archives immediately. MetrologyEngine's fusion_state
@@ -238,6 +239,11 @@ class StreamRecorderV2:
         # (NativeAnchor, epoch_id) actually written into the ring.
         self._label_anchor_provider = None
         self._ring_label_anchor: Optional[tuple] = None
+        # ka9q-radio #331: this channel's line at its last creation, and how
+        # far radiod moved it at re-creations (see _measure_line).
+        self._line = None
+        self.line_moves = 0
+        self.last_line_move_samples = None
         # Pair-step arbitration (2026-11-13, ND torn read): T6's reference
         # provider, this channel's CounterMap, the arbiter's pending step,
         # and the mapping a step replaced as
@@ -422,6 +428,9 @@ class StreamRecorderV2:
         Returns True when a stream runs at the end, False when a stop that
         began meanwhile aborted the create (no stream is left running).
         """
+        # A channel this recorder made before: a re-creation (the health
+        # monitor, after radiod went silent).
+        recreated = self.channel_info is not None
         logger.info(f"{self.config.description}: Requesting channel at {self.config.frequency_hz/1e6:.3f} MHz")
         logger.info(f"  Parameters: preset={self.config.preset}, rate={self.config.sample_rate}, "
                    f"agc={self.config.agc_enable}, gain={self.config.gain}, enc={self.config.encoding}")
@@ -494,7 +503,18 @@ class StreamRecorderV2:
                 self.stream.stop()
             except Exception as e:
                 logger.debug(f"{self.config.description}: Failed to stop previous stream: {e}")
-        
+
+        # ka9q-radio #331: a re-created channel may come back one block off
+        # its old line.  Close the chunk in progress under its own mapping,
+        # then seed the new pair BEFORE the new stream starts, so no sample
+        # on the new line is placed under the old mapping.
+        if recreated and self.archive_writer is not None:
+            try:
+                self.archive_writer.break_line("channel re-created")
+            except Exception as e:
+                logger.warning(f"{self.config.description}: line break failed: {e}")
+        self._seed_timing_from_channel_info()
+
         samples_per_packet = 200  # Average timestamp delta per packet
         
         new_stream = RadiodStream(
@@ -528,8 +548,82 @@ class StreamRecorderV2:
         self._last_sample_time = time.time()  # Reset silence timer
         logger.info(f"{self.config.description}: RadiodStream started")
 
-        self._seed_timing_from_channel_info()
+        # Report-only, off this thread (the health monitor holds _lock).
+        threading.Thread(target=self._measure_line_after_settle,
+                         args=(recreated,), daemon=True,
+                         name=f"Line-{self.config.description}").start()
         return True
+
+    #: Status polls per line reading; radiod's anchor pair is not atomic, so
+    #: the line most replies agree on wins.
+    LINE_POLLS = 3
+    #: Wait before reading a new channel's line: its first block sets it.
+    LINE_SETTLE_S = 1.0
+
+    def _measure_line_after_settle(self, recreated: bool) -> None:
+        time.sleep(self.LINE_SETTLE_S)
+        if self._running:
+            self._measure_line(recreated)
+
+    def _measure_line(self, recreated: bool) -> None:
+        """Read this channel's line from radiod's anchor pair and, at a
+        re-creation, report how far radiod moved it (ka9q-radio #331).
+
+        Measures and reports only.  ``BinaryArchiveWriter.break_line`` keeps
+        the archive's labels right whatever the move.  A label-plane anchor
+        (T6/T3, anchor closure on) fixed in RTP is not moved: the report
+        names it when one is in force.  Never raises.
+        """
+        try:
+            ssrc = int(self.config.ssrc or 0)
+            poll = getattr(self._control, 'poll_status', None)
+            if not ssrc or poll is None:
+                return
+            lines = []
+            for _ in range(self.LINE_POLLS):
+                try:
+                    line = line_from_status(poll(ssrc, timeout=0.5))
+                except Exception:  # noqa: BLE001 -- a lost reply is no line
+                    line = None
+                if line is not None:
+                    lines.append(line)
+            if not lines:
+                return
+            line = max(lines, key=lines.count)
+            prev, self._line = self._line, line
+            if not recreated or prev is None:
+                return
+            mv = move_samples(prev, line)
+            self.last_line_move_samples = (
+                None if mv is None else
+                int(mv) if mv.denominator == 1 else float(mv))
+            desc = self.config.description
+            if mv is None:
+                logger.info(f"{desc}: channel re-created in another radiod run "
+                            f"(input epoch {prev.epoch} -> {line.epoch})")
+                return
+            if mv == 0:
+                logger.info(f"{desc}: channel re-created on its old line")
+                return
+            self.line_moves += 1
+            blocks = mv / line.block_out
+            btxt = (f"{int(blocks):+d}" if blocks.denominator == 1
+                    else f"{float(blocks):+.3f}")
+            ms = float(mv) / float(self.config.sample_rate) * 1e3
+            anchor = ""
+            try:
+                if self._label_anchor_state() is not None:
+                    anchor = ("; a label-plane anchor in force still carries "
+                              "the old line")
+            except Exception:  # noqa: BLE001
+                pass
+            logger.warning(
+                f"{desc}: re-created channel came back {btxt} block "
+                f"({ms:+.1f} ms, {float(mv):+g} samples) off its old line in "
+                f"the same radiod run (ka9q-radio #331); the archive's line "
+                f"break keeps its labels right{anchor}")
+        except Exception as exc:  # noqa: BLE001 -- report only
+            logger.debug(f"{self.config.description}: line reading failed: {exc}")
 
     def register_with(self, multi):
         """Register this channel on a shared ``MultiStream`` instead of opening a per-channel ``RadiodStream``.
@@ -1941,6 +2035,7 @@ class StreamRecorderV2:
             stats = {
                 'state': self.state.value,
                 'samples_received': self.samples_received,
+                'line_moves': self.line_moves,
                 'samples_written': self.samples_written,
                 'batches_received': self.batches_received,
                 'uptime_seconds': uptime,

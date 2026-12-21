@@ -532,6 +532,8 @@ class BinaryArchiveWriter:
         self.abandoned_chunks = 0
         self.abandoned_samples = 0
         self.label_discontinuities = 0
+        # Re-created channels whose line the recorder broke (break_line).
+        self.line_breaks = 0
         self.unplaced_samples = 0
         self.overlap_samples = 0
         self.dropped_before_start = 0
@@ -1030,6 +1032,32 @@ class BinaryArchiveWriter:
                 gps_time_ns, rtp_timesnap,
                 pair_age_s=self._restored_pair_age_s(rtp_timesnap),
                 restoring=True)
+
+    def break_line(self, reason: str) -> None:
+        """The channel's RTP line may have moved: close the chunk in progress.
+
+        A channel re-created within one radiod run can come back one radiod
+        block (20 ms) off its old line (ka9q-radio #331, AC0G-B4 2026-12-21).
+        The re-created channel's pair moves with the line, but the step it
+        makes (20 ms) sits below every threshold here, so without a break the
+        new samples went into the chunk in progress, placed by RTP count from
+        its start under the old line: the rest of the chunk sat a block off.
+
+        So the recorder calls this before it seeds the re-created channel's
+        pair.  The chunk in progress flushes under the mapping its samples
+        were labelled with; the next pair is adopted whatever its step and
+        even if radiod repeats a snap; the next samples open a new segment
+        under it.  Nothing is corrected: each segment carries its own pair.
+        """
+        with self._lock:
+            if self.current_buffer is not None:
+                if self._try_flush(self.current_buffer):
+                    self.current_buffer = None
+            self._last_rtp_timesnap = None
+            self._expected_label = None
+            self.line_breaks += 1
+        logger.info(f"{self.config.channel_name}: line broken ({reason}); "
+                    f"the next samples open a new segment under the next pair")
 
     def _adopt_pair_locked(self, gps_time_ns: int, rtp_timesnap: int,
                            *, pair_age_s: float,
@@ -2496,6 +2524,7 @@ class BinaryArchiveWriter:
             'timing_drops': self.timing_drops,
             'anchor_fault_events': self.anchor_fault_events,
             'label_discontinuities': self.label_discontinuities,
+            'line_breaks': self.line_breaks,
             'unplaced_samples': self.unplaced_samples,
             'overlap_samples': self.overlap_samples,
             'fill_samples': self.fill_samples,

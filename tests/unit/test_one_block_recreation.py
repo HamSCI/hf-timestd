@@ -14,6 +14,13 @@ ask is whether each sample still reaches the archive at its true UTC when the
 step is 20 ms, far below the writer's flush threshold (0.25 s) and the counter
 epoch's (0.5 s).
 
+Without help it does not: inside a chunk the writer placed the new samples by
+RTP count from the buffer's start, under the old line, and the rest of the
+chunk (up to 600 s) sat 20 ms off.  So the recorder now breaks the writer's
+line at every re-creation (``BinaryArchiveWriter.break_line``): the chunk in
+progress closes under its own mapping, and the new samples open a segment
+under the re-created channel's pair.
+
 The sample values carry the truth: a sample taken at true time T0 + k/SR holds
 k + 1.  The reader returns each chunk aligned to its boundary, so the sample at
 index i is labelled boundary + i/SR.
@@ -85,20 +92,18 @@ def _label_errors_ms(tmp_path, t0):
     return out
 
 
-def _recreate(w, t0, k_first, shift):
+def _recreate(w, t0, k_first, shift, *, break_line=True):
     """The channel comes back with its RTP line moved by ``shift`` samples:
-    the sample taken at true index k now carries RTP k + shift.  Its first
-    status pair names the first new sample: radiod's clock then, and the
-    output counter then (lateness 0 here)."""
+    the sample taken at true index k now carries RTP k + shift.  The recorder
+    breaks the writer's line, then seeds the re-created channel's first pair,
+    which names the first new sample: radiod's clock then, and the output
+    counter then (lateness 0 here)."""
+    if break_line:
+        w.break_line("channel re-created")
     w.add_timing_snapshot(_gps_ns(t0 + k_first / SR), k_first + shift,
                           pair_age_s=0.0)
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    "DEFECT (2026-12-21): the writer places the new samples by RTP count from the "
-    "buffer's start, under the old line, so the rest of the chunk (up to 600 s) "
-    "sits one block (20 ms) off.  The step is below every threshold, so nothing "
-    "flushes and no epoch opens.  Needs a detector before the v3.100 canary."))
 @pytest.mark.parametrize("shift", [-BLOCK, BLOCK])
 def test_recreation_inside_a_chunk_labels_every_sample_at_its_true_utc(tmp_path, shift):
     """Gap and re-creation inside one chunk: samples before the gap sit on the
@@ -153,3 +158,28 @@ def test_one_block_move_keeps_the_ring_trackers_epoch(shift):
     t0 = 1_800_000_000.0
     first = tr.observe(_gps_ns(t0), 0, SR)
     assert tr.observe(_gps_ns(t0 + 20.0), 20 * SR + shift, SR) == first
+
+
+@pytest.mark.parametrize("shift", [-BLOCK, BLOCK])
+def test_without_a_line_break_the_rest_of_the_chunk_sits_one_block_off(tmp_path, shift):
+    """The defect the line break removes: kept here so the test above keeps
+    its teeth."""
+    w, t0 = _writer(tmp_path)
+    base = 10 * SR
+    w.write_samples(_truth(base, 300), base)
+    k1 = base + 600
+    _recreate(w, t0, k1, shift, break_line=False)
+    w.write_samples(_truth(k1, 300), k1 + shift)
+    _drain(w)
+    wrong = {e for e in _label_errors_ms(tmp_path, t0).values() if e != 0}
+    assert wrong and all(abs(abs(e) - 20.0) < 0.01 for e in wrong)
+
+
+def test_line_break_counts_and_accepts_a_repeated_pair(tmp_path):
+    """The next pair is adopted even when radiod repeats the old snap."""
+    w, t0 = _writer(tmp_path)
+    w.write_samples(_truth(10 * SR, 100), 10 * SR)
+    w.break_line("channel re-created")
+    assert w.get_stats()["line_breaks"] == 1
+    assert w.current_buffer is None
+    assert w.add_timing_snapshot(_gps_ns(t0), 0, pair_age_s=0.0) is True
