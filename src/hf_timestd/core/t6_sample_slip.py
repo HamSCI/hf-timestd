@@ -154,6 +154,18 @@ class SampleSlipDetector:
         self._reset(reason)
         return events
 
+    def _break_phase(self) -> None:
+        """Forget the phase history at a stream gap; keep edges and noise."""
+        self._raw = np.empty(0, np.complex64)   # edge windows need contiguous samples
+        self._z = np.empty(0, complex)
+        self._zr = np.empty(0, np.int64)
+        self._tested = 0
+        self._pending_step = None
+        self._upset = None
+        self._fresh_rtp = self._rtp
+        if self._counting is not None:
+            self._counting['ref'] = None        # its phase reference is gone
+
     def _forget_edges(self) -> None:
         self._template = None
         self._snips: list = []
@@ -197,8 +209,13 @@ class SampleSlipDetector:
             if jump < 0 or jump > self.sr:
                 dropped = self._abandon('stream restarted')
             elif jump:
-                # A labelled gap: the count is right, so the phase carries over.
+                # A labelled gap: the count is right, but the phase need not
+                # carry over.  A channel re-created inside one radiod run
+                # (ka9q-radio #331), or a resequencer give-up, starts a new
+                # downconverter at a new phase.  Break the phase history and
+                # keep the edge: a sample lost in the gap still moves it.
                 self._buf = np.empty(0, np.complex64)
+                self._break_phase()
         else:
             self._rtp = rtp
         if not self._buf.size:
@@ -396,7 +413,7 @@ class SampleSlipDetector:
         """The slip being counted, if it began only moments before ``rtp``."""
         c = self._counting
         if c is not None and c['ref'] is not None \
-                and rtp - c['rtp'] < SAME_TROUBLE_S * self.sr:
+                and rtp - c['rtp'] < SAME_TROUBLE_S * self.sr:  # rtp-plain: unwrapped internal count
             return c
         return None
 
@@ -422,7 +439,7 @@ class SampleSlipDetector:
         self.disturbances += 1
         events.append(self._event(
             'disturbance', rtp, step_deg=round(step, 1),
-            seconds=round((calm_rtp - rtp) / self.sr, 2), withdrawn=withdrawn))
+            seconds=round((calm_rtp - rtp) / self.sr, 2), withdrawn=withdrawn))  # rtp-plain: unwrapped internal count
 
     def _calm(self, first: int, last: int) -> bool:
         d = self._compare(first, last)
@@ -440,7 +457,7 @@ class SampleSlipDetector:
             self._tested = last
             self._fresh_rtp = calm_rtp
             self._judge(u['rtp'], calm_rtp, slice(first, None), u['ref'], events)
-        elif self._rtp - u['rtp'] > CALM_LIMIT_S * self.sr:
+        elif self._rtp - u['rtp'] > CALM_LIMIT_S * self.sr:  # rtp-plain: unwrapped internal count
             self._upset = self._pending_step = None
             self._tested = max(WIN, last)
             self._fresh_rtp = int(self._zr[-1])

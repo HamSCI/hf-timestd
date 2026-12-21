@@ -185,6 +185,26 @@ def test_labelled_stream_gap_is_not_a_slip():
     assert ev == [] and d.watching
 
 
+def test_labelled_gap_then_a_new_phase_is_not_a_slip():
+    # A channel re-created inside one radiod run (ka9q-radio #331), or a
+    # resequencer give-up: the RTP labels count the missing samples, but the
+    # new downconverter starts at a new phase.  Nothing was lost before USB.
+    d, x, start = detector(), pilot(90), 1000
+    cut, back = 40 * SR, 40 * SR + SR // 10
+    after = (x[back:] * np.exp(1j * np.deg2rad(50))).astype(np.complex64)
+    ev = feed(d, x[:cut], start) + feed(d, after, start + back)
+    assert [e for e in ev if e['kind'] in ('slip', 'count', 'edge_slip')] == []
+    assert d.slips == 0 and d.unmatched == 0 and d.watching
+
+
+def test_samples_lost_inside_a_labelled_gap_are_still_found_from_the_edge():
+    d = detector()
+    x = pilot(230, FULL, [(90.05, 20)])
+    cut, back = 90 * SR, 90 * SR + SR // 10
+    ev = feed(d, x[:cut], 1000) + feed(d, x[back:], 1000 + back)
+    assert kinds(ev) == ['edge_slip'] and ev[0]['samples_lost'] == 20
+
+
 @pytest.mark.parametrize('kw,reason', [
     (dict(noise=3.0), 'pilot too weak'),
     (dict(hz=0.5), 'pilot off frequency'),
