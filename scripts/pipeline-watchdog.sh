@@ -294,7 +294,12 @@ RAW_BUFFER_HOT="${RAW_BUFFER_HOT:-/dev/shm/timestd/raw_buffer}"
 # Phase 2: metrology reads from the ring buffer and produces HDF5 data
 # every 60 s.  Lowered from 600 s (set when chunks were 10 min) to 180 s
 # so genuine stalls trip the watchdog within ~3 minutes.
-METROLOGY_STALE=180
+# metrology-stagger: rows now carry the minute start M, not the write time,
+# and land at M + 60.5 + delay + processing.  So the newest row ages 60 s
+# more, plus the delay (PROCESS_DELAY_MAX_SEC, 40 s), before the next write.
+# 180 + 60 + 40 keeps the old margin.  Ageing by processed_at instead would
+# keep 180, but processed_at has no (channel, ...) index: that lookup scans.
+METROLOGY_STALE=280
 FUSION_STALE=600        # 10 min: fusion writes every ~60s
 
 # ==========================================================================

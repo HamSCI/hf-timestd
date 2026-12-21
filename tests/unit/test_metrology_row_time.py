@@ -86,3 +86,42 @@ def test_no_tick_row_takes_the_write_time():
     src = inspect.getsource(MetrologyService._process_minute_data)
     assert "'timestamp_utc': datetime.now(" not in src
     assert "'timestamp_utc': now_iso" not in src
+
+
+class _Loose(SimpleNamespace):
+    """An engine result with the named fields; any other field reads 1.0."""
+
+    def __getattr__(self, name):
+        if name.startswith("__"):
+            raise AttributeError(name)
+        return 1.0
+
+
+def _svc_with_edges():
+    """Build the tick_timing row and the edge and CLEAN rows too (review I2)."""
+    svc = _svc()
+    svc.tick_writer = _Rec()
+    comp = _Loose(peak_rank=1, timing_error_ms=0.4, corr_snr_db=9.0,
+                  relative_amplitude=0.3)
+    tick = _Loose(detected=True, utc_second=10, front_edge_sample=120,
+                  sec_in_minute=10, clean_arrivals=[comp])
+    edge = _Loose(edges=[tick], ensemble_n_edges=5, n_detected=5, n_attempted=6,
+                  mean_edge_snr_db=18.0, doppler_hz=None,
+                  doppler_uncertainty_hz=None, ensemble_timing_error_ms=0.2,
+                  ensemble_uncertainty_ms=0.05)
+    svc.engine._last_edge_results = {"WWV": edge}
+    return svc
+
+
+def test_tick_timing_and_edge_rows_carry_the_minute_of_their_samples():
+    svc = _svc_with_edges()
+    svc._process_minute_data(MINUTE, None, float(MINUTE), 0, {}, None)
+    assert svc.tick_writer.rows, "tick_timing wrote nothing"
+    methods = {r.get("detection_method") for r in svc.all_arrivals_writer.rows}
+    ranks = {r.get("peak_rank") for r in svc.all_arrivals_writer.rows
+             if r.get("detection_method") != "rtp"}
+    assert "edge_tick" in methods, methods
+    assert 1 in ranks, "no CLEAN multipath row"
+    for r in svc.tick_writer.rows + svc.all_arrivals_writer.rows:
+        assert r["timestamp_utc"] == sample_time_iso(MINUTE), r
+        assert r["minute_boundary_utc"] == MINUTE

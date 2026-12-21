@@ -215,6 +215,25 @@ def _guardian_event(env, action, age):
         {"ts": ts, "action": action, "state": "stop", "message": "x"}))
 
 
+def test_rows_labelled_by_minute_start_survive_a_slow_delayed_minute(env):
+    """metrology-stagger stamps rows with the minute start M and writes them at
+    M + 60.5 + delay + processing.  With delay 40 s and a 60 s minute under load
+    the newest row reads ~221 s old just before the next write: alive."""
+    now = int(time.time())
+    _make_db(env["db"], now, {"L1_metrology_measurements": 3600,
+                              "L2_detection_attempts": 221, "L1_all_arrivals": 221}, None)
+    out = _run(env, [REC, MET])
+    assert "Would restart" not in out, out
+
+
+def test_metrology_past_the_relabelled_threshold_restarts(env):
+    now = int(time.time())
+    _make_db(env["db"], now, {"L1_metrology_measurements": 3600,
+                              "L2_detection_attempts": 300, "L1_all_arrivals": 300}, None)
+    out = _run(env, [REC, MET])
+    assert f"Would restart {MET}" in out, out
+
+
 def _stale_metrology(env):
     now = int(time.time())
     _make_db(env["db"], now, {"L1_metrology_measurements": 3600,
