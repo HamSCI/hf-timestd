@@ -269,7 +269,8 @@ def _recent_name(prefix: str, day: date, resolution: str) -> str:
     return f"{prefix}_{day.year}{day.strftime('%j')}0000_01D_{resolution}_GIM.INX.gz"
 
 
-def _fetch_named(filename: str, day: date, output_dir: Path, mirror_url: Optional[str]) -> bool:
+def _fetch_named(filename: str, day: date, output_dir: Path, mirror_url: Optional[str],
+                 out_of_time=lambda: False) -> bool:
     """Fetch one map into output_dir: the mirror first, then CDDIS when
     credentials exist.  True when a gzip file was written.  Never raises."""
     output_file = output_dir / filename
@@ -279,6 +280,8 @@ def _fetch_named(filename: str, day: date, output_dir: Path, mirror_url: Optiona
             return True
         if status == 'not_gzip':
             logger.warning(f"Mirror {mirror_url} returned non-gzip data for {filename}")
+    if out_of_time():
+        return False
     if not _HAS_CDDIS_AUTH:
         session = requests.Session()
     else:
@@ -327,7 +330,7 @@ def download_recent(
         name = _recent_name(prefix, day, '01H')
         if out_of_time():
             return written
-        if _fetch_named(name, day, output_dir, mirror_url):
+        if _fetch_named(name, day, output_dir, mirror_url, out_of_time):
             written += 1
             logger.info(f"Refreshed {name}")
 
@@ -341,7 +344,7 @@ def download_recent(
         for name in ranked[:best]:   # only ranks above what the day holds
             if out_of_time():
                 return written
-            if _fetch_named(name, day, output_dir, mirror_url):
+            if _fetch_named(name, day, output_dir, mirror_url, out_of_time):
                 written += 1
                 logger.info(f"Fetched {name}")
                 break

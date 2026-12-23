@@ -240,3 +240,20 @@ def test_recent_stops_requesting_after_budget(fake, tmp_path, monkeypatch):
     monkeypatch.setattr(_Session, 'get', get)
     n = ionex.download_recent(tmp_path, TODAY, deadline_s=600.0)
     assert len(log) == 2 and n == 2          # third request never starts
+
+
+def test_recent_no_cddis_request_after_budget(fake, tmp_path, monkeypatch):
+    """A mirror miss must not be followed by a CDDIS request once the budget is gone."""
+    routes, log = fake
+    monkeypatch.setenv("IONEX_MIRROR_URL", MIRROR)
+    routes[CDDIS] = _Resp(200, GZ)       # mirror unrouted: 404
+    now = [0.0]
+    monkeypatch.setattr(ionex.time, 'monotonic', lambda: now[0])
+    real_get = _Session.get
+
+    def get(self, url, **kw):
+        now[0] += 700.0                   # the mirror request eats the budget
+        return real_get(self, url, **kw)
+    monkeypatch.setattr(_Session, 'get', get)
+    assert ionex.download_recent(tmp_path, TODAY, deadline_s=600.0) == 0
+    assert len(log) == 1 and log[0].startswith(MIRROR)

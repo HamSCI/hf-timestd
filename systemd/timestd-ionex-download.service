@@ -25,10 +25,10 @@ ExecStart=/opt/git/sigmond/hf-timestd/scripts/download_ionex_daily.sh
 Restart=on-failure
 RestartSec=300
 
-# Timeout.  Worst case with a hung mirror: yesterday's fetch (assumed <= 900 s)
-# + `--recent` budget (600 s, then at most one 60 s request in flight, plus one
-# 60 s CDDIS attempt = 120 s) + 180 s slack = 1800 s.
-TimeoutStartSec=1800
+# Timeout.  Worst case: yesterday's fetch 1920 s (8 days x 2 products x
+# mirror + CDDIS at 60 s each; this worst case predates the --recent step)
+# + `--recent` hard cap 690 s (timeout 660 + 30 kill) = 2610 s, + 90 s slack = 2700 s.
+TimeoutStartSec=2700
 
 # Logging
 StandardOutput=journal

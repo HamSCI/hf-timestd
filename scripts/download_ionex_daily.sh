@@ -43,18 +43,21 @@ fi
 YESTERDAY=$(date -d "yesterday" +%Y-%m-%d)
 "$VENV_PYTHON" "$IONEX_SCRIPT" "$YESTERDAY" --output-dir "$IONEX_DIR" --max-days-back 7 && DOWNLOAD_STATUS=0 || DOWNLOAD_STATUS=$?
 
-# Forecasts and the newest maps of the last 3 days.  Never changes the exit status.
-"$VENV_PYTHON" "$IONEX_SCRIPT" --recent --output-dir "$IONEX_DIR" || echo "IONEX recent fetch failed (ignored)"
-
 if [ $DOWNLOAD_STATUS -eq 0 ]; then
     echo "IONEX download successful"
     
-    # Clean up old files (>30 days) to save space
-    # Modern files are .gz, legacy are .Z
+    # Clean up old files (>30 days) to save space; done before the --recent
+    # step so a later kill cannot skip it.  Modern files are .gz, legacy .Z
     find "$IONEX_DIR" -type f -name "*.gz" -mtime +30 -delete
     find "$IONEX_DIR" -type f -name "*.Z" -mtime +30 -delete
     echo "Cleaned up old files"
-else
+fi
+
+# Forecasts and the newest maps of the last 3 days.  A hard 660 s cap (+30 s
+# to kill) bounds it; failure or kill never changes the exit status.
+timeout --kill-after=30 660 "$VENV_PYTHON" "$IONEX_SCRIPT" --recent --output-dir "$IONEX_DIR" || echo "IONEX recent fetch failed (ignored)"
+
+if [ $DOWNLOAD_STATUS -ne 0 ]; then
     echo "IONEX download failed"
     exit 1
 fi
