@@ -35,6 +35,7 @@ Usage:
 
 import os
 import gzip
+import time
 import requests
 from datetime import datetime, timedelta, date
 from pathlib import Path
@@ -295,6 +296,7 @@ def download_recent(
     today: date,
     mirror_url: Optional[str] = None,
     back_days: int = 3,
+    deadline_s: float = 600.0,
 ) -> int:
     """Keep the newest maps in output_dir.  Returns the number of files written.
 
@@ -303,7 +305,8 @@ def download_recent(
       best of IGS FIN > IGS RAP > COD RAP, skipping a day that already holds
       a gzip file of equal or higher rank.  A lower-rank file is kept.
 
-    Network errors are logged, never raised.
+    Network errors are logged, never raised.  After deadline_s seconds of wall
+    time no further request starts; the count so far is returned.
     """
     if mirror_url is None:
         mirror_url = os.environ.get('IONEX_MIRROR_URL', DEFAULT_MIRROR_URL) or None
@@ -311,10 +314,19 @@ def download_recent(
         mirror_url = mirror_url.rstrip('/') + '/'
     output_dir.mkdir(parents=True, exist_ok=True)
     written = 0
+    t_end = time.monotonic() + deadline_s
+
+    def out_of_time() -> bool:
+        if time.monotonic() < t_end:
+            return False
+        logger.warning(f"download_recent: {deadline_s:.0f} s budget used; stopping")
+        return True
 
     for offset, prefix in ((0, 'COD0OPSP0D'), (1, 'COD0OPSP1D')):
         day = today + timedelta(days=offset)
         name = _recent_name(prefix, day, '01H')
+        if out_of_time():
+            return written
         if _fetch_named(name, day, output_dir, mirror_url):
             written += 1
             logger.info(f"Refreshed {name}")
@@ -327,6 +339,8 @@ def download_recent(
         held = [i for i, n in enumerate(ranked) if _is_gzip(output_dir / n)]
         best = min(held) if held else len(ranked)
         for name in ranked[:best]:   # only ranks above what the day holds
+            if out_of_time():
+                return written
             if _fetch_named(name, day, output_dir, mirror_url):
                 written += 1
                 logger.info(f"Fetched {name}")

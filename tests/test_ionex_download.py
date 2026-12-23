@@ -221,3 +221,22 @@ def test_recent_skips_day_with_equal_or_better_rank(fake, tmp_path, monkeypatch)
     assert any('IGS0OPSFIN_20263550000' in a for a in asked)  # RAP held: FIN may upgrade
     assert any('IGS0OPSFIN_20263560000' in a for a in asked)  # COD RAP held: upgrade tried
     assert (tmp_path / "COD0OPSRAP_20263560000_01D_01H_GIM.INX.gz").exists()
+
+
+def test_recent_stops_requesting_after_budget(fake, tmp_path, monkeypatch):
+    routes, log = fake
+    monkeypatch.setenv("IONEX_MIRROR_URL", MIRROR)
+    routes[MIRROR] = _Resp(200, GZ)
+    now = [0.0]
+
+    def clock():
+        return now[0]
+    monkeypatch.setattr(ionex.time, 'monotonic', clock)
+    real_get = _Session.get
+
+    def get(self, url, **kw):
+        now[0] += 400.0          # each request "takes" 400 s
+        return real_get(self, url, **kw)
+    monkeypatch.setattr(_Session, 'get', get)
+    n = ionex.download_recent(tmp_path, TODAY, deadline_s=600.0)
+    assert len(log) == 2 and n == 2          # third request never starts
