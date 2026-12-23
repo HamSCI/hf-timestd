@@ -264,3 +264,47 @@ def test_cli_adopt_netrc_exits_1_on_refusal(tmp_path, capsys):
     ns = argparse.Namespace(netrc_from=str(src), netrc_to=str(tmp_path / "b"))
     assert _cmd_data_adopt_netrc(ns) == 1
     assert "refused" in capsys.readouterr().out and not (tmp_path / "b").exists()
+
+
+# =============================================================================
+# Redirect handling: CDDIS sends every download through the Earthdata login host
+# =============================================================================
+
+
+class _FakeResponse:
+    def __init__(self, url):
+        import requests
+        self.request = requests.Request('GET', url).prepare()
+
+
+class TestCDDISSessionRedirectAuth:
+    """requests drops Authorization on a cross-host redirect and puts it back only
+    from a netrc it finds itself (NETRC env or ~/.netrc). Run by hand without
+    NETRC, the CDDIS -> urs.earthdata.nasa.gov hop lost the login and the
+    caller saved the Earthdata login page (HTTP 200) as an IONEX file."""
+
+    def _session(self, monkeypatch, tmp_path):
+        f = _write_netrc(tmp_path / 'netrc')
+        monkeypatch.setattr(earthdata_auth, 'find_netrc_path', lambda: f)
+        monkeypatch.delenv('NETRC', raising=False)
+        monkeypatch.setattr(Path, 'home', staticmethod(lambda: tmp_path / 'no_home'))
+        monkeypatch.setenv('HOME', str(tmp_path / 'no_home'))
+        return get_cddis_session()
+
+    def _redirect(self, session, src, dst):
+        import requests
+        prep = requests.Request('GET', dst, auth=session.auth).prepare()
+        session.rebuild_auth(prep, _FakeResponse(src))
+        return prep.headers
+
+    def test_keeps_login_on_redirect_to_earthdata(self, monkeypatch, tmp_path):
+        s = self._session(monkeypatch, tmp_path)
+        h = self._redirect(s, 'https://cddis.nasa.gov/archive/x.gz',
+                           f'https://{EARTHDATA_HOST}/oauth/authorize?client_id=1')
+        assert 'Authorization' in h
+
+    def test_drops_login_on_redirect_to_another_host(self, monkeypatch, tmp_path):
+        s = self._session(monkeypatch, tmp_path)
+        h = self._redirect(s, 'https://cddis.nasa.gov/archive/x.gz',
+                           'https://example.org/x.gz')
+        assert 'Authorization' not in h

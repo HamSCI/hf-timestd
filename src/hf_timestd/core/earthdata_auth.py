@@ -22,6 +22,7 @@ File permissions must be 0600 (owner read/write only).
 import errno
 import logging
 import netrc
+from urllib.parse import urlparse
 import os
 import stat
 import tempfile
@@ -101,6 +102,25 @@ def validate_netrc(path: Path) -> Tuple[bool, str]:
     return True, f"Earthdata credentials OK in {path}"
 
 
+class _EarthdataSession(requests.Session):
+    """Keeps the login across the redirects to and from the Earthdata host.
+
+    requests strips Authorization on any cross-host redirect and restores it
+    only from a netrc it finds on its own (NETRC env or ~/.netrc).  A run
+    without NETRC set therefore reached urs.earthdata.nasa.gov with no login
+    and got the login page back as HTTP 200.  NASA's recommended pattern:
+    keep the header when either end of the hop is the Earthdata host.
+    """
+
+    def rebuild_auth(self, prepared_request, response):
+        headers = prepared_request.headers
+        if 'Authorization' in headers:
+            src = urlparse(response.request.url).hostname
+            dst = urlparse(prepared_request.url).hostname
+            if src != dst and EARTHDATA_HOST not in (src, dst):
+                del headers['Authorization']
+
+
 def get_cddis_session() -> requests.Session:
     """
     Create a requests.Session pre-configured with NASA Earthdata credentials.
@@ -132,7 +152,7 @@ def get_cddis_session() -> requests.Session:
     nrc = netrc.netrc(str(netrc_path))
     login, _, password = nrc.authenticators(EARTHDATA_HOST)
 
-    session = requests.Session()
+    session = _EarthdataSession()
     session.auth = (login, password)
     return session
 
