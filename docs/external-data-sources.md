@@ -20,7 +20,7 @@ hf-timestd data sources --json
 | **IRI indices** (`apf107.dat`, `ig_rz.dat`) | F10.7, Ap, IG12, Rz12 for IRI-2020 / PHaRLAP | `scripts/update-iri-indices.sh` (timer) | weekly | Healthy |
 | **NOAA SWPC** | Near-real-time F10.7 + Kp/Ap (current day) | `core/space_weather.py` (in-process) | 30 min | Healthy |
 | **GFZ Potsdam** | Kp (fallback for SWPC) | `core/space_weather.py` | 30 min | Healthy |
-| **CDDIS IONEX** | GPS global TEC maps (VTEC) | `scripts/ionex_integration.py` (timer) | daily | Healthy (needs Earthdata creds) |
+| **IONEX maps** (IGS, CODE) | Global TEC maps (VTEC), incl. CODE forecasts | `scripts/ionex_integration.py` (timer) | every 3 h | wd30 mirror first; CDDIS fallback needs Earthdata creds |
 | **GIRO / DIDBase** | Real-time ionosonde foF2 / hmF2 | `core/iono_data_service.py` (in-process) | 5 min | Repaired 2026-06-13; server intermittently overloaded |
 | **WAM-IPE** | (intended) IPE ionosphere grid | `core/iono_data_service.py` | — | **Disabled** — no usable product published (see below) |
 
@@ -59,16 +59,31 @@ which is why SpaceWeatherService exists.
 `iono_cache/space_weather.json`. The current F10.7 is injected into the
 parametric ionosphere tier for any caller that doesn't supply one.
 
-### CDDIS IONEX: `scripts/ionex_integration.py`
-`timestd-ionex-download.timer` (03:00 UTC, 30 min jitter) runs
-`scripts/download_ionex_daily.sh`, which downloads IGS Global Ionosphere Maps
-(Final, then Rapid, walking back up to 7 days) into `/var/lib/timestd/ionex`
-for GPS VTEC, via NASA Earthdata Login. The credential lives in
-`/etc/hf-timestd/earthdata-netrc` (mode 0600, owner `timestd`; the helper is
-`hf_timestd.core.earthdata_auth`). **Optional enrichment**: without that file
-the timer skips cleanly. A station that ran the fetcher under hamsci-physics
-keeps its credential: `hf-timestd data adopt-netrc` copies
+### IONEX global ionosphere maps: `scripts/ionex_integration.py`
+`timestd-ionex-download.timer` runs at 02:10 UTC and every 3 hours after
+(02/3:10, 30 min random delay). It starts `scripts/download_ionex_daily.sh`,
+which writes into `/var/lib/timestd/ionex`. Each run fetches:
+
+- today's CODE forecast `COD0OPSP0D` and tomorrow's `COD0OPSP1D`, always
+  (`--recent`);
+- for each of the last 3 days, the best map on offer: IGS final
+  (`IGS0OPSFIN`), else IGS rapid (`IGS0OPSRAP`), else CODE rapid
+  (`COD0OPSRAP`);
+- yesterday's IGS map, walking back up to 7 days (final, then rapid).
+
+The script looks first at the fleet mirror on wd30 (`IONEX_MIRROR_URL`; the
+default points at the mirror). Stations need no credential for it. If the
+mirror lacks a file, the script falls back to CDDIS with a NASA Earthdata
+login. That credential lives in `/etc/hf-timestd/earthdata-netrc` (mode 0600,
+owner `timestd`; the helper is `hf_timestd.core.earthdata_auth`). Setting
+`IONEX_MIRROR_URL` to an empty string selects CDDIS only; without the
+credential the timer then skips cleanly. A station that ran the fetcher under
+hamsci-physics keeps its credential: `hf-timestd data adopt-netrc` copies
 `/etc/hamsci-physics/earthdata-netrc` once, and the v3.96 move runs it.
+
+hamsci-physics reads this folder as its dTEC anchor and for the
+`L2_iono_tec_check` product. The `--recent` step has a 660 s cap and never
+changes the unit's exit status. The script deletes maps older than 30 days.
 
 ### IRI solar and geomagnetic indices: `scripts/update-iri-indices.sh`
 `timestd-iri-update.timer` (04:30 UTC, 30 min jitter) refreshes `apf107.dat`
