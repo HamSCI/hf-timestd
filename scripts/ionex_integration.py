@@ -90,11 +90,54 @@ def get_ionex_filename(target_date: date, product_type: str = 'FIN') -> str:
         return f"{prefix}{doy}0.{yy}i.Z"
 
 
+GZIP_MAGIC = b'\x1f\x8b'
+
+
+def _is_gzip(path: Path) -> bool:
+    """True when the file starts with the gzip magic bytes, as every IONEX .gz does."""
+    try:
+        with open(path, 'rb') as f:
+            return f.read(2) == GZIP_MAGIC
+    except OSError:
+        return False
+
+
+def _fetch(session, url: str, output_file: Path) -> str:
+    """GET url into output_file.  Returns 'ok', 'auth' (401), 'not_gzip' (a 200
+    reply that is not gzip, e.g. a login page; nothing kept), 'missing' (404 or
+    another status) or 'error' (timeout or connection failure)."""
+    try:
+        with session:
+            response = session.get(url, allow_redirects=True, stream=True, timeout=60)
+            if response.status_code == 401:
+                return 'auth'
+            if response.status_code != 200:
+                logger.debug(f"HTTP {response.status_code} for {url}")
+                return 'missing'
+            tmp = output_file.with_name(output_file.name + '.part')
+            with open(tmp, 'wb') as f:
+                for chunk in response.iter_content(chunk_size=8192):
+                    if chunk:
+                        f.write(chunk)
+    except requests.exceptions.Timeout:
+        logger.warning(f"Download timeout: {url}")
+        return 'error'
+    except requests.exceptions.RequestException as e:
+        logger.debug(f"Download failed for {url}: {e}")
+        return 'error'
+    if not _is_gzip(tmp):
+        tmp.unlink(missing_ok=True)
+        return 'not_gzip'
+    tmp.replace(output_file)
+    return 'ok'
+
+
 def download_ionex(
     date_str: str, 
     output_dir: Path = Path('/tmp/ionex'), 
     max_days_back: int = 14,
-    prefer_rapid: bool = False
+    prefer_rapid: bool = False,
+    mirror_url: Optional[str] = None,
 ) -> Optional[Path]:
     """
     Download IGS Global Ionosphere Map (IONEX) file for a specific date.
@@ -112,6 +155,9 @@ def download_ionex(
         output_dir: Directory to save IONEX files
         max_days_back: Maximum days to search backwards if requested date unavailable (default: 14)
         prefer_rapid: If True, try Rapid before Final (for lower latency)
+        mirror_url: A fleet mirror serving the same filenames flat, tried before
+            CDDIS without credentials.  Default: the IONEX_MIRROR_URL environment
+            variable (set in /etc/hf-timestd/environment); unset means CDDIS only.
     
     Returns:
         Path to downloaded file, or None if failed
@@ -134,87 +180,80 @@ def download_ionex(
         product_types = ['FIN', 'RAP']  # Final first for accuracy
     
     base_url = "https://cddis.nasa.gov/archive/gnss/products/ionex/"
-    
+    if mirror_url is None:
+        mirror_url = os.environ.get('IONEX_MIRROR_URL') or None
+    if mirror_url:
+        mirror_url = mirror_url.rstrip('/') + '/'
+
     # Try requested date first, then search backwards
     for days_offset in range(max_days_back + 1):
         attempt_date = target_date - timedelta(days=days_offset)
         year = attempt_date.year
         doy = attempt_date.strftime("%j")
-        
+
         # Try each product type for this date
         for product_type in product_types:
             filename = get_ionex_filename(attempt_date, product_type)
             file_url = f"{base_url}{year}/{doy}/{filename}"
             output_file = output_dir / filename
-            
-            # Check if already downloaded
-            if output_file.exists():
-                product_name = "Final" if product_type == 'FIN' else "Rapid"
-                if days_offset > 0:
-                    logger.info(f"Using existing {product_name} IONEX from {days_offset} days ago: {output_file}")
-                else:
-                    logger.info(f"IONEX {product_name} file already exists: {output_file}")
-                return output_file
-            
-            # Log what we're trying
             product_name = "Final" if product_type == 'FIN' else "Rapid"
+
+            # Check if already downloaded (and really a map: an earlier run
+            # may have saved an Earthdata login page under this name)
+            if output_file.exists():
+                if _is_gzip(output_file):
+                    if days_offset > 0:
+                        logger.info(f"Using existing {product_name} IONEX from {days_offset} days ago: {output_file}")
+                    else:
+                        logger.info(f"IONEX {product_name} file already exists: {output_file}")
+                    return output_file
+                logger.warning(f"Removing {output_file}: not gzip data (a saved login or error page)")
+                output_file.unlink()
+
             if days_offset == 0 and product_type == product_types[0]:
                 logger.info(f"Downloading IONEX {product_name}: {filename}")
             else:
                 logger.debug(f"Trying {product_name} {days_offset} days back: {filename}")
-            
-            try:
-                if _HAS_CDDIS_AUTH:
+
+            # 1. The fleet mirror, if configured: no credentials, plain GET
+            if mirror_url:
+                status = _fetch(requests.Session(), mirror_url + filename, output_file)
+                if status == 'ok':
+                    logger.info(f"✓ Downloaded {product_name} IONEX from mirror: {output_file}")
+                    return output_file
+                if status == 'not_gzip':
+                    logger.warning(f"Mirror {mirror_url} returned non-gzip data for {filename}; trying CDDIS")
+
+            # 2. CDDIS, through Earthdata Login
+            if not _HAS_CDDIS_AUTH:
+                session = requests.Session()
+            else:
+                try:
                     session = get_cddis_session()
-                else:
-                    session = requests.Session()
-                with session:
-                    response = session.get(file_url, allow_redirects=True, stream=True, timeout=60)
-                    
-                    if response.status_code == 200:
-                        with open(output_file, 'wb') as f:
-                            for chunk in response.iter_content(chunk_size=8192):
-                                if chunk:
-                                    f.write(chunk)
-                        
-                        if output_file.stat().st_size == 0:
-                            logger.warning(f"Downloaded file is empty: {output_file}")
-                            output_file.unlink()
-                            continue
-                        
-                        logger.info(f"✓ Downloaded {product_name} IONEX: {output_file} ({output_file.stat().st_size} bytes)")
-                        if days_offset > 0:
-                            logger.info(f"  (from {days_offset} days before requested date)")
-                        return output_file
-                        
-                    elif response.status_code == 401:
-                        logger.error("Authentication failed (401). Check credentials:")
-                        logger.error("  File: /etc/hf-timestd/earthdata-netrc (or ~/.netrc)")
-                        logger.error("  Required contents:")
-                        logger.error("    machine urs.earthdata.nasa.gov")
-                        logger.error("    login YOUR_USERNAME")
-                        logger.error("    password YOUR_PASSWORD")
-                        logger.error("  See docs/NASA_EARTHDATA_SETUP.md for details.")
+                except (FileNotFoundError, ValueError) as e:
+                    if not mirror_url:
+                        logger.error(f"No usable Earthdata credentials: {e}")
                         return None
-                        
-                    elif response.status_code == 404:
-                        # Try next product type or date
-                        continue
-                        
-                    else:
-                        logger.debug(f"HTTP {response.status_code} for {filename}")
-                        continue
-            
-            except requests.exceptions.Timeout:
-                logger.warning(f"Download timeout: {filename}")
-                continue
-            except requests.exceptions.RequestException as e:
-                logger.debug(f"Download failed for {filename}: {e}")
-                continue
-            except Exception as e:
-                logger.warning(f"Unexpected error downloading {filename}: {e}")
-                continue
-    
+                    logger.debug(f"No Earthdata credentials; mirror only: {e}")
+                    continue
+            status = _fetch(session, file_url, output_file)
+            if status == 'ok':
+                logger.info(f"✓ Downloaded {product_name} IONEX: {output_file} ({output_file.stat().st_size} bytes)")
+                if days_offset > 0:
+                    logger.info(f"  (from {days_offset} days before requested date)")
+                return output_file
+            if status in ('auth', 'not_gzip'):
+                # 401, or HTTP 200 carrying the Earthdata login page: the login
+                # was refused or never sent.  Every later file would fail alike.
+                logger.error(f"Authentication failed for CDDIS ({status}). Check credentials:")
+                logger.error("  File: /etc/hf-timestd/earthdata-netrc (or ~/.netrc)")
+                logger.error("  Required contents:")
+                logger.error("    machine urs.earthdata.nasa.gov")
+                logger.error("    login YOUR_USERNAME")
+                logger.error("    password YOUR_PASSWORD")
+                logger.error("  and the account must have CDDIS authorized; see docs/NASA_EARTHDATA_SETUP.md.")
+                return None
+
     logger.error(f"Could not find any IONEX files (Final or Rapid) within {max_days_back} days of {date_str}")
     return None
 
@@ -255,6 +294,8 @@ if __name__ == '__main__':
                         help='Maximum days to search backwards (default: 7 with Rapid fallback)')
     parser.add_argument('--prefer-rapid', '-r', action='store_true',
                         help='Prefer Rapid products over Final (fresher but slightly less accurate)')
+    parser.add_argument('--mirror-url', default=None,
+                        help='Fleet mirror tried before CDDIS (default: $IONEX_MIRROR_URL)')
     
     args = parser.parse_args()
     
@@ -263,7 +304,8 @@ if __name__ == '__main__':
         args.date, 
         output_dir=args.output_dir, 
         max_days_back=args.max_days_back,
-        prefer_rapid=args.prefer_rapid
+        prefer_rapid=args.prefer_rapid,
+        mirror_url=args.mirror_url,
     )
     
     if ionex_file:
