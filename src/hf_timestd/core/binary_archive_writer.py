@@ -224,8 +224,13 @@ class MinuteBuffer:
     # label (radiod's pair plus the correction in force at the chunk's
     # open) sits from the round time this chunk is named for.  Within a
     # counter epoch the seams follow the counter, so this records the
-    # label's drift; it never moves a seam.
+    # label's drift.  Past SEAM_DRIFT_WARN_NS the writer re-seats: the
+    # label places that seam and a new epoch starts.
     seam_label_offset_ns: Optional[int] = None
+    # True when the counter placed this chunk (inside an epoch, after its
+    # first chunk).  Only such a chunk should start on sample 0; a chunk
+    # the label opened may start mid-slot by design.
+    counter_placed: bool = False
 
     # Positions holding ka9q-python's zero gap fill, as [start, end) runs in
     # chunk sample positions.  Every fill position is also in covered_runs.
@@ -378,8 +383,9 @@ class BinaryArchiveWriter:
     - No complex library dependencies
     """
 
-    # A chunk whose label sits further than this from the counter line
-    # draws one warning per seam epoch (the sidecar records every offset).
+    # A seam whose label would sit further than this from the counter
+    # line starts a new epoch: the label re-places it (Michael,
+    # 2026-12-23).  A free-running sample clock drifts ~86 ms/day per ppm.
     SEAM_DRIFT_WARN_NS = 50_000_000
 
     # Maximum flush retries before abandoning a minute buffer.  At 1 retry
@@ -544,6 +550,9 @@ class BinaryArchiveWriter:
         self.label_discontinuities = 0
         # Re-created channels whose line the recorder broke (break_line).
         self.line_breaks = 0
+        # Seams the label re-placed because the counter line had drifted
+        # past SEAM_DRIFT_WARN_NS from it.
+        self.seam_reseats = 0
         self.unplaced_samples = 0
         self.overlap_samples = 0
         self.dropped_before_start = 0
@@ -555,11 +564,11 @@ class BinaryArchiveWriter:
         self._anchor_restored_pending = False
         # Seams on the counter (2026-12-22 design): (minute_boundary,
         # start_rtp) of the latest chunk opened in this seam epoch.  Later
-        # chunks start whole chunks after it on the RTP counter, whatever
-        # the label says.  None = no epoch: the next chunk gets placed by
-        # the label.  _reset_seam_epoch ends the epoch.
+        # chunks start whole chunks after it on the RTP counter, until the
+        # label drifts past SEAM_DRIFT_WARN_NS from them.  None = no epoch:
+        # the next chunk gets placed by the label.  _reset_seam_epoch ends
+        # the epoch.
         self._seam_anchor: Optional[tuple] = None
-        self._seam_drift_warned = False
         self._pending_snapshots: List[TimingSnapshot] = []  # Snapshots waiting for minute assignment
         
         logger.info(f"BinaryArchiveWriter initialized for {config.channel_name}")
@@ -1250,11 +1259,11 @@ class BinaryArchiveWriter:
     def _reset_seam_epoch(self) -> None:
         """End the seam epoch: the next chunk gets placed by the label.
 
-        Called only where the counter line may have moved under the
-        writer: a pair step past the threshold, an anchor restore and a
-        broken line (``break_line``)."""
+        Called where the counter line may have moved under the writer: a
+        pair step past the threshold, an anchor restore and a broken line
+        (``break_line``); and by ``_start_new_minute`` when a seam's drift
+        passes ``SEAM_DRIFT_WARN_NS``."""
         self._seam_anchor = None
-        self._seam_drift_warned = False
 
     def _counter_chunk_for(self, rtp: int) -> Optional[tuple]:
         """``(minute_boundary, start_rtp)`` of the chunk holding ``rtp`` on
@@ -1294,12 +1303,16 @@ class BinaryArchiveWriter:
         return (self._rtp_timesnap + rtp_delta) & 0xFFFFFFFF
 
     def _place_by_label(self, rtp_derived_time: float,
-                        offset_s: float) -> tuple:
+                        offset_s: float,
+                        chunk_boundary: Optional[int] = None) -> tuple:
         """``(chunk_boundary, chunk_boundary_rtp)`` by the label: the round
         time at or below ``rtp_derived_time``, converted to the counter
         through radiod's mapping and ``offset_s``.  Places the first chunk
-        of a seam epoch, and any chunk outside one."""
-        chunk_boundary = (int(rtp_derived_time) // self.file_duration_sec) * self.file_duration_sec
+        of a seam epoch, and any chunk outside one.  A re-seat passes the
+        slot the counter chose as ``chunk_boundary``: a label behind the
+        counter still reads the slot before."""
+        if chunk_boundary is None:
+            chunk_boundary = (int(rtp_derived_time) // self.file_duration_sec) * self.file_duration_sec
 
         # Calculate RTP timestamp at the exact chunk boundary using the mapping:
         #   UTC = GPS_TIME + (rtp - RTP_TIMESNAP) / sample_rate + offset
@@ -1364,6 +1377,25 @@ class BinaryArchiveWriter:
         label = self._label_anchor()
         offset_s = self._label_correction_s(verdict)
         on_counter = self._counter_chunk_for(rtp_timestamp)
+        reseat_boundary = None
+        if on_counter is not None:
+            drift_ns = self._seam_label_offset_ns(
+                on_counter[0], on_counter[1], offset_s)
+            if abs(drift_ns) > self.SEAM_DRIFT_WARN_NS:
+                # Re-seat (Michael, 2026-12-23): a new epoch, this seam
+                # placed by the label within the slot the counter chose.
+                # The cut costs one lead hole (label ahead) or one drop
+                # (label behind), each counted in the sidecar.
+                self._reset_seam_epoch()
+                self.seam_reseats = getattr(self, 'seam_reseats', 0) + 1
+                reseat_boundary = on_counter[0]
+                on_counter = None
+                logger.warning(
+                    f"{self.config.channel_name}: seam label drift "
+                    f"{drift_ns / 1e6:+.1f} ms past "
+                    f"{self.SEAM_DRIFT_WARN_NS // 1_000_000} ms; seam "
+                    f"{reseat_boundary} re-placed by the label "
+                    f"(a new counter epoch)")
         if on_counter is not None:
             chunk_boundary, chunk_boundary_rtp = on_counter
             # The shadow record only.  place_boundary sees the label's own
@@ -1389,21 +1421,13 @@ class BinaryArchiveWriter:
                 self._last_boundary_placement = None
         else:
             chunk_boundary, chunk_boundary_rtp = self._place_by_label(
-                rtp_derived_time, offset_s)
+                rtp_derived_time, offset_s, chunk_boundary=reseat_boundary)
         # A label behind the epoch's latest chunk opens a chunk by the
         # label, but leaves the epoch's line where it was.
         if on_counter is not None or getattr(self, '_seam_anchor', None) is None:
             self._seam_anchor = (chunk_boundary, chunk_boundary_rtp)
         seam_label_offset_ns = self._seam_label_offset_ns(
             chunk_boundary, chunk_boundary_rtp, offset_s)
-        if (abs(seam_label_offset_ns) > self.SEAM_DRIFT_WARN_NS
-                and not getattr(self, '_seam_drift_warned', False)):
-            self._seam_drift_warned = True
-            logger.warning(
-                f"{self.config.channel_name}: seam label drift "
-                f"{seam_label_offset_ns / 1e6:+.1f} ms past "
-                f"{self.SEAM_DRIFT_WARN_NS // 1_000_000} ms; chunks stay on "
-                f"the counter, the sidecar records it")
 
         # Allocate the chunk buffer as a memmap backed by a scratch
         # file in the chunk's destination directory.  Mode ``'w+'``
@@ -1475,6 +1499,7 @@ class BinaryArchiveWriter:
             label_pair=self._label_pair(label),
             anchor_restored=bool(getattr(self, '_anchor_restored_pending', False)),
             seam_label_offset_ns=seam_label_offset_ns,
+            counter_placed=on_counter is not None,
         )
         self._anchor_restored_pending = False
 
@@ -1755,7 +1780,12 @@ class BinaryArchiveWriter:
             # a whole-chunk copy, never the whole compressed output in
             # memory (see _write_zstd_streaming).
             actual_samples = min(buffer.write_pos, self.samples_per_chunk)
-            if buffer.covered_runs and buffer.covered_runs[0][0] > 0:
+            # Only a chunk the counter placed should start on sample 0.  A
+            # chunk the label opened (writer start, a pair step, a restore,
+            # a broken line, a re-seat) may start mid-slot by design; the
+            # sidecar's hole fields count every hole either way.
+            if (buffer.counter_placed and buffer.covered_runs
+                    and buffer.covered_runs[0][0] > 0):
                 self._label_fault_log(
                     f"{self.config.channel_name}: "
                     f"{buffer.covered_runs[0][0]} samples unwritten at the "
@@ -2665,6 +2695,7 @@ class BinaryArchiveWriter:
             'anchor_fault_events': self.anchor_fault_events,
             'label_discontinuities': self.label_discontinuities,
             'line_breaks': self.line_breaks,
+            'seam_reseats': self.seam_reseats,
             'unplaced_samples': self.unplaced_samples,
             'overlap_samples': self.overlap_samples,
             'fill_samples': self.fill_samples,
