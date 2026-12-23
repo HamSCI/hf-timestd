@@ -1,7 +1,7 @@
 # Archive seams on the counter, not on the estimate
 
 **Date:** 2026-12-22
-**Status:** APPROVED by Michael 2026-12-23 ("Approve with my leanings"), for v3.101.  Nothing built.
+**Status:** APPROVED by Michael 2026-12-23 ("Approve with my leanings"), for v3.101.  BUILT (branch archive-seams), awaiting bench.
 **Decisions:** (1) drift and record, WARNING past a 50 ms bound, no re-seat; (2) the first seam of an epoch by the corrected time; (3) files keep their round-time names, and the sidecar schema doc says the name labels the slot.
 **Ledger:** `archive-seam-label-move`
 **Companion:** `docs/design/ARCHIVE_BOUNDARY_ON_THE_EDGE.md` (2026-09-22), which

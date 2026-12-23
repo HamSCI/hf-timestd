@@ -163,6 +163,39 @@ Raw IQ data is stored as compressed binary files with JSON metadata sidecars.
   - JSON sidecar: RTP timestamps, gap info, system time, quality metrics, `file_duration_sec`.
 - **Metadata:** Start RTP timestamp, start system time, sample rate (24 kHz), center frequency, gap count, `file_duration_sec`.
 
+**Where a chunk starts.**  Within one counter epoch, each chunk starts exactly
+`samples_per_chunk` RTP counts after the last.  The writer drops and pads no
+sample at a seam, even when the timing label moves.  The label places only the
+first seam of an epoch.  A new epoch starts when the writer starts, when the
+radiod timing pair steps past `_anchor_step_threshold_sec` (a radiod restart or
+a counter-wrap re-adoption), when `restore_timing_mapping` runs, and when
+`break_line` re-creates a channel.  A small nudge of the pair, or a T6/T3
+anchor appearing or going, starts no new epoch.
+
+**The file name labels the slot.**  A name such as `20261223T120000Z` names the
+ten-minute slot.  It does not give the exact time of the chunk's first sample.
+For that time, call `resolve_buffer_timing` (`core/buffer_timing.py`).
+
+**New sidecar fields.**
+- `seam_label_offset_ns`: the label's UTC for the chunk's sample 0, minus the
+  chunk's round `minute_boundary`, in integer nanoseconds (accurate to under
+  1 microsecond).  It is positive when the label puts sample 0 after the round
+  time.  Example: on AC0G-ND the Offset Judge correction moves the label by a
+  few milliseconds between seams, so values near +2,000,000 or -2,000,000
+  around the epoch's start are typical.
+- `boundary_source` reads `"counter"` and `boundary_plane` reads
+  `"rtp_counter"` for every chunk inside an epoch.  The anchor and pulse shadow
+  fields keep their meaning: they hold the label's own boundary, computed but
+  not applied.
+
+**Warnings.**
+- `<channel>: seam label drift <x> ms past 50 ms; chunks stay on the counter, the sidecar records it`
+  fires once per epoch when the label drifts more than `SEAM_DRIFT_WARN_NS`
+  (50 ms) from the round time.  The writer does not re-seat the chunks.
+- `<channel>: <n> samples unwritten at the start of chunk <boundary>` marks a
+  hole at the head of a chunk.  Expect it once at each writer start: the first
+  chunk opens on a round slot before the first sample arrives.
+
 > **Note:** Digital RF (MIT Haystack) is used only for GRAPE DRF packaging/upload, not for raw recording.
 
 ### 2. Analytics Output: HDF5 L1/L2

@@ -4,6 +4,18 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Changed — archive seams follow the RTP counter (v3.101)
+
+Each 10-minute chunk of the raw IQ archive now starts exactly
+`samples_per_chunk` RTP counts after the last within one counter epoch.  Before,
+a move of the timing label (the radiod pair plus the Offset Judge correction)
+could drop or pad samples at a seam.  The label now places only the first seam
+of an epoch.  The sidecar gains `seam_label_offset_ns` (label UTC of sample 0
+minus the round chunk time), and reads `boundary_source: "counter"` and
+`boundary_plane: "rtp_counter"` inside an epoch.  The writer warns once per
+epoch when the label drifts past 50 ms, and warns about a lead hole in a chunk.
+File names keep the round time and label the slot.
+
 ### Added — a counter for single ADC samples lost before USB
 
 A sample lost between the ADC and the FX3, or a slip of the sampling clock,
