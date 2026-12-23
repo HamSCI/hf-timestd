@@ -264,6 +264,76 @@ def download_ionex(
     return None
 
 
+def _recent_name(prefix: str, day: date, resolution: str) -> str:
+    return f"{prefix}_{day.year}{day.strftime('%j')}0000_01D_{resolution}_GIM.INX.gz"
+
+
+def _fetch_named(filename: str, day: date, output_dir: Path, mirror_url: Optional[str]) -> bool:
+    """Fetch one map into output_dir: the mirror first, then CDDIS when
+    credentials exist.  True when a gzip file was written.  Never raises."""
+    output_file = output_dir / filename
+    if mirror_url:
+        status = _fetch(requests.Session(), mirror_url + filename, output_file)
+        if status == 'ok':
+            return True
+        if status == 'not_gzip':
+            logger.warning(f"Mirror {mirror_url} returned non-gzip data for {filename}")
+    if not _HAS_CDDIS_AUTH:
+        session = requests.Session()
+    else:
+        try:
+            session = get_cddis_session()
+        except (FileNotFoundError, ValueError) as e:
+            logger.debug(f"No Earthdata credentials; mirror only: {e}")
+            return False
+    url = f"https://cddis.nasa.gov/archive/gnss/products/ionex/{day.year}/{day.strftime('%j')}/{filename}"
+    return _fetch(session, url, output_file) == 'ok'
+
+
+def download_recent(
+    output_dir: Path,
+    today: date,
+    mirror_url: Optional[str] = None,
+    back_days: int = 3,
+) -> int:
+    """Keep the newest maps in output_dir.  Returns the number of files written.
+
+    - today's CODE forecast (P0D) and tomorrow's (P1D), refetched every run;
+    - for each of the last back_days days (today-1 ... today-back_days), the
+      best of IGS FIN > IGS RAP > COD RAP, skipping a day that already holds
+      a gzip file of equal or higher rank.  A lower-rank file is kept.
+
+    Network errors are logged, never raised.
+    """
+    if mirror_url is None:
+        mirror_url = os.environ.get('IONEX_MIRROR_URL', DEFAULT_MIRROR_URL) or None
+    if mirror_url:
+        mirror_url = mirror_url.rstrip('/') + '/'
+    output_dir.mkdir(parents=True, exist_ok=True)
+    written = 0
+
+    for offset, prefix in ((0, 'COD0OPSP0D'), (1, 'COD0OPSP1D')):
+        day = today + timedelta(days=offset)
+        name = _recent_name(prefix, day, '01H')
+        if _fetch_named(name, day, output_dir, mirror_url):
+            written += 1
+            logger.info(f"Refreshed {name}")
+
+    for back in range(1, back_days + 1):
+        day = today - timedelta(days=back)
+        ranked = [_recent_name('IGS0OPSFIN', day, '02H'),
+                  _recent_name('IGS0OPSRAP', day, '02H'),
+                  _recent_name('COD0OPSRAP', day, '01H')]
+        held = [i for i, n in enumerate(ranked) if _is_gzip(output_dir / n)]
+        best = min(held) if held else len(ranked)
+        for name in ranked[:best]:   # only ranks above what the day holds
+            if _fetch_named(name, day, output_dir, mirror_url):
+                written += 1
+                logger.info(f"Fetched {name}")
+                break
+    return written
+
+
 def interpolate_ionex_vtec(
     ionex_file: Path,
     lat: float,
@@ -293,7 +363,9 @@ if __name__ == '__main__':
     import argparse
     
     parser = argparse.ArgumentParser(description='Download IONEX files from NASA CDDIS')
-    parser.add_argument('date', help='Date to download (YYYY-MM-DD)')
+    parser.add_argument('date', nargs='?', help='Date to download (YYYY-MM-DD)')
+    parser.add_argument('--recent', action='store_true',
+                        help="Fetch today's and tomorrow's CODE forecast and the best map of the last 3 days; always exits 0")
     parser.add_argument('--output-dir', '-o', type=Path, default=Path('/var/lib/timestd/ionex'),
                         help='Output directory for IONEX files')
     parser.add_argument('--max-days-back', '-d', type=int, default=7,
@@ -304,6 +376,16 @@ if __name__ == '__main__':
                         help='Fleet mirror tried before CDDIS (default: $IONEX_MIRROR_URL, else the wd30 mirror; empty disables)')
     
     args = parser.parse_args()
+
+    if args.recent:
+        try:
+            n = download_recent(args.output_dir, datetime.utcnow().date(), mirror_url=args.mirror_url)
+            print(f"IONEX recent: {n} file(s) written")
+        except Exception as e:  # never fail the unit
+            print(f"IONEX recent failed: {e}")
+        sys.exit(0)
+    if not args.date:
+        parser.error('date is required unless --recent is given')
     
     # Download IONEX (now tries both Final and Rapid)
     ionex_file = download_ionex(

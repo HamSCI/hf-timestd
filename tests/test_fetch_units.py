@@ -23,7 +23,7 @@ def test_iri_unit_runs_as_root_and_writes_only_the_two_iri_data_directories():
         "ReadWritePaths=-/opt/git/sigmond/hf-timestd/venv/lib/python3.11/site-packages/iri2020/data"]
 
 def test_timers_keep_their_schedules():
-    assert "OnCalendar=*-*-* 03:00:00" in _unit("timestd-ionex-download.timer")
+    assert "OnCalendar=*-*-* 02/3:10:00 UTC" in _unit("timestd-ionex-download.timer")
     assert "OnCalendar=*-*-* 04:30:00" in _unit("timestd-iri-update.timer")
 
 def test_deploy_lists_the_timers_and_their_moves():

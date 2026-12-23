@@ -149,3 +149,75 @@ def test_empty_environment_disables_mirror(fake, tmp_path):
     routes[CDDIS] = _Resp(200, GZ)
     assert ionex.download_ionex(DAY, tmp_path, max_days_back=0) is not None
     assert all(u.startswith(CDDIS) for u in log)
+
+
+TODAY = date(2026, 12, 23)   # DOY 357: P0D 357, P1D 358, past days 354-356
+P0D = 'COD0OPSP0D_20263570000_01D_01H_GIM.INX.gz'
+P1D = 'COD0OPSP1D_20263580000_01D_01H_GIM.INX.gz'
+
+
+def test_recent_fetches_forecasts_and_three_days(fake, tmp_path, monkeypatch):
+    routes, log = fake
+    monkeypatch.setenv("IONEX_MIRROR_URL", MIRROR)
+    routes[MIRROR] = _Resp(200, GZ)
+    n = ionex.download_recent(tmp_path, TODAY)
+    names = sorted(p.name for p in tmp_path.iterdir())
+    assert P0D in names and P1D in names
+    assert sum(x.startswith("IGS0OPSFIN") for x in names) == 3 and n == 5
+    assert len(names) == 5
+
+
+def test_recent_refreshes_forecasts_not_past_days(fake, tmp_path, monkeypatch):
+    routes, log = fake
+    monkeypatch.setenv("IONEX_MIRROR_URL", MIRROR)
+    routes[MIRROR] = _Resp(200, GZ)
+    ionex.download_recent(tmp_path, TODAY)
+    log.clear()
+    n = ionex.download_recent(tmp_path, TODAY)
+    assert n == 2
+    assert sorted(log) == sorted([MIRROR + P0D, MIRROR + P1D])
+
+
+def test_recent_falls_to_cod_rapid(fake, tmp_path, monkeypatch):
+    routes, log = fake
+    monkeypatch.setenv("IONEX_MIRROR_URL", MIRROR)
+    routes[MIRROR + "COD0OPSRAP"] = _Resp(200, GZ)   # every other name answers 404
+    n = ionex.download_recent(tmp_path, TODAY)
+    names = sorted(p.name for p in tmp_path.iterdir())
+    assert n == 3 and len(names) == 3
+    assert all(x.startswith("COD0OPSRAP") for x in names)
+
+
+def test_recent_mirror_down_returns_zero(fake, tmp_path, monkeypatch):
+    monkeypatch.setenv("IONEX_MIRROR_URL", MIRROR)
+
+    class _Down:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def get(self, url, **kw):
+            raise ionex.requests.exceptions.ConnectionError("down")
+
+    monkeypatch.setattr(ionex, 'get_cddis_session', lambda: _Down(), raising=False)
+    monkeypatch.setattr(ionex.requests, 'Session', lambda: _Down())
+    assert ionex.download_recent(tmp_path, TODAY) == 0
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_recent_skips_day_with_equal_or_better_rank(fake, tmp_path, monkeypatch):
+    routes, log = fake
+    monkeypatch.setenv("IONEX_MIRROR_URL", MIRROR)
+    routes[MIRROR] = _Resp(200, GZ)
+    (tmp_path / "COD0OPSRAP_20263560000_01D_01H_GIM.INX.gz").write_bytes(GZ)
+    (tmp_path / "IGS0OPSRAP_20263550000_01D_02H_GIM.INX.gz").write_bytes(GZ)
+    (tmp_path / "IGS0OPSFIN_20263540000_01D_02H_GIM.INX.gz").write_bytes(GZ)
+    ionex.download_recent(tmp_path, TODAY)
+    asked = [u.rsplit('/', 1)[1] for u in log]
+    assert not any('3540000' in a for a in asked)            # FIN held: no request
+    assert not any('3550000' in a and 'FIN' not in a and 'COD' in a for a in asked)
+    assert any('IGS0OPSFIN_20263550000' in a for a in asked)  # RAP held: FIN may upgrade
+    assert any('IGS0OPSFIN_20263560000' in a for a in asked)  # COD RAP held: upgrade tried
+    assert (tmp_path / "COD0OPSRAP_20263560000_01D_01H_GIM.INX.gz").exists()

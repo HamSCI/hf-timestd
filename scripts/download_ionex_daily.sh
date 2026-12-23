@@ -43,6 +43,9 @@ fi
 YESTERDAY=$(date -d "yesterday" +%Y-%m-%d)
 "$VENV_PYTHON" "$IONEX_SCRIPT" "$YESTERDAY" --output-dir "$IONEX_DIR" --max-days-back 7 && DOWNLOAD_STATUS=0 || DOWNLOAD_STATUS=$?
 
+# Forecasts and the newest maps of the last 3 days.  Never changes the exit status.
+"$VENV_PYTHON" "$IONEX_SCRIPT" --recent --output-dir "$IONEX_DIR" || echo "IONEX recent fetch failed (ignored)"
+
 if [ $DOWNLOAD_STATUS -eq 0 ]; then
     echo "IONEX download successful"
     
