@@ -164,13 +164,28 @@ Raw IQ data is stored as compressed binary files with JSON metadata sidecars.
 - **Metadata:** Start RTP timestamp, start system time, sample rate (24 kHz), center frequency, gap count, `file_duration_sec`.
 
 **Where a chunk starts.**  Within one counter epoch, each chunk starts exactly
-`samples_per_chunk` RTP counts after the last.  The writer drops and pads no
-sample at a seam, even when the timing label moves.  The label places only the
-first seam of an epoch.  A new epoch starts when the writer starts, when the
-radiod timing pair steps past `_anchor_step_threshold_sec` (a radiod restart or
-a counter-wrap re-adoption), when `restore_timing_mapping` runs, and when
-`break_line` re-creates a channel.  A small nudge of the pair, or a T6/T3
+`samples_per_chunk` RTP counts after the last.  Within an epoch the writer
+drops and pads no sample at a seam, even when the timing label moves.  The
+label places only the first seam of an epoch.  A new epoch starts when the
+writer starts, when the radiod timing pair steps past
+`_anchor_step_threshold_sec` (a radiod restart or a counter-wrap re-adoption),
+when `restore_timing_mapping` runs, when `break_line` re-creates a channel, and
+when the label drifts more than 50 ms from the counter line (see below).  A small nudge of the pair, or a T6/T3
 anchor appearing or going, starts no new epoch.
+
+**Re-seat past 50 ms.**  The label may drift from the counter line within an
+epoch.  A station whose sample clock runs free drifts steadily, about 86 ms a
+day for each ppm of frequency error, with no bound.  So before a chunk opens on
+the counter, the writer computes how far the label would sit from the round
+time.  When that distance passes `SEAM_DRIFT_WARN_NS` (50 ms) either way, the
+writer starts a new epoch: the label places this seam, in the slot the counter
+chose.  The cut costs a few samples, and the sidecar counts them.  A label
+ahead of the counter leaves a lead hole at the head of the new chunk
+(`hole_samples`); those samples already sit at the tail of the chunk before.  A
+label behind the counter drops the samples it puts before the new chunk's start
+(`dropped_before_start`).  The writer never overwrites a sample and never drops
+one without counting it.  The writer's `seam_reseats` counter (in `get_stats`)
+counts the re-seats.
 
 **The file name labels the slot.**  The writer names a chunk by the integer Unix
 time of its round slot, for example `1766491200.bin.zst` with the sidecar
@@ -183,21 +198,25 @@ For that time, call `resolve_buffer_timing` (`core/buffer_timing.py`).
 - `seam_label_offset_ns`: the label's UTC for the chunk's sample 0, minus the
   chunk's round `minute_boundary`, in integer nanoseconds (accurate to under
   1 microsecond).  It is positive when the label puts sample 0 after the round
-  time.  Example: on AC0G-ND the Offset Judge correction moves the label by a
-  few milliseconds between seams, so values near +2,000,000 or -2,000,000
-  around the epoch's start are typical.
+  time.  The first chunk of an epoch reads about 0; later ones wander a few ms
+  around it (AC0G-ND, 12-22: about ±2-4 ms).  A station whose sample clock
+  runs free drifts steadily; past 50 ms the writer re-seats.
 - `boundary_source` reads `"counter"` and `boundary_plane` reads
-  `"rtp_counter"` for every chunk inside an epoch.  The anchor and pulse shadow
-  fields keep their meaning: they hold the label's own boundary, computed but
-  not applied.
+  `"rtp_counter"` for every chunk the counter placed inside an epoch.  These
+  fields appear only when the sidecar's timing block carries boundary fields,
+  that is, when the recorder wires a time-map provider into the writer
+  (`set_time_map_provider`).  The anchor and pulse shadow fields keep their
+  meaning: they hold the label's own boundary, computed but not applied.
 
 **Warnings.**
-- `<channel>: seam label drift <x> ms past 50 ms; chunks stay on the counter, the sidecar records it`
-  fires once per epoch when the label drifts more than `SEAM_DRIFT_WARN_NS`
-  (50 ms) from the round time.  The writer does not re-seat the chunks.
-- `<channel>: <n> samples unwritten at the start of chunk <boundary>` marks a
-  hole at the head of a chunk.  Expect it once at each writer start: the first
-  chunk opens on a round slot before the first sample arrives.
+- `<channel>: seam label drift <x> ms past 50 ms; seam <boundary> re-placed by the label (a new counter epoch)`
+  fires at each re-seat, once per seam the label re-places.
+- `<channel>: <n> samples unwritten at the start of chunk <boundary>` fires
+  when a chunk the counter placed starts late: its first write lands `<n>`
+  samples after its start.  That should not happen inside an epoch.  A chunk
+  the label opens (at writer start, a pair step, a restore, a broken line or a
+  re-seat) may start mid-slot by design and draws no warning.  The sidecar
+  counts every hole either way (`hole_samples`, `hole_count`, `covered_runs`).
 
 > **Note:** Digital RF (MIT Haystack) is used only for GRAPE DRF packaging/upload, not for raw recording.
 

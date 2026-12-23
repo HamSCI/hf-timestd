@@ -13,6 +13,7 @@
 ## Global Constraints
 
 - Drift and record: no re-seat inside an epoch; WARNING once the absolute `seam_label_offset_ns` passes `SEAM_DRIFT_WARN_NS = 50_000_000` (50 ms).
+- Amended by Michael 2026-12-23 03:19Z: re-seat past 50 ms (counted drop or hole), after the final review showed a free-running sample clock drifts ~86 ms/day per ppm.  The line above records the original decision; the writer now re-seats.
 - The first seam of an epoch: the round UTC time through the correction in force then (today's arithmetic, `place_boundary` included).
 - File names keep the round time; the sidecar doc says the name labels the slot.
 - A new epoch starts only where the writer flushes and re-adopts a pair today: a pair step past `_anchor_step_threshold_sec` (radiod restart, wrap re-adoption), `restore_timing_mapping`, writer start.  A sub-threshold pair nudge and a label-plane anchor coming or going start NO new epoch.

@@ -12,9 +12,15 @@ a move of the timing label (the radiod pair plus the Offset Judge correction)
 could drop or pad samples at a seam.  The label now places only the first seam
 of an epoch.  The sidecar gains `seam_label_offset_ns` (label UTC of sample 0
 minus the round chunk time), and reads `boundary_source: "counter"` and
-`boundary_plane: "rtp_counter"` inside an epoch.  The writer warns once per
-epoch when the label drifts past 50 ms, and warns about a lead hole in a chunk.
-File names keep the round time and label the slot.
+`boundary_plane: "rtp_counter"` for a chunk the counter placed, when the
+recorder wires a time-map provider into the writer.  When a seam's label would
+sit more than 50 ms from the counter line, the writer starts a new epoch and
+lets the label place that seam (Michael, 2026-12-23).  A free-running sample clock drifts about
+86 ms a day per ppm, so the counter alone would wander without bound.  Each
+re-seat costs one lead hole or one drop, which the sidecar counts
+(`hole_samples` or `dropped_before_start`); it logs one WARNING and adds one to
+the writer's `seam_reseats` counter.  The writer also warns when a chunk the
+counter placed starts late.  File names keep the round time and label the slot.
 
 ### Added — a counter for single ADC samples lost before USB
 

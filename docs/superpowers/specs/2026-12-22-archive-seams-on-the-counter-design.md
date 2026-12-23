@@ -2,7 +2,7 @@
 
 **Date:** 2026-12-22
 **Status:** APPROVED by Michael 2026-12-23 ("Approve with my leanings"), for v3.101.  BUILT (branch archive-seams), awaiting bench.
-**Decisions:** (1) drift and record, WARNING past a 50 ms bound, no re-seat; (2) the first seam of an epoch by the corrected time; (3) files keep their round-time names, and the sidecar schema doc says the name labels the slot.
+**Decisions:** (1) drift and record, WARNING past a 50 ms bound, no re-seat; (1) amended by Michael 2026-12-23 03:19Z: re-seat past 50 ms (counted drop or hole), after the final review showed a free-running sample clock drifts ~86 ms/day per ppm; (2) the first seam of an epoch by the corrected time; (3) files keep their round-time names, and the sidecar schema doc says the name labels the slot.
 **Ledger:** `archive-seam-label-move`
 **Companion:** `docs/design/ARCHIVE_BOUNDARY_ON_THE_EDGE.md` (2026-09-22), which
 asks where an epoch's first cut should fall.  This design asks where every
@@ -126,7 +126,7 @@ timing faults: expose them, never correct them.
    it drift and record it, since the label stays exact; (b) re-seat at a seam
    once `|seam_label_offset_ns|` passes a bound (say 50 ms), which costs one
    recorded drop or hole at that seam.  I lean to (a), with a WARNING past
-   the bound.
+   the bound.  **Decided:** (a), then (1) amended by Michael 2026-12-23 03:19Z: re-seat past 50 ms (counted drop or hole), after the final review showed a free-running sample clock drifts ~86 ms/day per ppm.  So the writer now takes (b).
 2. **First seam by the raw pair or by the corrected time?**  Using the raw
    pair takes the estimate out of placement entirely: every chunk then starts
    off the round time by the whole Judge offset (about 15 ms on ND), constant
