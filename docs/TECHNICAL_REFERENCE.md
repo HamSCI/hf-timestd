@@ -174,8 +174,9 @@ anchor appearing or going, starts no new epoch.
 
 **The file name labels the slot.**  The writer names a chunk by the integer Unix
 time of its round slot, for example `1766491200.bin.zst` with the sidecar
-`1766491200.json`.  A later segment in the same slot adds `.segN`, as in
-`1766491200.seg1.bin.zst`.  The name labels the ten-minute slot.  It does not give the exact time of the chunk's first sample.
+`1766491200.json`.  The second and later segments in the same slot carry
+`.seg2`, `.seg3`, and so on, as in `1766491200.seg2.bin.zst` with the sidecar
+`1766491200.seg2.json`.  The name labels the ten-minute slot.  It does not give the exact time of the chunk's first sample.
 For that time, call `resolve_buffer_timing` (`core/buffer_timing.py`).
 
 **New sidecar fields.**
