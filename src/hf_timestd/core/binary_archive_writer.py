@@ -220,6 +220,12 @@ class MinuteBuffer:
     # "first_sample" (the resequencer's delivered_rtp_start), "last_packet"
     # (the pre-3.21 ka9q-python fallback), or "mixed".
     batch_label: Optional[str] = None
+    # Label time of sample 0 minus minute_boundary, in ns: how far the
+    # label (radiod's pair plus the correction in force at the chunk's
+    # open) sits from the round time this chunk is named for.  Within a
+    # counter epoch the seams follow the counter, so this records the
+    # label's drift; it never moves a seam.
+    seam_label_offset_ns: Optional[int] = None
 
     # Positions holding ka9q-python's zero gap fill, as [start, end) runs in
     # chunk sample positions.  Every fill position is also in covered_runs.
@@ -543,6 +549,12 @@ class BinaryArchiveWriter:
         self._last_rtp_timesnap: Optional[int] = None
         # Set by restore_timing_mapping; the next chunk started carries it.
         self._anchor_restored_pending = False
+        # Seams on the counter (2026-12-22 design): (minute_boundary,
+        # start_rtp) of the latest chunk opened in this seam epoch.  Later
+        # chunks start whole chunks after it on the RTP counter, whatever
+        # the label says.  None = no epoch: the next chunk gets placed by
+        # the label.  _reset_seam_epoch ends the epoch.
+        self._seam_anchor: Optional[tuple] = None
         self._pending_snapshots: List[TimingSnapshot] = []  # Snapshots waiting for minute assignment
         
         logger.info(f"BinaryArchiveWriter initialized for {config.channel_name}")
@@ -1028,6 +1040,7 @@ class BinaryArchiveWriter:
                     self.current_buffer = None
             self._last_rtp_timesnap = None
             self._anchor_restored_pending = True
+            self._reset_seam_epoch()
             return self._adopt_pair_locked(
                 gps_time_ns, rtp_timesnap,
                 pair_age_s=self._restored_pair_age_s(rtp_timesnap),
@@ -1055,6 +1068,7 @@ class BinaryArchiveWriter:
                     self.current_buffer = None
             self._last_rtp_timesnap = None
             self._expected_label = None
+            self._reset_seam_epoch()
             self.line_breaks += 1
         logger.info(f"{self.config.channel_name}: line broken ({reason}); "
                     f"the next samples open a new segment under the next pair")
@@ -1146,7 +1160,9 @@ class BinaryArchiveWriter:
                         )
                     except Exception:  # noqa: BLE001 — never disturb recording
                         pass
-                # In both cases: flush and adopt new mapping
+                # In both cases: flush and adopt new mapping.  The counter
+                # line may have moved, so the next chunk gets placed by
+                # the label under the new pair.
                 if self.current_buffer is not None:
                     if self._try_flush(self.current_buffer):
                         self.current_buffer = None
@@ -1154,6 +1170,7 @@ class BinaryArchiveWriter:
                     # new mapping is adopted below regardless so the
                     # retained buffer will flush with stale timing —
                     # but partial data is better than none.
+                self._reset_seam_epoch()
         
         # Store GPS_TIME/RTP_TIMESNAP mapping directly — no correction needed.
         self._gps_time_unix = gps_unix_sec
@@ -1225,25 +1242,51 @@ class BinaryArchiveWriter:
         day_dir.mkdir(parents=True, exist_ok=True)
         return day_dir
 
-    def _start_new_minute(self, rtp_derived_time: float, rtp_timestamp: int,
-                          verdict: Optional[Any] = None) -> MinuteBuffer:
-        """Start a new chunk buffer.
+    def _reset_seam_epoch(self) -> None:
+        """End the seam epoch: the next chunk gets placed by the label.
 
-        Args:
-            rtp_derived_time: Unix time derived from RTP timestamp
-                (GPSDO-disciplined; judge-corrected when a verdict was applied)
-            rtp_timestamp: RTP timestamp of the packet that triggered this new chunk
-            verdict: Offset Judge verdict applied to rtp_derived_time (or
-                None for the raw radiod mapping)
+        Called only where the counter line may have moved under the
+        writer: a pair step past the threshold, an anchor restore and a
+        broken line (``break_line``)."""
+        self._seam_anchor = None
 
-        The RTP stream tells us the exact time. When a packet's RTP-derived UTC
-        crosses a chunk boundary, we start a new buffer.
+    def _counter_chunk_for(self, rtp: int) -> Optional[tuple]:
+        """``(minute_boundary, start_rtp)`` of the chunk holding ``rtp`` on
+        the epoch's counter line, or None.
 
-        CRITICAL: We calculate the RTP timestamp that corresponds to the exact
-        chunk boundary using the GPS_TIME/RTP_TIMESNAP mapping. This ensures
-        sample position 0 = chunk boundary, regardless of when the first packet
-        actually arrives.
-        """
+        None without an epoch, and for a counter behind the epoch's latest
+        chunk: the writer never reopens an earlier chunk by the counter, so
+        such a label keeps the label path (drop and count, or a reopened
+        boundary under a new stem)."""
+        anchor = getattr(self, '_seam_anchor', None)
+        if anchor is None:
+            return None
+        anchor_boundary, anchor_rtp = anchor
+        delta = int((int(rtp) - anchor_rtp) & 0xFFFFFFFF)
+        if delta > 0x7FFFFFFF:
+            delta -= 0x100000000
+        k = delta // self.samples_per_chunk
+        if k < 0:
+            return None
+        return (anchor_boundary + k * self.file_duration_sec,
+                (anchor_rtp + k * self.samples_per_chunk) & 0xFFFFFFFF)
+
+    def _seam_label_offset_ns(self, minute_boundary: int, start_rtp: int,
+                              offset_s: float) -> int:
+        """Label time of ``start_rtp`` minus ``minute_boundary``, in ns:
+        radiod's mapping plus ``offset_s``, the correction in force."""
+        delta = int((int(start_rtp) - self._rtp_timesnap) & 0xFFFFFFFF)
+        if delta > 0x7FFFFFFF:
+            delta -= 0x100000000
+        return int(round(((self._gps_time_unix - minute_boundary)
+                          + delta / self.config.sample_rate + offset_s) * 1e9))
+
+    def _place_by_label(self, rtp_derived_time: float,
+                        offset_s: float) -> tuple:
+        """``(chunk_boundary, chunk_boundary_rtp)`` by the label: the round
+        time at or below ``rtp_derived_time``, converted to the counter
+        through radiod's mapping and ``offset_s``.  Places the first chunk
+        of a seam epoch, and any chunk outside one."""
         chunk_boundary = (int(rtp_derived_time) // self.file_duration_sec) * self.file_duration_sec
 
         # Calculate RTP timestamp at the exact chunk boundary using the mapping:
@@ -1257,8 +1300,6 @@ class BinaryArchiveWriter:
         # Task 14b: with a label-plane anchor in force the correction is
         # the plane offset, not the judge's verdict, so sample position 0
         # lands on the chunk boundary in the ANCHOR's time.
-        label = self._label_anchor()
-        offset_s = self._label_correction_s(verdict)
         time_delta = chunk_boundary - offset_s - self._gps_time_unix
         rtp_delta = int(time_delta * self.config.sample_rate)
         chunk_boundary_rtp = (self._rtp_timesnap + rtp_delta) & 0xFFFFFFFF
@@ -1285,6 +1326,61 @@ class BinaryArchiveWriter:
                 f"{self.config.channel_name}: boundary placement failed, "
                 f"keeping the anchor value: {exc}")
             self._last_boundary_placement = None
+        return chunk_boundary, chunk_boundary_rtp
+
+    def _start_new_minute(self, rtp_derived_time: float, rtp_timestamp: int,
+                          verdict: Optional[Any] = None) -> MinuteBuffer:
+        """Start a new chunk buffer.
+
+        Args:
+            rtp_derived_time: Unix time derived from RTP timestamp
+                (GPSDO-disciplined; judge-corrected when a verdict was applied)
+            rtp_timestamp: RTP timestamp of the packet that triggered this new chunk
+            verdict: Offset Judge verdict applied to rtp_derived_time (or
+                None for the raw radiod mapping)
+
+        The RTP stream tells us the exact time. When a packet's RTP-derived UTC
+        crosses a chunk boundary, we start a new buffer.
+
+        CRITICAL: We calculate the RTP timestamp that corresponds to the exact
+        chunk boundary using the GPS_TIME/RTP_TIMESNAP mapping. This ensures
+        sample position 0 = chunk boundary, regardless of when the first packet
+        actually arrives.
+
+        Within a seam epoch (``_seam_anchor`` set) the counter places the
+        chunk instead: it starts whole chunks after the epoch's latest
+        chunk, and the label only describes it (``seam_label_offset_ns``).
+        """
+        label = self._label_anchor()
+        offset_s = self._label_correction_s(verdict)
+        on_counter = self._counter_chunk_for(rtp_timestamp)
+        if on_counter is not None:
+            chunk_boundary, chunk_boundary_rtp = on_counter
+            # The shadow record only: what the pulse says about this cut.
+            # Its value never moves a seam inside an epoch.
+            try:
+                from hf_timestd.core.archive_boundary import place_boundary
+                self._last_boundary_placement = place_boundary(
+                    chunk_boundary_rtp,
+                    int(self.config.sample_rate),
+                    edge_rtp=self._pulse_edge_rtp,
+                    use_pulse=False,
+                    chain_delay_ns=self._bpsk_chain_delay_ns,
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    f"{self.config.channel_name}: boundary shadow record "
+                    f"failed: {exc}")
+                self._last_boundary_placement = None
+        else:
+            chunk_boundary, chunk_boundary_rtp = self._place_by_label(
+                rtp_derived_time, offset_s)
+        # A label behind the epoch's latest chunk opens a chunk by the
+        # label, but leaves the epoch's line where it was.
+        if on_counter is not None or getattr(self, '_seam_anchor', None) is None:
+            self._seam_anchor = (chunk_boundary, chunk_boundary_rtp)
+        seam_label_offset_ns = self._seam_label_offset_ns(
+            chunk_boundary, chunk_boundary_rtp, offset_s)
 
         # Allocate the chunk buffer as a memmap backed by a scratch
         # file in the chunk's destination directory.  Mode ``'w+'``
@@ -1355,6 +1451,7 @@ class BinaryArchiveWriter:
             judge_timing=judge_timing,
             label_pair=self._label_pair(label),
             anchor_restored=bool(getattr(self, '_anchor_restored_pending', False)),
+            seam_label_offset_ns=seam_label_offset_ns,
         )
         self._anchor_restored_pending = False
 
@@ -1764,6 +1861,11 @@ class BinaryArchiveWriter:
                 'dropped_before_start': buffer.dropped_before_start,
                 'start_rtp_timestamp': buffer.start_rtp,
                 'start_system_time': buffer.start_system_time,
+                # Label time of sample 0 minus minute_boundary, in ns.  The
+                # file name labels the slot; within a counter epoch the
+                # seams follow the counter, so sample 0 sits this far from
+                # the round time.  resolve_buffer_timing gives the same.
+                'seam_label_offset_ns': buffer.seam_label_offset_ns,
                 # Authoritative GPS/RTP mapping from the writer — always present
                 # when timing is locked.  buffer_timing.py uses these directly.
                 # Task 14b: with a label-plane anchor in force this is
@@ -2294,8 +2396,18 @@ class BinaryArchiveWriter:
             self.current_buffer = self._start_new_minute(
                 sample_unix_time, rtp_timestamp, verdict=verdict)
 
-        # Check if we've crossed into a new minute
-        if sample_minute > self.current_buffer.minute_boundary:
+        # Check if we've crossed into a new chunk.  Within a seam epoch the
+        # counter decides: the chunk ends samples_per_chunk counts after
+        # its start, wherever the label's minute falls.  Outside one, the
+        # label's minute decides, as before.
+        if getattr(self, '_seam_anchor', None) is not None:
+            into = int((rtp_timestamp - self.current_buffer.start_rtp) & 0xFFFFFFFF)
+            if into > 0x7FFFFFFF:
+                into -= 0x100000000
+            crossed = into >= self.samples_per_chunk
+        else:
+            crossed = sample_minute > self.current_buffer.minute_boundary
+        if crossed:
             # Hand off to async worker; _try_flush always returns True
             # (either enqueued or abandoned on queue overflow).
             self._try_flush(self.current_buffer)

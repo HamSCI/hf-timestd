@@ -217,23 +217,25 @@ def test_straddle_across_the_rtp_wrap(tmp_path):
 
 
 def test_mapping_nudge_at_the_seam_conserves_every_sample(tmp_path):
-    """A pair below the step threshold, adopted mid-chunk, moves the next
-    chunk's start_rtp by a few samples.  The seam may lose or leave a few
-    samples, but each one gets counted."""
+    """A pair below the step threshold, adopted mid-chunk, moves the raw
+    mapping 3 samples.  The next chunk still starts on the counter, right
+    after this one, so the seam loses nothing; the sidecar records the
+    label's move in seam_label_offset_ns."""
     w = _writer(tmp_path)
     spc = w.samples_per_chunk
     base = 30 * SR
     w.write_samples(_ramp(spc - 100), base)
-    # Same GPS_TIME, timesnap 3 samples later: the mapping moves the next
-    # boundary 3 samples later on the counter, so the remainder's first 3
-    # samples fall before the new chunk's start.
+    # Same GPS_TIME, timesnap 3 samples later: the raw mapping now reads
+    # every counter 3 samples (30 ms) earlier.
     w.add_timing_snapshot(_gps_ns(w._gps_time_unix), w._rtp_timesnap + 3, pair_age_s=0.0)
     w.write_samples(_ramp(300, start=spc - 99), base + spc - 100)
     chunks = _drain(w)
     kept = sum(s["samples_covered"] for _, _, s in chunks)
     lost = sum(s["dropped_before_start"] + s["overlap_samples"] for _, _, s in chunks)
     assert kept + lost == spc - 100 + 300
-    assert lost == 3
+    assert lost == 0
+    assert kept == spc - 100 + 300
+    assert chunks[1][2]["seam_label_offset_ns"] == -3 * 10**9 // SR
 
 
 # ------------------------------------------------------------ I3: backward labels
