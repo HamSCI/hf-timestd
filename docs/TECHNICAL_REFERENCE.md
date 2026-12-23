@@ -172,8 +172,10 @@ a counter-wrap re-adoption), when `restore_timing_mapping` runs, and when
 `break_line` re-creates a channel.  A small nudge of the pair, or a T6/T3
 anchor appearing or going, starts no new epoch.
 
-**The file name labels the slot.**  A name such as `20261223T120000Z` names the
-ten-minute slot.  It does not give the exact time of the chunk's first sample.
+**The file name labels the slot.**  The writer names a chunk by the integer Unix
+time of its round slot, for example `1766491200.bin.zst` with the sidecar
+`1766491200.json`.  A later segment in the same slot adds `.segN`, as in
+`1766491200.seg1.bin.zst`.  The name labels the ten-minute slot.  It does not give the exact time of the chunk's first sample.
 For that time, call `resolve_buffer_timing` (`core/buffer_timing.py`).
 
 **New sidecar fields.**
