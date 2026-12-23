@@ -227,3 +227,72 @@ def test_resolve_buffer_timing_agrees_under_a_label_plane_anchor(tmp_path):
         t = resolve_buffer_timing(side, sample_rate=SR)
         assert abs((t.sample0_utc - side["minute_boundary"]) * 1e9
                    - side["seam_label_offset_ns"]) < 1_000
+
+
+# ------------------------------------------------------ drift and lead-hole warnings
+
+import logging
+
+
+def _drift(caplog):
+    return [r for r in caplog.records if "seam label drift" in r.message]
+
+
+def test_drift_past_50_ms_warns_once_per_epoch(tmp_path, caplog):
+    w = _writer(tmp_path)
+    with caplog.at_level(logging.WARNING):
+        _write_chunks(w, 30 * SR, [0.0, 0.06, 0.07, 0.07])
+    _drain(w)
+    assert len(_drift(caplog)) == 1
+
+
+def test_drift_under_50_ms_stays_quiet(tmp_path, caplog):
+    w = _writer(tmp_path)
+    with caplog.at_level(logging.WARNING):
+        _write_chunks(w, 30 * SR, [0.0, 0.04, 0.04, 0.04])
+    _drain(w)
+    assert not _drift(caplog)
+
+
+def test_label_anchor_jump_is_recorded_not_reseated(tmp_path, caplog):
+    # Route used: a label-plane anchor whose plane moves 0.2 s mid-epoch.
+    from hf_timestd.core.native_anchor import LabelAnchor, NativeAnchor
+    w = _writer(tmp_path)
+    _pair(w)
+    spc = w.samples_per_chunk
+    base = 30 * SR
+    snap, unix = w._rtp_timesnap, w._gps_time_unix
+    off = [0.0]
+
+    def provider():
+        utc_ns = int(round((unix + off[0]) * 1e9))
+        return LabelAnchor(
+            anchor=NativeAnchor(anchor_rtp=snap, anchor_utc_ns=utc_ns,
+                                sample_rate_hz=SR, chain_delay_ns=0,
+                                captured_at_utc_ns=utc_ns, captured_via_tier="T6"),
+            epoch_id="ep-1", tier="T6", sigma_ns=1.0e3)
+
+    w.set_label_anchor_provider(provider)
+    x = _ramp(2 * spc)
+    with caplog.at_level(logging.WARNING):
+        w.write_samples(x[:spc], base)
+        off[0] = 0.2
+        w.write_samples(x[spc:], base + spc)
+    chunks = _drain(w)
+    starts = [s["start_rtp_timestamp"] for _, _, s in chunks]
+    assert len(chunks) == 2
+    assert all(((b - a) & 0xFFFFFFFF) == spc for a, b in zip(starts, starts[1:]))
+    assert abs(chunks[-1][2]["seam_label_offset_ns"] - 200_000_000) < 1_000
+    assert _drift(caplog)
+
+
+def test_lead_hole_warns(tmp_path, caplog):
+    w = _writer(tmp_path)
+    _pair(w)
+    with caplog.at_level(logging.WARNING):
+        # first write lands 40 samples after the chunk start (the minute
+        # boundary), so its lead is unwritten
+        w.write_samples(_ramp(500), w._rtp_timesnap + 40)
+    _drain(w)
+    assert any("unwritten at the start of chunk" in r.message
+               for r in caplog.records)

@@ -378,6 +378,10 @@ class BinaryArchiveWriter:
     - No complex library dependencies
     """
 
+    # A chunk whose label sits further than this from the counter line
+    # draws one warning per seam epoch (the sidecar records every offset).
+    SEAM_DRIFT_WARN_NS = 50_000_000
+
     # Maximum flush retries before abandoning a minute buffer.  At 1 retry
     # per minute-crossing (~60 s), 3 retries gives ~3 minutes to recover
     # from a transient I/O error (e.g. NFS stall, tmpfs pressure).
@@ -555,6 +559,7 @@ class BinaryArchiveWriter:
         # the label says.  None = no epoch: the next chunk gets placed by
         # the label.  _reset_seam_epoch ends the epoch.
         self._seam_anchor: Optional[tuple] = None
+        self._seam_drift_warned = False
         self._pending_snapshots: List[TimingSnapshot] = []  # Snapshots waiting for minute assignment
         
         logger.info(f"BinaryArchiveWriter initialized for {config.channel_name}")
@@ -1249,6 +1254,7 @@ class BinaryArchiveWriter:
         writer: a pair step past the threshold, an anchor restore and a
         broken line (``break_line``)."""
         self._seam_anchor = None
+        self._seam_drift_warned = False
 
     def _counter_chunk_for(self, rtp: int) -> Optional[tuple]:
         """``(minute_boundary, start_rtp)`` of the chunk holding ``rtp`` on
@@ -1390,6 +1396,14 @@ class BinaryArchiveWriter:
             self._seam_anchor = (chunk_boundary, chunk_boundary_rtp)
         seam_label_offset_ns = self._seam_label_offset_ns(
             chunk_boundary, chunk_boundary_rtp, offset_s)
+        if (abs(seam_label_offset_ns) > self.SEAM_DRIFT_WARN_NS
+                and not getattr(self, '_seam_drift_warned', False)):
+            self._seam_drift_warned = True
+            logger.warning(
+                f"{self.config.channel_name}: seam label drift "
+                f"{seam_label_offset_ns / 1e6:+.1f} ms past "
+                f"{self.SEAM_DRIFT_WARN_NS // 1_000_000} ms; chunks stay on "
+                f"the counter, the sidecar records it")
 
         # Allocate the chunk buffer as a memmap backed by a scratch
         # file in the chunk's destination directory.  Mode ``'w+'``
@@ -1741,6 +1755,11 @@ class BinaryArchiveWriter:
             # a whole-chunk copy, never the whole compressed output in
             # memory (see _write_zstd_streaming).
             actual_samples = min(buffer.write_pos, self.samples_per_chunk)
+            if buffer.covered_runs and buffer.covered_runs[0][0] > 0:
+                self._label_fault_log(
+                    f"{self.config.channel_name}: "
+                    f"{buffer.covered_runs[0][0]} samples unwritten at the "
+                    f"start of chunk {buffer.minute_boundary}")
             chunk = buffer.samples[:actual_samples]
             dtype_name = 'complex64'
             f16_extra: Dict[str, Any] = {}
