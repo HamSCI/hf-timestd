@@ -139,3 +139,91 @@ def test_resolve_buffer_timing_agrees_with_seam_label_offset(tmp_path):
     t = resolve_buffer_timing(side, sample_rate=SR)
     assert abs((t.sample0_utc - side["minute_boundary"]) * 1e9
                - side["seam_label_offset_ns"]) < 1_000
+
+
+# ------------------------------------------------- the boundary shadow record
+
+def _counter_chunk_fields(tmp_path, on_pulse):
+    """Chunk 0 by the label, chunk 1 on the counter after a +0.71 s step,
+    with a pulse 5 samples after every raw second.  Returns the boundary
+    fields recorded at each chunk's open."""
+    w = _writer(tmp_path)
+    w.config.boundary_on_pulse = on_pulse
+    spc = w.samples_per_chunk
+    base = 30 * SR
+    w.set_pulse_edge_rtp(base + 5)
+    C = [0.0]
+    w._label_correction_s = lambda verdict: C[0]
+    w.write_samples(_ramp(500), base)
+    first = w._boundary_fields()
+    w.write_samples(_ramp(spc - 500, start=501), base + 500)
+    C[0] = 0.71
+    w.write_samples(_ramp(300, start=spc + 1), base + spc)
+    return w, base, spc, first, w._boundary_fields()
+
+
+def test_a_counter_cut_says_so_and_keeps_the_anchor_shadow(tmp_path):
+    w, base, spc, first, f = _counter_chunk_fields(tmp_path, on_pulse=False)
+    assert first["boundary_source"] == "anchor"
+    assert w.current_buffer.start_rtp == base + spc
+    assert f["boundary_source"] == "counter"
+    assert f["boundary_plane"] == "rtp_counter"
+    assert f["boundary_rtp"] == base + spc             # the cut made
+    # The anchor's own reconversion (label 0.71 s on), computed, not
+    # applied.  It truncates as today's placement does, so it may land one
+    # sample short of the exact 71.
+    assert f["boundary_anchor_rtp"] in (base + spc - 71, base + spc - 72)
+    # The pulse against that reconversion, as today: the nearest pulse to
+    # it sits at base + spc - 95.
+    assert f["boundary_pulse_rtp"] == base + spc - 95
+    assert (f["boundary_pulse_minus_anchor_samples"]
+            == f["boundary_pulse_rtp"] - f["boundary_anchor_rtp"])
+    assert f["boundary_chain_delay_applied"] is False
+
+
+def test_a_counter_cut_with_the_pulse_flag_on_still_says_counter(tmp_path):
+    w, base, spc, first, f = _counter_chunk_fields(tmp_path, on_pulse=True)
+    assert first["boundary_source"] == "pulse"         # the epoch's first cut
+    assert first["boundary_rtp"] == base + 5           # on the pulse
+    # Later cuts follow the counter from the first, not the pulse again.
+    assert w.current_buffer.start_rtp == base + 5 + spc
+    assert f["boundary_source"] == "counter"
+    assert f["boundary_rtp"] == base + 5 + spc
+    assert f["boundary_anchor_rtp"] in (base + spc - 71, base + spc - 72)
+
+
+# ------------------------------------------------- a label-plane anchor in force
+
+def test_resolve_buffer_timing_agrees_under_a_label_plane_anchor(tmp_path):
+    from hf_timestd.core.buffer_timing import resolve_buffer_timing
+    from hf_timestd.core.native_anchor import LabelAnchor, NativeAnchor
+    w = _writer(tmp_path)
+    _pair(w)                                           # a real GPS-epoch pair
+    spc = w.samples_per_chunk
+    base = 30 * SR
+    snap, unix = w._rtp_timesnap, w._gps_time_unix
+    off = [0.007]                                      # the anchor sits 7 ms off radiod
+
+    def provider():
+        utc_ns = int(round((unix + off[0]) * 1e9))
+        return LabelAnchor(
+            anchor=NativeAnchor(anchor_rtp=snap, anchor_utc_ns=utc_ns,
+                                sample_rate_hz=SR, chain_delay_ns=0,
+                                captured_at_utc_ns=utc_ns, captured_via_tier="T6"),
+            epoch_id="ep-1", tier="T6", sigma_ns=1.0e3)
+
+    w.set_label_anchor_provider(provider)
+    w.write_samples(_ramp(spc - 50), base)
+    off[0] = 0.012                                     # the anchor moves 5 ms
+    w.write_samples(_ramp(350, start=spc - 49), base + spc - 50)
+    chunks = _drain(w)
+    assert len(chunks) == 2
+    offsets = [s["seam_label_offset_ns"] for _, _, s in chunks]
+    # The first cut lands within a sample (10 ms here) of the round time;
+    # the second, on the counter, carries the anchor's 5 ms move on top.
+    assert abs(offsets[0]) < 10_000_000
+    assert abs(offsets[1] - offsets[0] - 5_000_000) < 1_000
+    for _, _, side in chunks:
+        t = resolve_buffer_timing(side, sample_rate=SR)
+        assert abs((t.sample0_utc - side["minute_boundary"]) * 1e9
+                   - side["seam_label_offset_ns"]) < 1_000

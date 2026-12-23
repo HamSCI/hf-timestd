@@ -30,16 +30,22 @@ DELTA of the two counter values, never from two phases.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Optional
 
 # The plane a pulse-placed boundary sits on.  The TS-1 injects ahead of the
 # RX888, so the edge marks the injection point, not the antenna terminals.
 PLANE_INJECTION = "ts1_injection_point"
 PLANE_ANCHOR = "radiod_anchor"
+# A cut the RTP counter made: whole chunks after the first cut of its seam
+# epoch (docs/superpowers/specs/2026-12-22-archive-seams-on-the-counter-design.md).
+# It marks no plane's round time; the label's distance from the round time
+# travels in the sidecar's seam_label_offset_ns.
+PLANE_COUNTER = "rtp_counter"
 
 SOURCE_ANCHOR = "anchor"
 SOURCE_PULSE = "pulse"
+SOURCE_COUNTER = "counter"
 
 
 def wrapped_signed32(delta: int) -> int:
@@ -57,8 +63,8 @@ def wrapped_signed32(delta: int) -> int:
 class BoundaryPlacement:
     """What the writer should use, and what the other method would have said."""
     chunk_boundary_rtp: int
-    source: str                              # SOURCE_ANCHOR | SOURCE_PULSE
-    plane: str                               # PLANE_ANCHOR | PLANE_INJECTION
+    source: str                              # SOURCE_ANCHOR | SOURCE_PULSE | SOURCE_COUNTER
+    plane: str                               # PLANE_ANCHOR | PLANE_INJECTION | PLANE_COUNTER
     anchor_boundary_rtp: int
     pulse_boundary_rtp: Optional[int]
     # pulse minus anchor, in samples, wrap-safe and reduced to the nearest
@@ -148,6 +154,26 @@ def place_boundary(anchor_boundary_rtp: int,
         anchor_boundary_rtp=anchor, pulse_boundary_rtp=pulse,
         shadow_delta_samples=r, chain_delay_ns=chain_delay_ns,
         reason="placed on the detected pulse")
+
+
+def on_the_counter(placement: BoundaryPlacement,
+                   counter_boundary_rtp: int) -> BoundaryPlacement:
+    """The record of a cut the counter made, beside what the others said.
+
+    Inside a seam epoch the writer cuts on the counter and applies neither
+    the anchor's value nor the pulse's.  ``placement`` comes from
+    ``place_boundary`` on the anchor's own reconversion, so its
+    ``anchor_boundary_rtp``, ``pulse_boundary_rtp`` and shadow delta keep
+    their meaning (the pulse against radiod's anchor).  Only the cut
+    itself, its source and its plane change.
+    """
+    return replace(
+        placement,
+        chunk_boundary_rtp=int(counter_boundary_rtp) & 0xFFFFFFFF,
+        source=SOURCE_COUNTER,
+        plane=PLANE_COUNTER,
+        reason="on the counter: whole chunks after the epoch's first cut; "
+               "anchor and pulse values recorded, not applied")
 
 
 def transfer_edge(edge_rtp: int, *, src_rate: int, dst_rate: int,

@@ -1281,6 +1281,12 @@ class BinaryArchiveWriter:
         return int(round(((self._gps_time_unix - minute_boundary)
                           + delta / self.config.sample_rate + offset_s) * 1e9))
 
+    def _label_boundary_rtp(self, chunk_boundary: int, offset_s: float) -> int:
+        """The counter at which the label reads ``chunk_boundary``."""
+        time_delta = chunk_boundary - offset_s - self._gps_time_unix
+        rtp_delta = int(time_delta * self.config.sample_rate)
+        return (self._rtp_timesnap + rtp_delta) & 0xFFFFFFFF
+
     def _place_by_label(self, rtp_derived_time: float,
                         offset_s: float) -> tuple:
         """``(chunk_boundary, chunk_boundary_rtp)`` by the label: the round
@@ -1300,9 +1306,7 @@ class BinaryArchiveWriter:
         # Task 14b: with a label-plane anchor in force the correction is
         # the plane offset, not the judge's verdict, so sample position 0
         # lands on the chunk boundary in the ANCHOR's time.
-        time_delta = chunk_boundary - offset_s - self._gps_time_unix
-        rtp_delta = int(time_delta * self.config.sample_rate)
-        chunk_boundary_rtp = (self._rtp_timesnap + rtp_delta) & 0xFFFFFFFF
+        chunk_boundary_rtp = self._label_boundary_rtp(chunk_boundary, offset_s)
 
         # Boundary placement (ARCHIVE_BOUNDARY_ON_THE_EDGE.md).  With the flag
         # off — the default, and the fleet's state — this returns
@@ -1356,17 +1360,22 @@ class BinaryArchiveWriter:
         on_counter = self._counter_chunk_for(rtp_timestamp)
         if on_counter is not None:
             chunk_boundary, chunk_boundary_rtp = on_counter
-            # The shadow record only: what the pulse says about this cut.
-            # Its value never moves a seam inside an epoch.
+            # The shadow record only.  place_boundary sees the label's own
+            # reconversion, computed but not applied, so the anchor and
+            # pulse fields keep today's meaning; on_the_counter records
+            # that the counter made the cut.
             try:
-                from hf_timestd.core.archive_boundary import place_boundary
-                self._last_boundary_placement = place_boundary(
-                    chunk_boundary_rtp,
-                    int(self.config.sample_rate),
-                    edge_rtp=self._pulse_edge_rtp,
-                    use_pulse=False,
-                    chain_delay_ns=self._bpsk_chain_delay_ns,
-                )
+                from hf_timestd.core.archive_boundary import (
+                    on_the_counter, place_boundary)
+                self._last_boundary_placement = on_the_counter(
+                    place_boundary(
+                        self._label_boundary_rtp(chunk_boundary, offset_s),
+                        int(self.config.sample_rate),
+                        edge_rtp=self._pulse_edge_rtp,
+                        use_pulse=bool(getattr(self.config, 'boundary_on_pulse', False)),
+                        chain_delay_ns=self._bpsk_chain_delay_ns,
+                    ),
+                    chunk_boundary_rtp)
             except Exception as exc:  # noqa: BLE001
                 logger.warning(
                     f"{self.config.channel_name}: boundary shadow record "
