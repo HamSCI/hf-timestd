@@ -56,7 +56,8 @@ def fake(monkeypatch):
     monkeypatch.setattr(ionex, 'get_cddis_session', lambda: _Session(routes, log), raising=False)
     monkeypatch.setattr(ionex, '_HAS_CDDIS_AUTH', True)
     monkeypatch.setattr(ionex.requests, 'Session', lambda: _Session(routes, log))
-    monkeypatch.delenv('IONEX_MIRROR_URL', raising=False)
+    # Empty disables the built-in fleet mirror, so each test names its own.
+    monkeypatch.setenv('IONEX_MIRROR_URL', '')
     return routes, log
 
 
@@ -131,3 +132,20 @@ def test_no_credentials_uses_mirror_only(fake, tmp_path, monkeypatch):
     assert ionex.download_ionex(DAY, tmp_path, max_days_back=0, mirror_url=MIRROR) is None
     routes[MIRROR] = _Resp(200, GZ)
     assert ionex.download_ionex(DAY, tmp_path, max_days_back=0, mirror_url=MIRROR) is not None
+
+
+def test_fleet_mirror_is_the_default(fake, tmp_path, monkeypatch):
+    """With IONEX_MIRROR_URL unset, every station reads the wd30 fleet mirror."""
+    routes, log = fake
+    monkeypatch.delenv('IONEX_MIRROR_URL')
+    assert ionex.DEFAULT_MIRROR_URL == 'https://wd30.wsprdaemon.org/gnss-products/'
+    routes[ionex.DEFAULT_MIRROR_URL] = _Resp(200, GZ)
+    assert ionex.download_ionex(DAY, tmp_path, max_days_back=0) is not None
+    assert log[0].startswith(ionex.DEFAULT_MIRROR_URL)
+
+
+def test_empty_environment_disables_mirror(fake, tmp_path):
+    routes, log = fake
+    routes[CDDIS] = _Resp(200, GZ)
+    assert ionex.download_ionex(DAY, tmp_path, max_days_back=0) is not None
+    assert all(u.startswith(CDDIS) for u in log)
