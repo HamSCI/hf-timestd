@@ -13,8 +13,8 @@ could drop or pad samples at a seam.  The label now places only the first seam
 of an epoch.  The sidecar gains `seam_label_offset_ns` (label UTC of sample 0
 minus the round chunk time), and reads `boundary_source: "counter"` and
 `boundary_plane: "rtp_counter"` for a chunk the counter placed, when the
-recorder wires a time-map provider into the writer.  When a seam's label would
-sit more than 50 ms from the counter line, the writer starts a new epoch and
+recorder wires a time-map provider into the writer.  When the label has moved
+more than 50 ms against the counter since the epoch's first cut, the writer starts a new epoch and
 lets the label place that seam (Michael, 2026-12-23).  A free-running sample clock drifts about
 86 ms a day per ppm, so the counter alone would wander without bound.  Each
 re-seat costs one lead hole or one drop, which the sidecar counts

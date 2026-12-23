@@ -441,3 +441,48 @@ def test_no_lead_hole_warning_from_sample_0_or_for_an_interior_hole(tmp_path, ca
     chunks = _drain(w)
     assert chunks[1][2]["hole_samples"] == 100
     assert not _lead(caplog)
+
+
+# ------------------------------------- re-seat judges the label's movement
+
+def test_a_pulse_cut_far_from_the_label_does_not_reseat_every_seam(tmp_path, caplog):
+    # The pulse flag puts the epoch's first cut on a pulse 60 ms after the
+    # label's round time.  The label never moves against the counter, so no
+    # seam re-seats, though every seam_label_offset_ns reads +60 ms.
+    w = _writer(tmp_path)
+    w.config.boundary_on_pulse = True
+    spc = w.samples_per_chunk
+    base = 30 * SR
+    w.set_pulse_edge_rtp(base + 6)
+    with caplog.at_level(logging.WARNING):
+        _write_chunks(w, base, [0.0, 0.0, 0.0, 0.0])
+    chunks = _drain(w)
+    starts = [s["start_rtp_timestamp"] for _, _, s in chunks]
+    assert w.seam_reseats == 0
+    assert not _drift(caplog)
+    assert starts[0] == base + 6
+    assert all(((b - a) & 0xFFFFFFFF) == spc for a, b in zip(starts, starts[1:]))
+    assert [s["seam_label_offset_ns"] for _, _, s in chunks] == [60_000_000] * len(chunks)
+
+
+def test_with_the_pulse_flag_a_walking_label_still_reseats_once(tmp_path, caplog):
+    w = _writer(tmp_path)
+    w.config.boundary_on_pulse = True
+    base = 30 * SR
+    w.set_pulse_edge_rtp(base + 2)                     # a pulse 20 ms on
+    with caplog.at_level(logging.WARNING):
+        _write_chunks(w, base, RAMP)
+    _drain(w)
+    assert w.seam_reseats == 1
+    assert len(_drift(caplog)) == 1
+    assert "+60.0 ms" in _drift(caplog)[0].message     # the label's movement
+
+
+def test_a_reseated_chunks_lead_hole_draws_no_lead_hole_warning(tmp_path, caplog):
+    w = _writer(tmp_path)
+    with caplog.at_level(logging.WARNING):
+        _write_chunks(w, 30 * SR, RAMP)                # label ahead: lead hole
+    chunks = _drain(w)
+    assert w.seam_reseats == 1
+    assert chunks[3][2]["covered_runs"][0][0] > 0      # the hole, counted
+    assert not _lead(caplog)

@@ -224,8 +224,9 @@ class MinuteBuffer:
     # label (radiod's pair plus the correction in force at the chunk's
     # open) sits from the round time this chunk is named for.  Within a
     # counter epoch the seams follow the counter, so this records the
-    # label's drift.  Past SEAM_DRIFT_WARN_NS the writer re-seats: the
-    # label places that seam and a new epoch starts.
+    # label's drift.  When the label has moved past SEAM_DRIFT_WARN_NS
+    # since the epoch's first cut, the writer re-seats: the label places
+    # that seam and a new epoch starts.
     seam_label_offset_ns: Optional[int] = None
     # True when the counter placed this chunk (inside an epoch, after its
     # first chunk).  Only such a chunk should start on sample 0; a chunk
@@ -383,9 +384,9 @@ class BinaryArchiveWriter:
     - No complex library dependencies
     """
 
-    # A seam whose label would sit further than this from the counter
-    # line starts a new epoch: the label re-places it (Michael,
-    # 2026-12-23).  A free-running sample clock drifts ~86 ms/day per ppm.
+    # A seam whose label has moved further than this against the counter
+    # since the epoch's first cut starts a new epoch: the label re-places
+    # it (Michael, 2026-12-23).  A free-running sample clock drifts ~86 ms/day per ppm.
     SEAM_DRIFT_WARN_NS = 50_000_000
 
     # Maximum flush retries before abandoning a minute buffer.  At 1 retry
@@ -565,10 +566,15 @@ class BinaryArchiveWriter:
         # Seams on the counter (2026-12-22 design): (minute_boundary,
         # start_rtp) of the latest chunk opened in this seam epoch.  Later
         # chunks start whole chunks after it on the RTP counter, until the
-        # label drifts past SEAM_DRIFT_WARN_NS from them.  None = no epoch:
+        # label moves past SEAM_DRIFT_WARN_NS against them.  None = no epoch:
         # the next chunk gets placed by the label.  _reset_seam_epoch ends
         # the epoch.
         self._seam_anchor: Optional[tuple] = None
+        # seam_label_offset_ns of the epoch's first cut.  Drift = a seam's
+        # offset minus this: the label's movement against the counter
+        # since the epoch began.  A pulse-placed first cut sits off the
+        # label by the pulse; subtracting this keeps that offset out.
+        self._seam_epoch_offset_ns = 0
         self._pending_snapshots: List[TimingSnapshot] = []  # Snapshots waiting for minute assignment
         
         logger.info(f"BinaryArchiveWriter initialized for {config.channel_name}")
@@ -1264,6 +1270,7 @@ class BinaryArchiveWriter:
         (``break_line``); and by ``_start_new_minute`` when a seam's drift
         passes ``SEAM_DRIFT_WARN_NS``."""
         self._seam_anchor = None
+        self._seam_epoch_offset_ns = 0
 
     def _counter_chunk_for(self, rtp: int) -> Optional[tuple]:
         """``(minute_boundary, start_rtp)`` of the chunk holding ``rtp`` on
@@ -1379,8 +1386,11 @@ class BinaryArchiveWriter:
         on_counter = self._counter_chunk_for(rtp_timestamp)
         reseat_boundary = None
         if on_counter is not None:
-            drift_ns = self._seam_label_offset_ns(
+            # The label's movement against the counter since the epoch's
+            # first cut, which a pulse-placed first cut does not affect.
+            drift_ns = (self._seam_label_offset_ns(
                 on_counter[0], on_counter[1], offset_s)
+                - getattr(self, '_seam_epoch_offset_ns', 0))
             if abs(drift_ns) > self.SEAM_DRIFT_WARN_NS:
                 # Re-seat (Michael, 2026-12-23): a new epoch, this seam
                 # placed by the label within the slot the counter chose.
@@ -1424,10 +1434,13 @@ class BinaryArchiveWriter:
                 rtp_derived_time, offset_s, chunk_boundary=reseat_boundary)
         # A label behind the epoch's latest chunk opens a chunk by the
         # label, but leaves the epoch's line where it was.
-        if on_counter is not None or getattr(self, '_seam_anchor', None) is None:
+        epoch_starts = getattr(self, '_seam_anchor', None) is None
+        if on_counter is not None or epoch_starts:
             self._seam_anchor = (chunk_boundary, chunk_boundary_rtp)
         seam_label_offset_ns = self._seam_label_offset_ns(
             chunk_boundary, chunk_boundary_rtp, offset_s)
+        if epoch_starts:
+            self._seam_epoch_offset_ns = seam_label_offset_ns
 
         # Allocate the chunk buffer as a memmap backed by a scratch
         # file in the chunk's destination directory.  Mode ``'w+'``

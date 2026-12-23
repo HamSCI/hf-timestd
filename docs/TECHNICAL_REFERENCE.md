@@ -170,15 +170,19 @@ label places only the first seam of an epoch.  A new epoch starts when the
 writer starts, when the radiod timing pair steps past
 `_anchor_step_threshold_sec` (a radiod restart or a counter-wrap re-adoption),
 when `restore_timing_mapping` runs, when `break_line` re-creates a channel, and
-when the label drifts more than 50 ms from the counter line (see below).  A small nudge of the pair, or a T6/T3
-anchor appearing or going, starts no new epoch.
+when the label moves more than 50 ms against the counter (see below).  A
+small nudge of the pair, or a T6/T3 anchor appearing or going, starts no new
+epoch, unless it moves the label past 50 ms.
 
 **Re-seat past 50 ms.**  The label may drift from the counter line within an
 epoch.  A station whose sample clock runs free drifts steadily, about 86 ms a
 day for each ppm of frequency error, with no bound.  So before a chunk opens on
-the counter, the writer computes how far the label would sit from the round
-time.  When that distance passes `SEAM_DRIFT_WARN_NS` (50 ms) either way, the
-writer starts a new epoch: the label places this seam, in the slot the counter
+the counter, the writer measures how far the label has moved against the
+counter since the epoch's first cut: the chunk's `seam_label_offset_ns` minus
+the first cut's.  A pulse-placed first cut (`boundary_on_pulse`) sits off the
+label by the pulse, and the subtraction keeps that offset out of the measure.
+When the movement passes `SEAM_DRIFT_WARN_NS` (50 ms) either way, the writer
+starts a new epoch: the label places this seam, in the slot the counter
 chose.  The cut costs a few samples, and the sidecar counts them.  A label
 ahead of the counter leaves a lead hole at the head of the new chunk
 (`hole_samples`); those samples already sit at the tail of the chunk before.  A
@@ -210,7 +214,8 @@ For that time, call `resolve_buffer_timing` (`core/buffer_timing.py`).
 
 **Warnings.**
 - `<channel>: seam label drift <x> ms past 50 ms; seam <boundary> re-placed by the label (a new counter epoch)`
-  fires at each re-seat, once per seam the label re-places.
+  fires at each re-seat, once per seam the label re-places.  `<x>` gives the
+  label's movement against the counter since the epoch's first cut.
 - `<channel>: <n> samples unwritten at the start of chunk <boundary>` fires
   when a chunk the counter placed starts late: its first write lands `<n>`
   samples after its start.  That should not happen inside an epoch.  A chunk
