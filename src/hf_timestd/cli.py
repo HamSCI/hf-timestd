@@ -1353,6 +1353,39 @@ def _cmd_data_adopt_netrc(args) -> int:
     return 1 if word == "refused" else 0
 
 
+def _ionex_status(ionex_dir, now: float):
+    """(report, problems) for the IONEX folder.
+
+    CODE forecasts refresh every 3 h, so the newest file always looks fresh
+    and would hide a broken IGS fetch.  The IGS final/rapid files (IGS0OPS*)
+    are therefore aged on their own; older than ~3 days is a problem.
+    """
+    d = Path(ionex_dir)
+    files = list(d.glob('*.INX*')) + list(d.glob('*.gz')) + list(d.glob('*.Z'))
+    files = list(dict.fromkeys(files))
+    problems = []
+    if not files:
+        return {'status': 'no files (optional; the wd30 mirror is the default '
+                          'source, CDDIS needs Earthdata creds)'}, problems
+    newest = max(files, key=lambda p: p.stat().st_mtime)
+    age_h = (now - newest.stat().st_mtime) / 3600.0
+    rep = {'newest': newest.name, 'age_hours': round(age_h, 1), 'count': len(files)}
+    if age_h > 72:
+        problems.append(f"IONEX newest is {age_h:.0f}h old")
+    igs = [p for p in files if p.name.startswith('IGS0OPS')]
+    if igs:
+        n = max(igs, key=lambda p: p.stat().st_mtime)
+        igs_h = (now - n.stat().st_mtime) / 3600.0
+        rep.update({'igs_newest': n.name, 'igs_age_hours': round(igs_h, 1)})
+        if igs_h > 72:
+            problems.append(f"IONEX IGS (final/rapid) newest is {igs_h / 24:.1f} d old; "
+                            f"check the IGS fetch")
+    else:
+        rep['igs_newest'] = None
+        problems.append("IONEX: no IGS (final/rapid) files; check the IGS fetch")
+    return rep, problems
+
+
 def _cmd_data_sources(args) -> int:
     """`hf-timestd data sources` — report external data-source health.
 
@@ -1388,21 +1421,11 @@ def _cmd_data_sources(args) -> int:
         report['space_weather'] = {'error': str(e)}
         problems.append(f"space_weather: {e}")
 
-    # --- IONEX (newest file age) ---
+    # --- IONEX (newest file age, and newest IGS file age) ---
     try:
-        from pathlib import Path
-        ionex_dir = Path(args.ionex_dir)
-        files = list(ionex_dir.glob('*.INX*')) + list(ionex_dir.glob('*.gz')) + \
-            list(ionex_dir.glob('*.Z'))
-        if files:
-            newest = max(files, key=lambda p: p.stat().st_mtime)
-            age_h = (_time.time() - newest.stat().st_mtime) / 3600.0
-            report['ionex'] = {'newest': newest.name, 'age_hours': round(age_h, 1),
-                               'count': len(files)}
-            if age_h > 72:
-                problems.append(f"IONEX newest is {age_h:.0f}h old")
-        else:
-            report['ionex'] = {'status': 'no files (optional; needs Earthdata creds)'}
+        ix_report, ix_problems = _ionex_status(args.ionex_dir, _time.time())
+        report['ionex'] = ix_report
+        problems.extend(ix_problems)
     except Exception as e:
         report['ionex'] = {'error': str(e)}
 
@@ -1460,6 +1483,9 @@ def _cmd_data_sources(args) -> int:
         ix = report.get('ionex', {})
         print(f"  IONEX : {ix.get('newest', ix.get('status', ix.get('error', '?')))}"
               + (f"  ({ix['age_hours']}h old, {ix['count']} files)" if 'age_hours' in ix else ""))
+        if 'igs_newest' in ix:
+            print(f"  IGS   : {ix['igs_newest'] or 'none'}"
+                  + (f"  ({ix['igs_age_hours']}h old)" if 'igs_age_hours' in ix else ""))
         ii = report.get('iri_indices', {})
         print(f"  IRI   : apf107 last {ii.get('apf107_last', ii.get('status', ii.get('error', '?')))}"
               + (f"  ({ii['age_days']}d old)" if 'age_days' in ii else ""))

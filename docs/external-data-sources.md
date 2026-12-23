@@ -83,7 +83,7 @@ hamsci-physics keeps its credential: `hf-timestd data adopt-netrc` copies
 
 hamsci-physics reads this folder as its dTEC anchor and for the
 `L2_iono_tec_check` product. The `--recent` step has a 660 s cap and never
-changes the unit's exit status. The script deletes maps older than 30 days.
+changes the unit's exit status. After a successful main download the script deletes maps older than 30 days.
 
 ### IRI solar and geomagnetic indices: `scripts/update-iri-indices.sh`
 `timestd-iri-update.timer` (04:30 UTC, 30 min jitter) refreshes `apf107.dat`
