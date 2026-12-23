@@ -132,6 +132,12 @@ def _fetch(session, url: str, output_file: Path) -> str:
     return 'ok'
 
 
+# The fleet mirror on wd30 (wsprdaemon-server sigmondb ionex-fetch) holds the
+# IGS maps fetched once with an Earthdata login, so stations need no login of
+# their own.  IONEX_MIRROR_URL overrides it; set it empty for CDDIS only.
+DEFAULT_MIRROR_URL = 'https://wd30.wsprdaemon.org/gnss-products/'
+
+
 def download_ionex(
     date_str: str, 
     output_dir: Path = Path('/tmp/ionex'), 
@@ -157,7 +163,7 @@ def download_ionex(
         prefer_rapid: If True, try Rapid before Final (for lower latency)
         mirror_url: A fleet mirror serving the same filenames flat, tried before
             CDDIS without credentials.  Default: the IONEX_MIRROR_URL environment
-            variable (set in /etc/hf-timestd/environment); unset means CDDIS only.
+            variable if set (empty means CDDIS only), else DEFAULT_MIRROR_URL.
     
     Returns:
         Path to downloaded file, or None if failed
@@ -181,7 +187,7 @@ def download_ionex(
     
     base_url = "https://cddis.nasa.gov/archive/gnss/products/ionex/"
     if mirror_url is None:
-        mirror_url = os.environ.get('IONEX_MIRROR_URL') or None
+        mirror_url = os.environ.get('IONEX_MIRROR_URL', DEFAULT_MIRROR_URL) or None
     if mirror_url:
         mirror_url = mirror_url.rstrip('/') + '/'
 
@@ -295,7 +301,7 @@ if __name__ == '__main__':
     parser.add_argument('--prefer-rapid', '-r', action='store_true',
                         help='Prefer Rapid products over Final (fresher but slightly less accurate)')
     parser.add_argument('--mirror-url', default=None,
-                        help='Fleet mirror tried before CDDIS (default: $IONEX_MIRROR_URL)')
+                        help='Fleet mirror tried before CDDIS (default: $IONEX_MIRROR_URL, else the wd30 mirror; empty disables)')
     
     args = parser.parse_args()
     

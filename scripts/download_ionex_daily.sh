@@ -29,9 +29,9 @@ fi
 # clear message rather than leaving a permanently-failed unit that fires an
 # OnFailure alert on every timer tick. A genuine download failure WITH creds
 # present still exits 1 below (real transient fault -> retry + alert).
-# A station with IONEX_MIRROR_URL set (from /etc/hf-timestd/environment) fetches
-# from the fleet mirror and needs no credentials of its own.
-if [ -z "${IONEX_MIRROR_URL:-}" ] && ! "$VENV_PYTHON" -c 'import sys; from hf_timestd.core.earthdata_auth import check_earthdata_credentials as c; ok, msg = c(); print(msg); sys.exit(0 if ok else 1)'; then
+# Every station fetches from the fleet mirror on wd30 by default and needs no
+# credentials of its own.  Only IONEX_MIRROR_URL set empty (CDDIS only) needs them.
+if [ -n "${IONEX_MIRROR_URL+set}" ] && [ -z "$IONEX_MIRROR_URL" ] && ! "$VENV_PYTHON" -c 'import sys; from hf_timestd.core.earthdata_auth import check_earthdata_credentials as c; ok, msg = c(); print(msg); sys.exit(0 if ok else 1)'; then
     echo "IONEX: NASA Earthdata credentials not configured/usable - skipping optional IONEX download."
     echo "  (configure /etc/hf-timestd/earthdata-netrc to enable; see docs/external-data-sources.md)"
     exit 0
