@@ -347,25 +347,29 @@ class BpskEdgeFineStage:
             take = min(n - consumed, block_len - self._cont)
             chunk = iq_samples[consumed : consumed + take]
 
-            idx = (self._cont + np.arange(take)) % self.sample_rate
-            sec = (self._cont + np.arange(take)) // self.sample_rate
-            sign = 1.0 - 2.0 * (sec & 1).astype(np.float64)
-            np.add.at(self._acc, idx, chunk.astype(np.complex128) * sign)
-            np.add.at(self._cnt, idx, 1)
-            # Battery evidence.  `idx` and `sign` above are already the
-            # fold-domain index and per-second alternation for every
-            # sample in `chunk`; reuse them rather than recomputing.
+            sr = self.sample_rate
             self._abs_sum += float(np.sum(np.abs(chunk)))
             self._abs_n += int(chunk.size)
-            # Second parity within the fold: even-parity seconds feed
-            # one sub-fold, odd the other, so the two never share a
-            # sample.  `sign > 0` iff `sec` is even.
-            even = sign > 0
-            contrib = chunk.astype(np.complex128) * sign
-            np.add.at(self._acc_even, idx[even], contrib[even])
-            np.add.at(self._cnt_even, idx[even], 1)
-            np.add.at(self._acc_odd, idx[~even], contrib[~even])
-            np.add.at(self._cnt_odd, idx[~even], 1)
+            c128 = chunk.astype(np.complex128)
+            # Walk the chunk one fold-second at a time: within a second
+            # the fold index runs contiguously and the sign and parity
+            # hold, so slice adds give np.add.at's sums exactly.
+            pos, j = self._cont, 0
+            while j < take:
+                a = pos % sr
+                k = min(take - j, sr - a)
+                sec = pos // sr
+                seg = c128[j:j + k] if (sec & 1) == 0 else -c128[j:j + k]
+                self._acc[a:a + k] += seg
+                self._cnt[a:a + k] += 1
+                if (sec & 1) == 0:
+                    self._acc_even[a:a + k] += seg
+                    self._cnt_even[a:a + k] += 1
+                else:
+                    self._acc_odd[a:a + k] += seg
+                    self._cnt_odd[a:a + k] += 1
+                pos += k
+                j += k
             self._cont += take
             consumed += take
 

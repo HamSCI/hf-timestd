@@ -328,7 +328,7 @@ class TestMagnitudeCorrelation:
         cal.reset()
         assert not cal.locked
         assert len(cal._z_buf) == 0
-        assert len(cal._I_buf) == 0
+        assert not cal._win_ready      # real-path window reset too
 
     def test_legacy_mode_default(self):
         """Default behavior (no flag) must remain the Costas+Re path —
