@@ -263,15 +263,16 @@ class BpskPpsCalibratorMF:
 
         self._use_magnitude_correlation = bool(use_magnitude_correlation)
 
-        # Real-path I buffer (Costas-rotated real signal).  Used when
+        # Real-path window (Costas-rotated real signal): a prefix sum and
+        # its RTPs, kept by _win_append.  Used when
         # use_magnitude_correlation == False.
-        self._I_buf = np.zeros(0, dtype=np.float32)
         # Complex-path z buffer (raw IQ).  Used when
         # use_magnitude_correlation == True; lets the MF integrate the
         # COMPLEX signal so the polarity-flip energy is preserved
         # regardless of where Costas thinks the phase is.
         self._z_buf = np.zeros(0, dtype=np.complex64)
         self._rtp_buf = np.zeros(0, dtype=np.int64)
+        self._win_ready = False
 
         self._last_edge_rtp: Optional[int] = None
         self._last_y_tail = np.zeros(0, dtype=np.float64)
@@ -409,9 +410,9 @@ class BpskPpsCalibratorMF:
         self._dphase_ema = 0.0
         self._costas_locked = False
         self._costas_relock_counter = 0
-        self._I_buf = np.zeros(0, dtype=np.float32)
         self._z_buf = np.zeros(0, dtype=np.complex64)
         self._rtp_buf = np.zeros(0, dtype=np.int64)
+        self._win_ready = False
         self._last_edge_rtp = None
         self._last_y_tail = np.zeros(0, dtype=np.float64)
         self._last_rtp_tail = np.zeros(0, dtype=np.int64)
@@ -431,6 +432,56 @@ class BpskPpsCalibratorMF:
         self._phase_log_counter = 0
         self._phase_log_last_pps_noise = 0
         self._phase_log_last_pps_ok = 0
+
+    def _win_reset(self, cap: int = 0) -> None:
+        """Allocate the real-path window stores, empty.
+
+        The window holds the prefix sum of the Costas-rotated real signal,
+        _win_P[p0 + i] = sum of the window's first i samples (plus a base),
+        and each sample's RTP in _win_R.  Room for at least 4N + 64 Ki
+        samples, so compaction runs about once per 64 Ki samples.
+        """
+        cap = max(cap, 4 * self._N + 65536)
+        self._win_P = np.zeros(cap + 1, dtype=np.float64)
+        self._win_R = np.zeros(cap, dtype=np.int64)
+        self._win_p0 = 0   # store index of the window's first prefix entry
+        self._win_n = 0    # samples in the window (prefix entries: n + 1)
+        self._win_ready = True
+
+    def _win_append(self, I_batch: np.ndarray, rtp_batch: np.ndarray) -> None:
+        """Append one batch to the window: O(batch).
+
+        The matched filter used to re-sum the whole 2N + B window for B new
+        outputs (N = half a second): 56x the needed work at 96 kHz in
+        1740-sample batches, plus two 2N-sample copies per batch.  Now the
+        prefix sum carries across batches.  When the store fills, the
+        window moves to the front and its prefix rebases to zero, which
+        also bounds the prefix's magnitude and so its rounding.
+        ``_rtp_buf`` stays a view of the window's RTPs; core_recorder_v2
+        reads ``_rtp_buf[-1]``.
+        """
+        if not self._win_ready:
+            self._win_reset()
+        B = len(I_batch)
+        p0, n = self._win_p0, self._win_n
+        if p0 + n + B + 1 > len(self._win_P):
+            # Compact to the front and rebase the prefix to zero, which
+            # also bounds its magnitude (and so its rounding).
+            P_keep = self._win_P[p0:p0 + n + 1] - self._win_P[p0]
+            R_keep = self._win_R[p0:p0 + n].copy()
+            if n + B + 1 > len(self._win_P):
+                self._win_reset(2 * (n + B))
+            self._win_P[:n + 1] = P_keep
+            self._win_R[:n] = R_keep
+            self._win_p0 = p0 = 0
+            self._win_n = n
+        end = p0 + n
+        c = np.cumsum(I_batch, dtype=np.float64)
+        c += self._win_P[end]
+        self._win_P[end + 1:end + 1 + B] = c
+        self._win_R[end:end + B] = rtp_batch
+        self._win_n = n + B
+        self._rtp_buf = self._win_R[p0:p0 + self._win_n]
 
     def process_samples(
         self, iq_samples: np.ndarray, rtp_timestamp: int,
@@ -547,9 +598,8 @@ class BpskPpsCalibratorMF:
 
         rtp_batch = (np.arange(batch_size, dtype=np.int64)
                      + np.int64(rtp_timestamp))
-        self._rtp_buf = np.concatenate([self._rtp_buf, rtp_batch])
-
         if self._use_magnitude_correlation:
+            self._rtp_buf = np.concatenate([self._rtp_buf, rtp_batch])
             # MAGNITUDE-CORRELATION PATH.  Keep the Costas rotation
             # (needed to remove residual carrier *frequency* so the
             # half-second boxcar integrates coherently — without it,
@@ -588,21 +638,19 @@ class BpskPpsCalibratorMF:
             # where the signal is real, then MF on Re(s_rot).
             s_rot = s * np.exp(-1j * self._phase)
             I_batch = s_rot.real.astype(np.float32)
-            self._I_buf = np.concatenate([self._I_buf, I_batch])
-
-            if len(self._I_buf) < 2 * self._N + 1:
+            self._win_append(I_batch, rtp_batch)
+            W = self._win_n
+            if W < 2 * self._N + 1:
                 return self._maybe_result()
 
-            # MF: y[i] = sum(buf[i+1:i+N+1]) - sum(buf[i-N:i]).
-            # Computed via cumsum for O(L) per batch.
+            # MF: y[i] = sum(buf[i+1:i+N+1]) - sum(buf[i-N:i]), from a
+            # prefix sum carried across batches: O(batch) per batch.
             N = self._N
-            csum = np.concatenate(
-                ([0.0], np.cumsum(self._I_buf, dtype=np.float64))
-            )
-            idx = np.arange(N, len(self._I_buf) - N)
-            y = ((csum[idx + N + 1] - csum[idx + 1])
-                 - (csum[idx] - csum[idx - N]))
-            rtp_at_y = self._rtp_buf[idx]
+            p0 = self._win_p0
+            P = self._win_P[p0:p0 + W + 1]
+            y = ((P[2 * N + 1:W + 1] - P[N + 1:W - N + 1])
+                 - (P[N:W - N] - P[0:W - 2 * N]))
+            rtp_at_y = self._win_R[p0 + N:p0 + W - N].copy()
 
         # Splice carryover from previous batch so peaks straddling the
         # boundary aren't lost (three-point peak detection needs 1
@@ -648,9 +696,12 @@ class BpskPpsCalibratorMF:
         # Slide buffer: keep last 2*N samples for next batch.
         if self._use_magnitude_correlation:
             self._z_buf = self._z_buf[-2 * N:]
+            self._rtp_buf = self._rtp_buf[-2 * N:]
         else:
-            self._I_buf = self._I_buf[-2 * N:]
-        self._rtp_buf = self._rtp_buf[-2 * N:]
+            # Keep the last 2N samples: advance the window start.
+            self._win_p0 += self._win_n - 2 * N
+            self._win_n = 2 * N
+            self._rtp_buf = self._win_R[self._win_p0:self._win_p0 + self._win_n]
 
         # Periodic phase log (Phase 1 of Costas-drift investigation).
         # Emitted at the end of process_samples so peak_running and
@@ -833,8 +884,21 @@ class BpskPpsCalibratorMF:
         else:
             parity = (rtp_at_y // sr) & 1
             contrib = np.where(parity == 0, y, -y)
-        np.add.at(self._fold_acc, idx, contrib)
-        np.add.at(self._fold_cnt, idx, 1)
+        n = len(idx)
+        if n <= sr and (n == 1 or bool(np.all(np.diff(rtp_at_y) == 1))):
+            # Contiguous RTP: indices run r0 % sr upward, wrapping at
+            # most once, each once -- slice adds give np.add.at's sums.
+            # An RTP gap falls back to np.add.at.
+            a = int(idx[0])
+            k = min(n, sr - a)
+            self._fold_acc[a:a + k] += contrib[:k]
+            self._fold_cnt[a:a + k] += 1
+            if k < n:
+                self._fold_acc[:n - k] += contrib[k:]
+                self._fold_cnt[:n - k] += 1
+        else:
+            np.add.at(self._fold_acc, idx, contrib)
+            np.add.at(self._fold_cnt, idx, 1)
         if self._fold_first_rtp is None:
             self._fold_first_rtp = int(rtp_at_y[0])
         self._fold_last_rtp = int(rtp_at_y[-1])
@@ -1041,6 +1105,9 @@ class BpskPpsCalibratorMF:
             if debug_active else None
         )
         batch_idx = len(self._debug_y_chunks) - 1 if debug_active else -1
+        if not debug_active:
+            # Below-threshold peaks only feed the debug capture.
+            peak_idx = peak_idx[~(ay[peak_idx] < threshold)]
 
         for pi in peak_idx:
             # CLASSIFICATION constants:
