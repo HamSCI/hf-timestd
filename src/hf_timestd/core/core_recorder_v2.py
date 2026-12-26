@@ -2351,6 +2351,7 @@ class CoreRecorderV2:
                             snr_db=snr_db,
                             confidence=confidence,
                             processing_version=self._wwvb_processing_version,
+                            sample_rate=sample_rate,
                             learned_delay_ms=self._wwvb_learned_delay_ms,
                             learned_sigma_ms=self._wwvb_learned_sigma_ms,
                         )

@@ -158,6 +158,7 @@ def build_l1_row(
     snr_db: float,
     confidence: float,
     processing_version: str,
+    sample_rate: float,
     learned_delay_ms: Optional[float] = None,
     learned_sigma_ms: Optional[float] = None,
 ) -> Optional[dict]:
@@ -177,10 +178,15 @@ def build_l1_row(
     if boundary_sample is None or math.isnan(boundary_sample):
         return None
 
-    boundary_rtp = (int(anchor_rtp) + int(round(boundary_sample))) & 0xFFFFFFFF
+    # The mark falls between samples.  RTP counts whole samples, so map the
+    # nearest one and add the remainder; at 4 kS/s rounding alone would cost
+    # up to 0.125 ms, ten times the fit's own error.
+    whole = int(round(boundary_sample))
+    boundary_rtp = (int(anchor_rtp) + whole) & 0xFFFFFFFF
     arrival_utc_s = rtp_to_utc_s(boundary_rtp)
     if arrival_utc_s is None:
         return None
+    arrival_utc_s += (boundary_sample - whole) / sample_rate
 
     delay = wwvb_expected_delay(
         rx_lat,

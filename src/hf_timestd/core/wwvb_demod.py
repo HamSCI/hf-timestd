@@ -22,8 +22,10 @@ Pipeline stages:
      AM bit value); we use the *leading edge* of each drop as the
      on-time mark per NIST §2.2.
 
-  3. **Second-boundary recovery.**  Find amplitude-drop edges
-     spaced ~1 s apart; fit those to a per-frame timing model.
+  3. **Second-boundary recovery.**  Fold the envelope at 1 s to find
+     the one phase all the drops share (`second_grid`).  Once a frame
+     is found, fit all 60 of its edges together for the on-time mark
+     (`wwvb_edge_fit`).
 
   4. **Per-second PM bit extraction.**  For each second, average the
      complex IQ over the guaranteed-high-amplitude window
@@ -60,6 +62,7 @@ from typing import List, Optional, Sequence, Tuple
 
 import numpy as np
 
+from .wwvb_edge_fit import fit_second_edges
 from .wwvb_protocol import (
     FRAME_BITS,
     SYNC_T_BITS,
@@ -75,6 +78,7 @@ __all__ = [
     "estimate_carrier_offset",
     "extract_pm_bits",
     "find_second_boundaries",
+    "second_grid",
     "find_sync_positions",
     "phases_to_bits",
     "synthesize_wwvb_iq",
@@ -218,6 +222,35 @@ def find_second_boundaries(
     return np.asarray(extrapolated[::-1] + kept, dtype=np.int64)
 
 
+def second_grid(envelope: np.ndarray, sample_rate: float) -> np.ndarray:
+    """Every second boundary in the array, from one phase common to them all.
+
+    WWVB holds full power for the last 200 ms of every second and low power
+    for the first 200 ms, so we fold the envelope at one second and take the
+    place where it drops most.  The samples are GPSDO-locked, so that one
+    phase serves the whole array.  A faded or spurious edge can neither drop
+    a second nor add one, and so cannot shift the bits that follow it.
+
+    Returns:
+        1-D int array of sample indices spaced exactly one second apart.
+    """
+    period = int(round(sample_rate))
+    n_sec = envelope.size // period
+    if n_sec < 1:
+        return np.array([], dtype=np.int64)
+    fold = envelope[:n_sec * period].reshape(n_sec, period).mean(axis=0)
+    w = max(1, int(round(0.1 * sample_rate)))
+    # cum[i + w] - cum[i] = sum over fold[i:i + w], wrapping round the second.
+    cum = np.concatenate([[0.0], np.cumsum(np.tile(fold.astype(float), 3))])
+    i = np.arange(period, 2 * period)
+    drop = (cum[i] - cum[i - w]) - (cum[i + w] - cum[i])
+    phase = int(np.argmax(drop))
+    # An array that begins on a second can fold to just before its own start.
+    if period - phase <= 0.01 * sample_rate:
+        phase -= period
+    return np.arange(phase, envelope.size, period, dtype=np.int64)
+
+
 # =============================================================================
 # Per-second PM phase + bits
 # =============================================================================
@@ -251,7 +284,7 @@ def extract_pm_bits(
     for k, edge in enumerate(second_boundaries[:-1]):
         s = int(edge) + start_off
         e = int(edge) + end_off
-        if e > iq.size:
+        if s < 0 or e > iq.size:
             out[k] = 0
             continue
         out[k] = iq[s:e].mean()
@@ -354,13 +387,17 @@ class DetectedFrame:
     """Parsed protocol-layer result."""
 
     boundary_sample: float = float("nan")
-    """Sample index, into the decoded IQ array, of this frame's minute-
-    boundary on-time mark (the falling edge of second 0).  This is what the
-    Layer-4 Fusion writer needs: combined with the RTP timestamp of the IQ
-    array's first sample it yields the on-time mark's RTP timestamp, hence its
-    receiver UTC.  Sample resolution at 24 kHz is ~42 us (already sub-ms); a
-    future sub-sample interpolation of the envelope crossing can tighten it
-    without changing this field's meaning.  NaN if not recorded."""
+    """Fractional sample index, into the decoded IQ array, of this frame's
+    on-time mark (the falling edge of second 0).  With the RTP timestamp of
+    the array's first sample it gives the mark's receiver UTC.  Fitted to all
+    the frame's edges when ``seconds_used`` > 1; otherwise the coarse grid
+    mark, good to about a millisecond.  NaN if not recorded."""
+
+    boundary_sigma_ms: float = float("nan")
+    """1-sigma of ``boundary_sample`` from receiver noise; NaN if not fitted."""
+
+    seconds_used: int = 0
+    """Edges behind ``boundary_sample``; 0 when the fit was refused."""
 
 
 @dataclass(frozen=True)
@@ -403,8 +440,13 @@ def decode_iq(
     offset = estimate_carrier_offset(iq, sample_rate)
     corrected = correct_carrier(iq, offset, sample_rate)
     envelope = amplitude_envelope(corrected, sample_rate)
-    boundaries = find_second_boundaries(envelope, sample_rate)
-    mean_iq = extract_pm_bits(corrected, boundaries, sample_rate)
+    edges_seen = int(find_second_boundaries(envelope, sample_rate).size)
+    boundaries = second_grid(envelope, sample_rate)
+    # extract_pm_bits reads up to the next boundary, so give the last second one.
+    period = int(round(sample_rate))
+    mean_iq = extract_pm_bits(
+        corrected, np.append(boundaries, boundaries[-1] + period), sample_rate,
+    )
     bits, _ = phases_to_bits(mean_iq, polarity=0)
 
     # Sync detection.  If most hits are inverted, flip the whole bit
@@ -425,21 +467,23 @@ def decode_iq(
             parsed = parse_time_frame(frame_bits)
         except ValueError:
             continue
+        # boundaries[start] is the coarse mark of the second where this
+        # frame's sync_T begins, i.e. the minute boundary.
+        coarse = float(boundaries[start])
+        fit = fit_second_edges(corrected, coarse, sample_rate, FRAME_BITS)
         frames.append(DetectedFrame(
             second_index=start,
             inverted_polarity=inverted,
             sync_errors=err,
             frame=parsed,
-            # boundaries[start] is the on-time-mark sample of the second where
-            # this frame's sync_T begins — i.e. the minute boundary.  bits has
-            # length boundaries.size - 1, and framing guarantees
-            # start < bits.size, so this index is always valid.
-            boundary_sample=float(boundaries[start]),
+            boundary_sample=fit.sample if fit else coarse,
+            boundary_sigma_ms=fit.sigma_ms if fit else float("nan"),
+            seconds_used=fit.seconds_used if fit else 0,
         ))
 
     return DemodResult(
         carrier_offset_hz=offset,
-        seconds_detected=int(boundaries.size),
+        seconds_detected=edges_seen,
         per_second_iq=mean_iq,
         bits=bits,
         frames=frames,
