@@ -74,6 +74,14 @@ def test_a_lone_outlier_is_counted_and_not_followed():
         == ["disagrees", "agrees", "disagrees", "disagrees", "agrees"]
 
 
+def test_wild_reports_that_disagree_with_each_other_never_move_it():
+    reg = PilotRegistration(FS)
+    feed(reg, rep(0), rep(1), rep(2))
+    before = reg.solution()
+    assert feed(reg, *[rep(k, shift=13000 * k) for k in range(3, 8)]) == ["disagrees"] * 5
+    assert reg.solution() == before
+
+
 def test_a_lasting_step_is_named_with_its_size():
     reg = PilotRegistration(FS)
     feed(reg, rep(0), rep(1), rep(2))
