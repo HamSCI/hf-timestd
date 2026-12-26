@@ -126,7 +126,7 @@ def test_build_l1_row_none_without_anchor():
     row = build_l1_row(
         detected_frame=f, anchor_rtp=None, rtp_to_utc_s=lambda r: 0.0,
         rx_lat=RX_LAT, rx_lon=RX_LON, snr_db=20.0, confidence=1.0,
-        processing_version="t",
+        processing_version="t", sample_rate=SR,
     )
     assert row is None
 
@@ -137,9 +137,34 @@ def test_build_l1_row_none_when_rtp_to_utc_unavailable():
     row = build_l1_row(
         detected_frame=f, anchor_rtp=1000, rtp_to_utc_s=lambda r: None,
         rx_lat=RX_LAT, rx_lon=RX_LON, snr_db=20.0, confidence=1.0,
-        processing_version="t",
+        processing_version="t", sample_rate=SR,
     )
     assert row is None
+
+
+def test_build_l1_row_none_when_the_edge_fit_refused():
+    import dataclasses
+    minute = dt.datetime(2026, 6, 15, 4, 30, tzinfo=dt.timezone.utc)
+    _, f = _decode_one(minute)
+    kw = dict(anchor_rtp=1000, rtp_to_utc_s=lambda r: minute.timestamp() + 0.005,
+              rx_lat=RX_LAT, rx_lon=RX_LON, snr_db=20.0, confidence=1.0,
+              processing_version="t", sample_rate=SR)
+    assert build_l1_row(detected_frame=f, **kw) is not None
+    coarse = dataclasses.replace(f, seconds_used=0)
+    assert build_l1_row(detected_frame=coarse, **kw) is None
+
+
+def test_build_l1_row_keeps_the_fraction_of_a_sample():
+    import dataclasses
+    minute = dt.datetime(2026, 6, 15, 4, 30, tzinfo=dt.timezone.utc)
+    _, f = _decode_one(minute)
+    kw = dict(anchor_rtp=1000,
+              rtp_to_utc_s=lambda r: minute.timestamp() + 0.005 + (r - 1100) / 4000.0,
+              rx_lat=RX_LAT, rx_lon=RX_LON, snr_db=20.0, confidence=1.0,
+              processing_version="t", sample_rate=4000.0)
+    a, b = (build_l1_row(detected_frame=dataclasses.replace(f, boundary_sample=v), **kw)
+            for v in (100.0, 100.4))
+    assert b["raw_toa_ms"] - a["raw_toa_ms"] == pytest.approx(0.1, abs=0.001)
 
 
 def test_build_l1_row_none_when_timing_implausible():
@@ -150,7 +175,7 @@ def test_build_l1_row_none_when_timing_implausible():
     row = build_l1_row(
         detected_frame=f, anchor_rtp=1000, rtp_to_utc_s=lambda r: bad_arrival,
         rx_lat=RX_LAT, rx_lon=RX_LON, snr_db=20.0, confidence=1.0,
-        processing_version="t",
+        processing_version="t", sample_rate=SR,
     )
     assert row is None
 
@@ -184,7 +209,7 @@ def test_build_l1_row_recovers_injected_clock_error():
     row = build_l1_row(
         detected_frame=f, anchor_rtp=anchor_rtp, rtp_to_utc_s=rtp_to_utc,
         rx_lat=RX_LAT, rx_lon=RX_LON, snr_db=snr, confidence=1.0,
-        processing_version="wwvb-layer4/test",
+        processing_version="wwvb-layer4/test", sample_rate=SR,
     )
     assert row is not None
     # raw_toa_ms carries timing_error_ms; should recover the injected 3 ms
@@ -215,7 +240,7 @@ def test_build_l1_row_good_grade_only_when_calibrated_and_strong():
     row = build_l1_row(
         detected_frame=f, anchor_rtp=anchor_rtp, rtp_to_utc_s=rtp_to_utc,
         rx_lat=RX_LAT, rx_lon=RX_LON, snr_db=25.0, confidence=1.0,
-        processing_version="t", learned_delay_ms=4.6, learned_sigma_ms=0.8,
+        processing_version="t", sample_rate=SR, learned_delay_ms=4.6, learned_sigma_ms=0.8,
     )
     assert row is not None
     assert row["quality_flag"] == "GOOD"
@@ -252,6 +277,6 @@ def test_l1_row_carries_the_leap_second_notice():
         row = build_l1_row(
             detected_frame=f, anchor_rtp=anchor_rtp,
             rtp_to_utc_s=_rtp_to_utc_for_injected_error(minute, f.boundary_sample, anchor_rtp, 0.0),
-            rx_lat=RX_LAT, rx_lon=RX_LON, snr_db=20.0, confidence=1.0, processing_version="t",
+            rx_lat=RX_LAT, rx_lon=RX_LON, snr_db=20.0, confidence=1.0, processing_version="t", sample_rate=SR,
         )
         assert row is not None and row["leap_second_notice"] == expect

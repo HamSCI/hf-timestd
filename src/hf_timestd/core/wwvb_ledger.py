@@ -130,6 +130,9 @@ class WwvbLedger:
         inverted_polarity: bool,
         mean_amp: float,
         plausible: bool = True,
+        am_agrees: Optional[bool] = None,
+        edge_sigma_ms: float = float("nan"),
+        edges_used: int = 0,
     ) -> None:
         """One row per detected frame.
 
@@ -150,6 +153,27 @@ class WwvbLedger:
             "vs_wallclock_s": round(vs_wallclock_s, 2),
             "mean_amp": float(mean_amp),
             "plausible": bool(plausible),
+            "am_agrees": am_agrees,
+            "edge_sigma_ms": _jsonable(edge_sigma_ms),
+            "edges_used": int(edges_used),
+        })
+
+    def record_extended(self, *, ts: _dt.datetime, detected) -> None:
+        """One row per six-minute symbol (``wwvb_demod.DetectedExtended``).
+
+        The symbol gives a time of day and no date, so the row carries
+        ``minute_of_day`` and leaves the date to the reader.
+        """
+        sym, fit = detected.symbol, detected.fit
+        self._write({
+            "ts": ts.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "kind": "extended",
+            "symbol": int(sym.number),
+            "minute_of_day": int(sym.minute_of_day),
+            "score": round(float(sym.score), 3),
+            "margin": round(float(sym.margin), 3),
+            "edge_sigma_ms": _jsonable(fit.sigma_ms) if fit else None,
+            "edges_used": int(fit.seconds_used) if fit else 0,
         })
 
     def close(self) -> None:
