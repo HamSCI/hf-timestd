@@ -42,13 +42,16 @@ Pipeline stages:
   6. **Frame parse.**  Hand 60-bit windows from each detected
      minute boundary to `wwvb_protocol.parse_time_frame`.
 
+  7. **AM second opinion.**  Read the older AM code over the same
+     minute (`wwvb_am_code`).  It shares no bits with the PM code.
+
+`decode_extended_iq` handles the six-minute symbols that replace the
+one-minute frames at :10-:15 and :40-:45 (`wwvb_extended`).
+
 Out of scope (Layer 4):
 - Costas-loop tracking for slow carrier drift over 10+ min frames
   (this MVP relies on FFT-only coarse estimate; fine for short
   records, may need PLL refinement for live operation)
-- AM bit value decoding (200/500/800 ms duration thresholding) —
-  not needed for the PM time-frame channel, but needed if we ever
-  want to cross-check against the legacy AM time code
 - Chain-delay calibration for absolute UTC tier
 - SQLite writer / metrology service envelope
 """
@@ -58,11 +61,14 @@ from __future__ import annotations
 import logging
 import math
 from dataclasses import dataclass
+from datetime import datetime
 from typing import List, Optional, Sequence, Tuple
 
 import numpy as np
 
-from .wwvb_edge_fit import fit_second_edges
+from .wwvb_am_code import read_am_minute
+from .wwvb_edge_fit import EdgeFit, fit_second_edges
+from .wwvb_extended import EXTENDED_BITS, ExtendedSymbol, decode_extended
 from .wwvb_protocol import (
     FRAME_BITS,
     SYNC_T_BITS,
@@ -74,6 +80,8 @@ __all__ = [
     "DemodResult",
     "DetectedFrame",
     "amplitude_envelope",
+    "DetectedExtended",
+    "decode_extended_iq",
     "decode_iq",
     "estimate_carrier_offset",
     "extract_pm_bits",
@@ -399,6 +407,9 @@ class DetectedFrame:
     seconds_used: int = 0
     """Edges behind ``boundary_sample``; 0 when the fit was refused."""
 
+    am_minute: Optional[datetime] = None
+    """The minute the older AM code gives for this frame; None if unreadable."""
+
 
 @dataclass(frozen=True)
 class DemodResult:
@@ -479,6 +490,9 @@ def decode_iq(
             boundary_sample=fit.sample if fit else coarse,
             boundary_sigma_ms=fit.sigma_ms if fit else float("nan"),
             seconds_used=fit.seconds_used if fit else 0,
+            am_minute=read_am_minute(
+                corrected, fit.sample if fit else coarse, sample_rate,
+            ),
         ))
 
     return DemodResult(
@@ -488,6 +502,40 @@ def decode_iq(
         bits=bits,
         frames=frames,
     )
+
+
+@dataclass(frozen=True)
+class DetectedExtended:
+    """A six-minute symbol, and its on-time mark if the edge fit held."""
+
+    symbol: ExtendedSymbol
+    start_sample: float
+    """Sample index of the symbol's first second (coarse if ``fit`` is None)."""
+
+    fit: Optional[EdgeFit]
+
+
+def decode_extended_iq(
+    iq: np.ndarray, sample_rate: float,
+) -> Optional[DetectedExtended]:
+    """Look for a whole six-minute symbol in ``iq`` (over 360 s of it).
+
+    The carrier is taken as it comes, without an offset search: the symbol
+    needs the phase to hold for six minutes, which a GPSDO-locked receiver
+    gives (measured drift on AC0G-B4 and AC0G-SIGMA under 0.01 mHz).
+    """
+    grid = second_grid(amplitude_envelope(iq, sample_rate), sample_rate)
+    if grid.size < EXTENDED_BITS:
+        return None
+    period = int(round(sample_rate))
+    symbol = decode_extended(
+        extract_pm_bits(iq, np.append(grid, grid[-1] + period), sample_rate)
+    )
+    if symbol is None:
+        return None
+    coarse = float(grid[symbol.second_index])
+    fit = fit_second_edges(iq, coarse, sample_rate, EXTENDED_BITS)
+    return DetectedExtended(symbol, fit.sample if fit else coarse, fit)
 
 
 # =============================================================================

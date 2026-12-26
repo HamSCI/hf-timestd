@@ -3,8 +3,8 @@
 WWVB drops its power at the start of every second, whatever the second's AM
 bit.  The phase flip that carries the PM bit comes 100 ms later (NIST Enhanced
 WWVB Broadcast Format 1.01, section 2.2), so the carrier phase stays constant
-across the drop.  That lets us turn each second to a common phase, add the 60
-edges together, and fit one edge to the sum.
+across the drop.  That lets us undo each second's PM sign, add the 60 edges
+together, and fit one edge to the sum.
 
 Samples come from a GPSDO-locked receiver, so one second is ``sample_rate``
 samples and the 60 edges line up without a rate search.
@@ -37,7 +37,7 @@ _SEARCH_MS = 8.0
 #: Fewest usable seconds, and shallowest drop, that count as a WWVB edge.
 MIN_SECONDS = 20
 MIN_DROP = 0.3
-#: Refuse a fit poorer than this.  Turning each second to its own phase leaves
+#: Refuse a fit poorer than this.  Choosing each second's sign to suit leaves
 #: some power even in pure noise, and that fits an "edge" with a sigma near
 #: 0.7 ms; real minutes on B4 and SIGMA give about 0.01 ms.
 MAX_SIGMA_MS = 0.15
@@ -92,19 +92,21 @@ def fit_second_edges(
     # Two rounds: the first finds the edge, the second refits centred on it,
     # so the answer doesn't depend on how the coarse mark fell.
     for _ in range(2):
-        rows = []
+        segs = []
         for k in range(n_seconds):
             edge = centre + int(round(k * sample_rate))
             if edge - pre < 0 or edge + post > iq.size:
                 continue
-            seg = iq[edge - pre:edge + post]
-            phasor = seg[:high_end].mean()
-            mag = abs(phasor)
-            if mag > 0:
-                rows.append((seg * (np.conj(phasor) / mag)).real)
-        if len(rows) < MIN_SECONDS:
+            segs.append(iq[edge - pre:edge + post])
+        if len(segs) < MIN_SECONDS:
             return None
-        stack = np.asarray(rows, dtype=np.float64)
+        raw = np.asarray(segs)
+        # One carrier phase serves the whole minute; each second differs from
+        # it only by the PM bit's sign.  Squaring removes the sign.
+        phasors = raw[:, :high_end].mean(axis=1)
+        carrier = np.exp(-0.5j * np.angle((phasors ** 2).sum()))
+        sign = np.where((phasors * carrier).real < 0, -1.0, 1.0)
+        stack = (raw * carrier).real.astype(np.float64) * sign[:, None]
         # A static crash in one second would pull the mean; drop the noisiest.
         noise = stack[:, :high_end].std(axis=1)
         keep = noise <= 3.0 * np.median(noise)

@@ -361,6 +361,11 @@ AGC_POLICY_ENABLE = 0
 AGC_POLICY_GAIN_DB = 0.0
 
 
+#: Buffer long enough to hold a whole six-minute WWVB symbol when a decode pass
+#: runs up to 30 s after it ends.  About 13 MB at 4 kS/s.
+WWVB_EXTENDED_WINDOW_S = 400.0
+
+
 class CoreRecorderV2:
     """
     Core recorder V2: Uses ka9q-python RadiodStream and RadiodControl.
@@ -2123,7 +2128,9 @@ class CoreRecorderV2:
         """
         cfg = self._wwvb_config
         sample_rate = int(cfg.get('sample_rate', 24_000))
-        window_s = float(cfg.get('window_s', 90.0))
+        # Six-minute symbols need WWVB_EXTENDED_WINDOW_S; the one-minute
+        # decode reads only the newest window_s of this.
+        window_s = max(float(cfg.get('window_s', 90.0)), WWVB_EXTENDED_WINDOW_S)
         window_samples = int(window_s * sample_rate)
 
         if not self._wwvb_first_sample_logged:
@@ -2223,11 +2230,11 @@ class CoreRecorderV2:
         the buffer hasn't yet accumulated ``min_buffer_s`` worth of
         samples (a minute frame plus a few seconds of headroom).
         """
-        from .wwvb_demod import decode_iq
+        from .wwvb_demod import decode_extended_iq, decode_iq
         from .wwvb_fusion import (
             build_l1_row,
             estimate_snr_db,
-            frame_minute_is_plausible,
+            frame_is_credible,
         )
 
         cfg = self._wwvb_config
@@ -2235,6 +2242,8 @@ class CoreRecorderV2:
         decode_interval_s = float(cfg.get('decode_interval_s', 30.0))
         min_buffer_s = float(cfg.get('min_buffer_s', 65.0))
         min_decode_samples = int(min_buffer_s * sample_rate)
+        frame_samples = int(float(cfg.get('window_s', 90.0)) * sample_rate)
+        last_extended = None  # when we last logged a six-minute symbol
 
         logger.info(
             f"WWVB decode loop started: interval={decode_interval_s}s "
@@ -2253,11 +2262,38 @@ class CoreRecorderV2:
                         f"{min_buffer_s:.0f}s"
                     )
                     continue
-                iq = np.concatenate(list(self._wwvb_buf))
+                long_iq = np.concatenate(list(self._wwvb_buf))
                 # RTP timestamp of iq[0]; None if the buffer isn't anchored
                 # (no RTP provenance / post-discontinuity).  Captured under the
                 # lock so it stays consistent with the concatenated samples.
                 anchor_rtp = self._wwvb_anchor_rtp
+
+            # A six-minute symbol stays in the buffer for a pass or two after
+            # it ends; log it once.
+            try:
+                ext = decode_extended_iq(long_iq, sample_rate)
+            except Exception as exc:
+                logger.warning(f"WWVB six-minute decode failed: {exc}")
+                ext = None
+            if ext is not None and (
+                last_extended is None
+                or time.monotonic() - last_extended > 600.0
+            ):
+                last_extended = time.monotonic()
+                logger.info(
+                    f"WWVB six-minute symbol {ext.symbol.number}: "
+                    f"{ext.symbol.minute_of_day // 60:02d}:"
+                    f"{ext.symbol.minute_of_day % 60:02d} UTC "
+                    f"score={ext.symbol.score:.2f}"
+                )
+                if self._wwvb_ledger is not None:
+                    self._wwvb_ledger.record_extended(ts=now, detected=ext)
+
+            skip = max(0, long_iq.size - frame_samples)
+            iq = long_iq[skip:]
+            have = int(iq.size)
+            if anchor_rtp is not None:
+                anchor_rtp = (anchor_rtp + skip) & 0xFFFFFFFF
 
             mean_amp = float(np.abs(iq).mean())
             try:
@@ -2278,16 +2314,18 @@ class CoreRecorderV2:
             parity_ok = [f for f in result.frames if f.frame.parity_errors == 0]
             rejected = [f for f in result.frames if f.frame.parity_errors != 0]
 
-            # Layer 2 — the decoded minute must be near the time this receiver
-            # thinks it is.  Cheap, and decisive against the failure above.  The
-            # ±500 ms gate in build_l1_row cannot serve here: it needs an RTP
+            # Layer 2 — a second opinion.  If the older AM code spells the same
+            # minute, the frame stands on its own.  If it can't be read, the
+            # decoded minute must be near the time this receiver thinks it is.
+            # Cheap, and decisive against the failure above.  The ±500 ms gate
+            # in build_l1_row cannot serve here: it needs an RTP
             # anchor, so it only runs when feed_fusion is on, which left the
             # default ledger-only configuration undefended.
             accepted, implausible = [], []
             for _f in parity_ok:
                 target = (
                     accepted
-                    if frame_minute_is_plausible(_f.frame.minute_of_frame, now=now)
+                    if frame_is_credible(_f, now=now)
                     else implausible
                 )
                 target.append(_f)
@@ -2327,6 +2365,12 @@ class CoreRecorderV2:
                         inverted_polarity=f.inverted_polarity,
                         mean_amp=mean_amp,
                         plausible=_plausible,
+                        am_agrees=(
+                            None if f.am_minute is None
+                            else f.am_minute == f.frame.minute_of_frame
+                        ),
+                        edge_sigma_ms=f.boundary_sigma_ms,
+                        edges_used=f.seconds_used,
                     )
 
             # --- Layer 4: feed accepted minutes into the Fusion source pool ---

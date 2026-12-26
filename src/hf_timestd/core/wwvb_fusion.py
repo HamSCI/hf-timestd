@@ -119,6 +119,19 @@ def frame_minute_is_plausible(
     return abs((minute_of_frame - now).total_seconds()) <= max_skew_s
 
 
+def frame_is_credible(detected_frame, *, now: datetime) -> bool:
+    """Do we believe this decoded minute?
+
+    The AM code decides when it can be read: it shares no bits with the phase
+    code, so agreement needs no clock and disagreement condemns the frame.
+    Only when it can't be read do we fall back on the host clock's rough check.
+    """
+    minute = detected_frame.frame.minute_of_frame
+    if detected_frame.am_minute is not None:
+        return detected_frame.am_minute == minute
+    return frame_minute_is_plausible(minute, now=now)
+
+
 def compute_timing_error_ms(
     *,
     arrival_utc_s: float,
@@ -165,7 +178,7 @@ def build_l1_row(
     """Build one ``L1_metrology_measurements`` row dict for a decoded frame.
 
     Returns ``None`` (caller skips the row) when the frame cannot be turned into
-    a trustworthy timing measurement: no RTP anchor, no boundary sample, the
+    a trustworthy timing measurement: no RTP anchor, no fitted edge, the
     rtp->utc mapping is unavailable, or the implied clock error is implausible.
 
     The returned dict is what ``SqliteDataProductWriter.write_measurement``
@@ -176,6 +189,11 @@ def build_l1_row(
         return None
     boundary_sample = getattr(detected_frame, "boundary_sample", float("nan"))
     if boundary_sample is None or math.isnan(boundary_sample):
+        return None
+
+    # Weak minutes can decode although the edge fit refused them.  Their coarse
+    # mark can miss by tens of milliseconds: they tell the minute, not the time.
+    if getattr(detected_frame, "seconds_used", 0) == 0:
         return None
 
     # The mark falls between samples.  RTP counts whole samples, so map the
@@ -242,6 +260,7 @@ __all__ = [
     "WWVB_BROADCAST_ID",
     "WWVB_MAX_PLAUSIBLE_TIMING_ERROR_MS",
     "estimate_snr_db",
+    "frame_is_credible",
     "compute_timing_error_ms",
     "build_l1_row",
     "leap_notice_from_frame",
