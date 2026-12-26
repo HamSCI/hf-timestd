@@ -1,14 +1,10 @@
 # WWVB integration: closing the daytime/nighttime coverage gap
 
-**Status (2026-06-15):** Layers 1–5 plus the reception ledger landed.
-Layer 4 (Fusion ingestion) is now **implemented but gated OFF** behind
-`[wwvb] feed_fusion`, pending a nighttime live-signal validation run of
-`scripts/wwvb_live_tap.py` from AC0G's RX-888 + existing HF antenna chain
-and a propagation-delay calibration pass.  Until both are done WWVB stays
-out of the chrony-disciplining path; an uncalibrated source is graded
-MARGINAL even when enabled, so the combiner down-weights it.  The
-as-built Layer-4 design is documented in §11.  Unit coverage: **95 WWVB
-tests** (protocol 72, demod 10, fusion 13).
+**Status (2026-12-26):** The recorder receives, decodes and logs WWVB.
+Six hours of reception at two stations, measured against GPS, back the
+decoder (§8).  Fusion can take WWVB (§11), but the setting that allows it,
+`[wwvb] feed_fusion`, stands off by default.  An uncalibrated WWVB carries
+the grade MARGINAL, so fusion gives it little weight.
 
 **Companion documents:**
 - `METROLOGY.md` §4.5–§4.6 — timing-authority hierarchy and why
@@ -231,7 +227,7 @@ test consciously.
 
 ---
 
-## 5. Layer 3 — DSP decoder (DONE; live-validated against synthesized only)
+## 5. Layer 3 — DSP decoder (DONE; measured on live signal, §8)
 
 `src/hf_timestd/core/wwvb_demod.py` (~360 lines after cleanup).
 
@@ -245,7 +241,7 @@ with carrier offset, per-second IQ, per-second bits, and a list of
 ```
 IQ → carrier offset estimate → carrier correction
    → AM envelope smoothing
-   → second-boundary detection (with backward extrapolation)
+   → one-second fold, which places every second at once
    → per-second mean IQ over guaranteed-high-amp window
    → BPSK bit clustering (polarity-resolving)
    → sync correlation (sync_T, max 1 error)
@@ -276,21 +272,36 @@ A short (~5 ms) boxcar moving average over `|IQ|`.  Suppresses
 sample-level noise while preserving the 200/500/800 ms-class
 amplitude transitions.
 
-### 5.3 Second-boundary detection — `find_second_boundaries()`
+### 5.3 Finding the seconds — `second_grid()`
 
-WWVB drops carrier amplitude at the start of every second for
-200 ms (AM "0"), 500 ms (AM "1"), or 800 ms (marker).  The
-**leading falling edge** is the on-time mark per NIST §2.2.
+WWVB drops its power at the start of every second, for 200 ms (AM "0"),
+500 ms (AM "1") or 800 ms (marker).  That drop marks the second (NIST
+§2.2).  The receiver runs from a GPSDO, so one second always spans the same
+number of samples.  We fold the envelope at one second, find the drop once,
+and place every second from that single result.  A missed drop can't shift
+the bits that follow it.
 
-We find falling-edge crossings of the envelope below
-`0.7 × median(envelope)`, enforce a refractory window of 0.85 s to
-suppress noise duplicates, and then **extrapolate backward**: when
-the signal starts inside an AM-low window (sample 0 is in the
-low-amp phase), there's no falling edge at sample 0 to detect, so
-the bit stream gets shifted by one relative to sync_T.  Fix: after
-we have ≥ 2 visible falling edges we infer the 1-Hz period (median
-spacing) and project backward to sample 0.  Crucial — without it
-sync_T never matches.
+### 5.3.1 Timing the minute — `fit_second_edges()`
+
+The phase flip that carries the PM bit comes 100 ms after the drop, so the
+carrier phase holds steady across the drop itself.  We undo each second's
+PM sign, add the minute's 60 drops together, and fit one edge to the sum.
+The fit gives its own uncertainty.  When the signal is too weak for a fit
+better than 0.15 ms, the minute still tells which minute it is, but it
+gives no time and never reaches fusion.
+
+### 5.3.2 A second opinion — `read_am_minute()`
+
+The older AM code spells the same minute with none of the phase code's
+bits.  When we can read it, it decides whether to believe the minute.  When
+we can't, the decoded minute must lie near the station's own clock.
+
+### 5.3.3 Six-minute symbols — `decode_extended_iq()`
+
+Twice an hour, from minute 10 and minute 40, WWVB sends one six-minute
+symbol in place of six ordinary minutes (NIST §7).  `wwvb_extended` holds
+all 124 of them.  Each names a time of day and no date.  The recorder logs
+them and nothing else uses them.
 
 ### 5.4 Per-second PM bit extraction — `extract_pm_bits()`
 
@@ -329,15 +340,9 @@ files).
 
 ### What's NOT done (the limits of the MVP)
 
-- **Costas-loop refinement.**  The FFT-only carrier estimator is
-  accurate for stable signal but not for sky-wave phase wandering
-  over many minutes.  When the live tap (§7) reports `frames=0`
-  with strong `mean|iq|`, this is the upgrade.
-- **AM-bit value decoding.**  We use the AM envelope only for
-  second-boundary timing; the 200/500/800 ms duration that encodes
-  the legacy AM time bit is unused.  Adding it would let us
-  cross-check the PM time word against the legacy AM time word per
-  minute (catches Hamming mis-corrections).
+- **Costas loop.**  Not needed on these receivers.  Their GPSDO holds the
+  carrier steady enough for one phase to serve a whole minute, and for a
+  six-minute symbol to decode with no carrier search.
 - **Chain-delay calibration.**  Sky-wave propagation delay
   (~3–10 ms, diurnally varying with terminator transitions) is
   the chain-delay analog of T6's fixed value.  Currently the
@@ -503,21 +508,53 @@ The tap is the simplest practical way to characterize when WWVB is
 usable from EM38ww (AC0G's grid).  A continuous log over 24 hours,
 post-processed, gives a per-hour decodability map.
 
-**Hypothesis (to be tested):** WWVB at AC0G follows the typical
-continental US LF reception curve:
+**Measured, 2026-12-26, 12:48-18:48 UTC.**  We recorded AC0G-B4 and
+AC0G-SIGMA together for six hours, from the end of the night to midday.
+Both sit at the same site.  T6 stayed authoritative at both throughout, so
+GPS gives the true time of each edge.  No packets were lost.
 
-| Local time (CDT) | Expected `mean|iq|` | Expected `frames=` |
+Every minute that carries an ordinary frame, 286 at each station:
+
+| | B4 | SIGMA |
 |---|---|---|
-| 12:00 (noon) | ~ 1–3 × 10⁻⁶ | 0 (D-layer absorbed) |
-| 18:00 | 1 × 10⁻⁵ rising | 0–intermittent |
-| 21:00 (post-sunset) | 5 × 10⁻⁵ rising | intermittent |
-| 00:00 (midnight) | 1–5 × 10⁻⁴ | 1 per decode pass |
-| 04:00 (peak nighttime) | 5 × 10⁻⁴ + | 1 per decode pass |
-| 07:00 (post-sunrise) | dropping back to noise | dropping to 0 |
+| Right minute decoded | 271 | 285 |
+| Wrong minute decoded | 1 | 0 |
+| Minutes that also gave a time | 224 | 250 |
+| Spread of those times (1 sd) | 72 us | 79 us |
+| Six-minute symbols read correctly | 12 of 12 | 12 of 12 |
+| Right minute, decoder before this change | 164 | 197 |
+| Wrong minute, decoder before this change | 46 | 15 |
 
-Sunrise / sunset terminator transitions are usually visible as
-sharp SNR changes over ~30 min as the D-layer forms or dissolves.
-That'll show up in the `mean|iq|` track.
+The one wrong minute failed its parity check and gave no edge, so it could not
+have reached fusion.
+
+What the hours show:
+
+- **Night (12:48-13:00).**  Arrival 4.08 ms after the second, steady to 6 us
+  from minute to minute.
+- **Sunrise (about 14:00-15:15).**  The signal falls 14 to 17 dB below its
+  night level.  B4 gave no usable time from 13:57 to 15:15, and SIGMA
+  lost about two thirds of its times between 14:00 and 15:15.  SIGMA still read all but one minute.
+  Sunrise reached the receivers near 13:27 and the transmitter near 14:21.
+- **Day (16:00-18:48).**  Arrival 4.01 ms, spread 56 us at B4 and
+  33 us at SIGMA.  The signal stays 11 to 12 dB below its night level and
+  every minute decodes.
+
+The arrival moves about 70 us earlier from night to day, alike at both
+stations.  The minute-to-minute scatter does not agree between them
+(correlation 0.05).  Noise at each receiver could produce that; a shared change
+in the path could not.
+
+The 4 ms holds the path delay, the receiver's filter delay, and the small
+constant described in `wwvb_edge_fit`.  We have not separated them.
+
+**What this run leaves open.**  It covers one morning.  It holds only ten
+minutes of full night, and no sunset, summer or disturbed day.  The two
+stations share a site, so it says nothing about other distances.
+
+In the sunrise fade the AM code misread five minutes at B4 that the phase
+code had right.  The recorder would refuse those five.  None had an edge
+fit, so refusing them costs no timing.
 
 **What this tells us operationally:**
 
@@ -543,14 +580,10 @@ That'll show up in the `mean|iq|` track.
 
 In rough dependency order:
 
-1. **Nighttime live-tap run.**  Confirms Layer 3 works on real
-   signal; gates everything below.  No code change.  Just queue
-   the tap during a nighttime window (recommended 03–09 UTC at
-   AC0G ≈ 22:00–04:00 local CDT) and check the log.
+1. **Live signal.**  ✅ **DONE (2026-12-26)** for one morning at one site; §8
+   says what remains.
 
-2. **Costas-loop refinement** if the FFT-only carrier estimate
-   doesn't hold up on sky-wave wander.  This is the most likely
-   place the live test fails first.
+2. **Costas loop.**  Dropped.  §5 gives the reason.
 
 3. **Propagation-delay calibration.**  ⏳ **PARTIAL.**  The nominal LF
    delay model (`wwvb_propagation.py`) and a GPS-learned override hook
@@ -558,7 +591,8 @@ In rough dependency order:
    still TODO is the *learning pass* itself — using GPS-disciplined
    wallclock as ground truth to estimate the per-decoded-minute sky-wave
    delay (slowly-varying / diurnal, a temporal model not a fixed
-   constant).  Until it runs, WWVB is graded MARGINAL.
+   constant).  Until it runs, WWVB is graded MARGINAL.  §8 measured about
+   70 us between night and day at EM38ww.
 
 4. **Layer 4: Fusion ingestion writer.**  ✅ **DONE (2026-06-15,
    gated off) — see §11.**  The decoded frame is turned into an L1
@@ -573,14 +607,9 @@ In rough dependency order:
    reception ledger (`wwvb_ledger.py`).  Layer 4 adds the RTP-anchored
    buffer and the optional L1 writer on top of this consumer.
 
-6. **NIST §7 extended (6-minute) symbols** for low-SNR reception.
-   124 PRBS sequences at half-hour boundaries, 10× link-budget
-   gain.  Needs a clean source for the LFSR reference sequences
-   (PDF text-extraction dropped bits).
+6. **NIST §7 extended (6-minute) symbols.**  ✅ **DONE.**  §5.3.3.
 
-7. **Optional: AM-bit value decoder** for per-minute cross-check
-   of the PM time word against the legacy AM time word.  Catches
-   Hamming mis-corrections.
+7. **AM code cross-check.**  ✅ **DONE.**  §5.3.2.
 
 8. **Long-term reception logger** (§8).  Companion tool that
    writes one structured row per decode pass (timestamp, mean|iq|,
@@ -615,6 +644,9 @@ In rough dependency order:
 - `src/hf_timestd/core/wwvb_protocol.py` (Layer 2)
 - `src/hf_timestd/core/wwvb_demod.py` (Layer 3; now also exposes
   `DetectedFrame.boundary_sample`)
+- `src/hf_timestd/core/wwvb_edge_fit.py` (Layer 3 minute timing)
+- `src/hf_timestd/core/wwvb_am_code.py` (Layer 3 AM cross-check)
+- `src/hf_timestd/core/wwvb_extended.py` (Layer 3 six-minute symbols)
 - `src/hf_timestd/core/wwvb_ledger.py` (Layer 8 reception ledger)
 - `src/hf_timestd/core/wwvb_propagation.py` (Layer 4 LF delay model)
 - `src/hf_timestd/core/wwvb_fusion.py` (Layer 4 timing arithmetic + L1 row)
