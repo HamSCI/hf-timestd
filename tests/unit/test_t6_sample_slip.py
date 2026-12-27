@@ -18,22 +18,33 @@ RATES = {129_600_000: 45_375_000, 64_800_000: 19_425_000}
 FULL = 129_600_000
 
 
-def pilot(seconds, adc=FULL, slips=(), noise=0.007, hz=0.0, seed=0, amp=1.0):
-    """``slips``: (time_s, samples_lost) pairs."""
-    n = np.arange(int(seconds * SR), dtype=float)
-    lost = np.zeros(n.size)
-    for t, count in slips:
-        lost[int(t * SR):] += count
-    when = n / SR + lost / adc
-    x = np.mod(when - 0.3137, 1.0)
-    side = np.where(np.floor(when - 0.3137).astype(int) % 2 == 0, 1.0, -1.0)
-    d = np.where(x < 0.5, x, x - 1.0)                 # time from the nearest edge
-    rising = np.where(x < 0.5, side, -side)
-    data = rising * np.tanh(d * 40_000)               # narrow enough for 96 kHz to carry
-    ph = 2 * np.pi * ((RATES[adc] * lost / adc) % 1.0 + hz * n / SR) + 0.7
+def pilot(seconds, adc=FULL, slips=(), noise=0.007, hz=0.0, seed=0, amp=1.0, block=2 ** 20):
+    """``slips``: (time_s, samples_lost) pairs.
+
+    Built ``block`` samples at a time: whole-signal arrays took 4.4 GB for the
+    420 s pilot.  The blocks draw the same noise in the same order, so the
+    signal does not depend on ``block``."""
+    size = int(seconds * SR)
     rng = np.random.default_rng(seed)
-    e = noise * (rng.standard_normal(n.size) + 1j * rng.standard_normal(n.size))
-    return (amp * (data * np.exp(1j * ph) + e)).astype(np.complex64)
+    e_re = np.empty(size)                             # all real parts draw first
+    for i in range(0, size, block):
+        e_re[i:i + block] = rng.standard_normal(min(block, size - i))
+    out = np.empty(size, dtype=np.complex64)
+    for i in range(0, size, block):
+        n = np.arange(i, min(i + block, size), dtype=float)
+        lost = np.zeros(n.size)
+        for t, count in slips:
+            lost[max(int(t * SR) - i, 0):] += count
+        when = n / SR + lost / adc
+        x = np.mod(when - 0.3137, 1.0)
+        side = np.where(np.floor(when - 0.3137).astype(int) % 2 == 0, 1.0, -1.0)
+        d = np.where(x < 0.5, x, x - 1.0)             # time from the nearest edge
+        rising = np.where(x < 0.5, side, -side)
+        data = rising * np.tanh(d * 40_000)           # narrow enough for 96 kHz to carry
+        ph = 2 * np.pi * ((RATES[adc] * lost / adc) % 1.0 + hz * n / SR) + 0.7
+        e = noise * (e_re[i:i + block] + 1j * rng.standard_normal(n.size))
+        out[i:i + block] = amp * (data * np.exp(1j * ph) + e)
+    return out
 
 
 def feed(det, x, rtp=2 ** 32 - 20 * SR):
