@@ -4,6 +4,14 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed — a radiod restart no longer hangs the core recorder
+
+When a channel fell silent, its health monitor took the channel's lock and
+stopped the old stream.  Stopping delivers the stream's last batch, and that
+delivery waited for the same lock on the same thread.  The status writer then
+waited behind it until systemd's watchdog killed the recorder 3 minutes later.
+The lock is now re-entrant.
+
 ### Fixed — a radiod restart withdraws the T6 anchor at once
 
 A T6 anchor maps one RTP counter to UTC, and radiod starts a new counter each

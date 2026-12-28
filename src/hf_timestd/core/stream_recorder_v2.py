@@ -263,7 +263,13 @@ class StreamRecorderV2:
         
         # State
         self.state = StreamRecorderState.IDLE
-        self._lock = threading.Lock()
+        # Re-entrant: the health monitor holds it across _create_channel,
+        # which stops the old stream, and RadiodStream.stop() delivers its
+        # last batch through _handle_samples on this same thread.  With a
+        # plain Lock each such channel hung on itself, get_stats() then hung
+        # the main thread, and systemd's watchdog killed the recorder 3 min
+        # after radiod restarted (AC0G-B2 2026-12-28, twice).
+        self._lock = threading.RLock()
         
         # RadiodStream instance (created on start in legacy per-channel mode).
         # When register_with(multi) is used instead of start(), this stays None
