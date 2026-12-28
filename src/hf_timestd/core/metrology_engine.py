@@ -1519,6 +1519,13 @@ class MetrologyEngine:
         # spec §5 feed-back); reset before the per-station loop below.
         self.edge_results_this_minute = []
 
+        # What the service writes for this minute.  Cleared here so that no
+        # return path leaves an earlier minute's results behind to be written
+        # again under this minute's time.
+        self._last_tick_results = None
+        self._decoder_comparison_data = None
+        self._last_rtp_attempts = None
+
         # Derive the minute boundary from the authoritative timing source
         # (M-M6).  `system_time` is the writer's start-of-buffer wall-clock
         # estimate from its OWN (possibly stale) GPS/RTP mapping; if a
@@ -2019,6 +2026,8 @@ class MetrologyEngine:
         # The per-second correlator produces dicts; downstream needs ToneDetectionResult.
         if not measurements:
             logger.debug(f"{self.channel_name}: No signals detected at expected times")
+            # The rejected attempts are still evidence; see the end of this method.
+            self._last_rtp_attempts = all_attempts if all_attempts else None
             self._note_geometry_rejections({}, 0)
             return []
         

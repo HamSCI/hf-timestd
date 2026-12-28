@@ -4,6 +4,15 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed — a minute without a detection no longer repeats the last one
+
+When no tone was detected, the metrology engine returned early and kept the
+results of the last minute that had one.  The service wrote them again under the
+new minute's time: rows in `L2_detection_attempts`, `L2_tick_phase` and the
+tone-correlator rows of `L1_all_arrivals`.  Such a minute now writes its own
+rejected attempts and no tick-phase rows.  In older data, a detection-attempt
+row whose `utc_second` lies outside its own minute is a repeat.
+
 ### Added — T3 with and without WWVB, side by side on record
 
 Once a minute the recorder combines T3's channels twice, without WWVB and with
