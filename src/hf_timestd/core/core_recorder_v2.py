@@ -1150,6 +1150,10 @@ class CoreRecorderV2:
         self._wwvb_decode_stop = threading.Event()
         self._wwvb_first_sample_logged = False
         self._wwvb_ledger = None  # created lazily in _start_wwvb_stream
+        # T3 with and without WWVB, on record only (wwvb_t3_shadow.py).
+        self._wwvb_t3_shadow = None
+        self._wwvb_counter_map: Optional[CounterMap] = None
+        self._wwvb_status_wired = False
 
         self.ntp_status_lock = threading.Lock()
 
@@ -1452,6 +1456,8 @@ class CoreRecorderV2:
             items = list(self.recorders.items())
             if self._t6_channel_info is not None:
                 items.append(("T6", None))
+            if getattr(self, "_wwvb_t3_shadow", None) is not None:
+                items.append(("WWVB", None))
             n = len(items)
             if not n:
                 return
@@ -1477,6 +1483,11 @@ class CoreRecorderV2:
             logger.exception("counter map refresh failed")
 
     def _refresh_one_counter_map(self, desc, rec, time_left_s: float) -> None:
+        if desc == "WWVB" and rec is None:
+            ci = self._wwvb_channel_info
+            self._wwvb_counter_map = self._counter_probe.refresh(
+                "WWVB", ci.ssrc, ci.sample_rate, time_left_s=time_left_s)
+            return
         if rec is None:
             ci = self._t6_channel_info
             self._t6_counter_map = self._counter_probe.refresh(
@@ -2025,9 +2036,15 @@ class CoreRecorderV2:
 
             self._wwvb_ledger = WwvbLedger(ledger_dir)
 
-            # Layer 4: optional Fusion source-pool feed (default off — gated
-            # on [wwvb] feed_fusion because it reaches the chrony-disciplining
-            # path).  Best-effort; failure leaves WWVB ledger-only.
+            # T3 with and without WWVB, side by side on record.  Feeds
+            # nothing, so it runs wherever WWVB decodes.
+            try:
+                self._setup_wwvb_t3_shadow(channel_info)
+            except Exception as exc:
+                logger.warning(f"WWVB T3 shadow setup failed; no shadow rows: {exc}")
+
+            # Layer 4: optional L1 rows ([wwvb] feed_fusion, default off).
+            # Best-effort; failure leaves WWVB ledger-only.
             if cfg.get('feed_fusion', False):
                 try:
                     self._setup_wwvb_fusion_feed(channel_info, desc)
@@ -2068,14 +2085,99 @@ class CoreRecorderV2:
                 self._wwvb_ledger.close()
                 self._wwvb_ledger = None
 
+    def _wwvb_receiver_location(self):
+        """``(lat, lon)`` for the WWVB path, or None when unknown.
+        Explicit lat/lon wins, else the Maidenhead grid."""
+        from hamsci_dsp.geometry import grid_to_latlon
+        lat = self.station_config.get('latitude')
+        lon = self.station_config.get('longitude')
+        if not lat or not lon:  # None or 0.0 placeholder
+            grid = (self.station_config.get('grid_square') or '').strip()
+            if len(grid) >= 4:
+                lat, lon = grid_to_latlon(grid)
+        return (float(lat), float(lon)) if lat and lon else None
+
+    def _wire_wwvb_status(self, channel_info) -> None:
+        """Keep the WWVB channel's GPS_TIME / RTP_TIMESNAP pair fresh, and
+        restart-aware, through radiod's STATUS listener, as T6 does.  The
+        shadow and the L1 feed both need it; the first caller wires it."""
+        if getattr(self, '_wwvb_status_wired', False):
+            return
+        control = getattr(self, 'control', None)
+        start_fn = getattr(control, 'start_status_listener', None) if control else None
+        if start_fn is None or not getattr(channel_info, 'ssrc', 0):
+            return
+        try:
+            start_fn().register_channel(channel_info)
+            self._wwvb_status_wired = True
+            logger.info(
+                f"WWVB channel SSRC {channel_info.ssrc:08x} wired to radiod "
+                f"STATUS listener — gps_time/rtp_timesnap refresh per broadcast"
+            )
+        except Exception as exc:
+            logger.warning(f"WWVB STATUS-listener wiring failed: {exc}")
+
+    def _setup_wwvb_t3_shadow(self, channel_info) -> None:
+        """Build the with-and-without-WWVB record of T3 ([wwvb] t3_shadow,
+        default on; [timing.t3_shadow] names the directory and retention,
+        and its enabled = false turns this off too)."""
+        timing = self.config.get('timing') or {}
+        t3s = timing.get('t3_shadow') if isinstance(timing.get('t3_shadow'), dict) else {}
+        for table, value in (('wwvb', self._wwvb_config.get('t3_shadow', True)),
+                             ('timing.t3_shadow', t3s.get('enabled', True))):
+            if value is False or str(value).strip().lower() == 'false':
+                logger.info(f"[{table}] turns the WWVB T3 shadow off")
+                return
+        where = self._wwvb_receiver_location()
+        if where is None:
+            logger.warning(
+                "WWVB T3 shadow needs the receiver location (set [station] "
+                "latitude/longitude or grid_square); no shadow rows")
+            return
+        from .registration_store import RegistrationStore
+        from .t3_shadow_record import T3ShadowRecord
+        from .wwvb_t3_shadow import STREAM, WwvbT3Shadow
+        self._wire_wwvb_status(channel_info)
+        self._wwvb_t3_shadow = WwvbT3Shadow(
+            T3ShadowRecord(
+                STREAM, Path(t3s.get('directory') or T3ShadowRecord.DEFAULT_DIR),
+                int(t3s.get('retention_days', 14))),
+            RegistrationStore(), *where)
+        logger.info("WWVB T3 shadow on: T3 with and without WWVB, on record "
+                    "only; T3 publishes the answer without it")
+
+    def _note_wwvb_t3_shadow(self, frame, anchor_rtp, sample_rate: float) -> None:
+        """Hand one accepted WWVB minute to the shadow.  Never raises."""
+        shadow = getattr(self, '_wwvb_t3_shadow', None)
+        if shadow is None:
+            return
+        try:
+            from .counter_epoch_tracker import map_fits_raw_pair
+            gps, snap = read_anchor_pair(self._wwvb_channel_info) or (None, None)
+            cmap = getattr(self, '_wwvb_counter_map', None)
+            # The map refreshes once a minute, the raw pair follows radiod at
+            # once: a map that does not fit it belongs to an ended run.
+            if not map_fits_raw_pair(cmap, gps, snap):
+                return
+            anchor = getattr(self, '_t6_native_anchor', None)
+            shadow.observe(
+                frame, anchor_rtp=anchor_rtp, sample_rate=sample_rate,
+                wwvb_map=cmap, t6_anchor=anchor,
+                t6_map=self._t6_map_for_anchor(
+                    anchor, getattr(self, '_t6_counter_map', None)),
+                t6_authoritative=self._t6_anchor_is_authoritative())
+        except Exception as exc:  # noqa: BLE001 — never disturb recording
+            logger.debug(f"WWVB T3 shadow skipped a minute: {exc!r}")
+
     def _setup_wwvb_fusion_feed(self, channel_info, channel_name):
         """Wire the L1 metrology writer + RTP->UTC closure so accepted WWVB
-        minutes can join the Fusion source pool (Layer 4).
+        minutes reach the station's L1 rows (Layer 4).
 
         Writes ``L1_metrology_measurements`` rows into the phase2 channel
-        directory (``<data_root>/phase2/<channel_name>``) so the central
-        ``timestd-fusion`` service discovers WWVB_60 as a source alongside the
-        HF channels.  ``raw_toa_ms`` carries the WWVB ``timing_error_ms``
+        directory (``<data_root>/phase2/<channel_name>``), where displays and
+        analysis read them.  ``timestd-fusion`` leaves WWVB out by rule
+        (``_discover_channels``) until the T3 shadow shows it helps.
+        ``raw_toa_ms`` carries the WWVB ``timing_error_ms``
         (D_clock); see ``wwvb_fusion.build_l1_row`` for the timing convention.
 
         Raises on misconfiguration; the caller treats any failure as
@@ -2088,24 +2190,16 @@ class CoreRecorderV2:
         # exception here as "stay ledger-only", so a relative import made feed_fusion
         # impossible to enable while logging only a warning (AC0G-B4, 2026-08-19).
         from hf_timestd.data_product_registry import DataProductRegistry
-        from hamsci_dsp.geometry import grid_to_latlon
 
-        # Receiver location: explicit lat/lon wins, else Maidenhead grid.
-        lat = self.station_config.get('latitude')
-        lon = self.station_config.get('longitude')
-        if not lat or not lon:  # None or 0.0 placeholder
-            grid = (self.station_config.get('grid_square') or '').strip()
-            if len(grid) >= 4:
-                lat, lon = grid_to_latlon(grid)
-        if not lat or not lon:
+        where = self._wwvb_receiver_location()
+        if where is None:
             logger.warning(
                 "WWVB feed_fusion enabled but receiver location unknown "
                 "(set [station] latitude/longitude or grid_square); staying "
                 "ledger-only"
             )
             return
-        self._wwvb_rx_lat = float(lat)
-        self._wwvb_rx_lon = float(lon)
+        self._wwvb_rx_lat, self._wwvb_rx_lon = where
 
         # radiod's clock is independent of this host (radiod may run on another
         # machine) but its RTP timeline is GPSDO-disciplined.  Keep the
@@ -2114,17 +2208,7 @@ class CoreRecorderV2:
         # The listener picks up a new snapshot whenever radiod restarts or
         # re-snaps, which is what keeps the RTP->UTC mapping in the correct
         # counter space across a discontinuity.
-        control = getattr(self, 'control', None)
-        start_fn = getattr(control, 'start_status_listener', None) if control else None
-        if start_fn is not None and getattr(channel_info, 'ssrc', 0):
-            try:
-                start_fn().register_channel(channel_info)
-                logger.info(
-                    f"WWVB channel SSRC {channel_info.ssrc:08x} wired to radiod "
-                    f"STATUS listener — gps_time/rtp_timesnap refresh per broadcast"
-                )
-            except Exception as exc:
-                logger.warning(f"WWVB STATUS-listener wiring failed: {exc}")
+        self._wire_wwvb_status(channel_info)
 
         # RTP -> receiver UTC seconds via radiod's GPSDO snapshot, NOT the host
         # wall clock.  Per ARCHITECTURE.md §2 / ARCHITECTURE-FIRST-PRINCIPLES
@@ -2446,7 +2530,11 @@ class CoreRecorderV2:
                         edges_used=f.seconds_used,
                     )
 
-            # --- Layer 4: feed accepted minutes into the Fusion source pool ---
+            # T3 with and without this minute, on record only.
+            for f in accepted:
+                self._note_wwvb_t3_shadow(f, anchor_rtp, sample_rate)
+
+            # --- Layer 4: accepted minutes become L1 rows ---
             # Each accepted frame becomes an L1 metrology row whose raw_toa_ms
             # carries timing_error_ms (D_clock).  Gated: writer is None unless
             # [wwvb] feed_fusion is enabled and the feed wired up successfully.
