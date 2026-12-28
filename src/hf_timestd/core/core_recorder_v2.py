@@ -1369,6 +1369,7 @@ class CoreRecorderV2:
             while self.running:
                 time.sleep(1)
                 now = time.time()
+                self._revive_side_channels()
 
                 # Update NTP status (every 10 seconds)
                 if now - last_status_time >= 10:
@@ -1807,6 +1808,73 @@ class CoreRecorderV2:
             logger.error(f"Failed to initialize channels: {e}", exc_info=True)
             return False
 
+    #: Silence after which T6's or WWVB's channel is asked for again.
+    SIDE_CHANNEL_SILENCE_S = 15.0
+    #: At least this long between two requests for one channel.
+    SIDE_CHANNEL_RETRY_S = 30.0
+
+    def _watch_side_channel(self, name: str, request: dict) -> None:
+        """Remember how to ask radiod for ``name``'s channel again."""
+        watch = getattr(self, '_side_channels', None)
+        if watch is None:
+            watch = self._side_channels = {}
+        watch[name] = {'request': request, 'last': time.monotonic(),
+                       'tried': None, 'attempts': 0, 'thread': None}
+
+    def _side_channel_heard(self, name: str) -> None:
+        """A batch arrived on ``name``.  Hot path; never raises."""
+        w = (getattr(self, '_side_channels', None) or {}).get(name)
+        if w is None:
+            return
+        w['last'] = time.monotonic()
+        if w['attempts']:
+            logger.info("%s: samples again after %d channel request(s)",
+                        name, w['attempts'])
+            w['attempts'] = 0
+
+    def _revive_side_channels(self) -> None:
+        """Ask radiod again for a T6 or WWVB channel that went silent.
+
+        A restarted radiod has forgotten both.  The archive channels have a
+        health monitor each; these two had none, and came back only because
+        the recorder itself hung and was killed (AC0G-B2 2026-12-28).
+
+        The stream's socket still listens on the same group for the same
+        SSRC, and the STATUS listener refreshes the ChannelInfo in place, so
+        the request is all that is missing.  It runs on its own thread:
+        ensure_channel waits up to 30 s for a radiod that is down."""
+        now = time.monotonic()
+        for name, w in (getattr(self, '_side_channels', None) or {}).items():
+            if now - w['last'] < self.SIDE_CHANNEL_SILENCE_S:
+                continue
+            if w['thread'] is not None and w['thread'].is_alive():
+                continue
+            if (w['tried'] is not None
+                    and now - w['tried'] < self.SIDE_CHANNEL_RETRY_S):
+                continue
+            w['tried'] = now
+            w['attempts'] += 1
+            # Once as it starts, then about every 10 min while it lasts.
+            loud = w['attempts'] % 20 == 1
+            if loud:
+                logger.warning(
+                    "%s: no samples for %.0f s; asking radiod for its channel "
+                    "again (request %d; radiod may have restarted)",
+                    name, now - w['last'], w['attempts'])
+            w['thread'] = threading.Thread(
+                target=self._request_side_channel,
+                args=(name, w['request'], loud),
+                name=f"Revive-{name}", daemon=True)
+            w['thread'].start()
+
+    def _request_side_channel(self, name: str, request: dict,
+                              loud: bool) -> None:
+        try:
+            self.control.ensure_channel(**request)
+        except Exception as exc:  # noqa: BLE001 -- the next tick retries
+            if loud:
+                logger.warning("%s: channel request failed: %s", name, exc)
+
     def _start_t6_stream(self):
         """Provision the BPSK PPS channel (no archive) on a dedicated
         RadiodStream, isolated from the archive channels.
@@ -1860,7 +1928,7 @@ class CoreRecorderV2:
 
         # Dedicated RadiodStream + per-channel UDP socket.
         try:
-            channel_info = self.control.ensure_channel(
+            request = dict(
                 frequency_hz=freq_hz,
                 preset='iq',
                 sample_rate=sr,
@@ -1875,6 +1943,7 @@ class CoreRecorderV2:
                 # Self-destruct timer; CoreRecorderV2 keeps it refreshed.
                 lifetime=RADIOD_LIFETIME_FRAMES,
             )
+            channel_info = self.control.ensure_channel(**request)
             self._t6_channel_info = channel_info
             if channel_info is not None and getattr(channel_info, 'ssrc', 0):
                 self._lifetime_entries.append((self.control, channel_info.ssrc))
@@ -1911,6 +1980,7 @@ class CoreRecorderV2:
                 # without affecting steady-state latency.
                 resequence_buffer_size=256,
             )
+            self._watch_side_channel('T6', request)
             self._t6_stream.start()
             logger.info(f"T6 BPSK PPS stream started: {desc} at {freq_hz/1e6:.6f} MHz")
         except Exception as e:
@@ -1938,7 +2008,7 @@ class CoreRecorderV2:
         ledger_dir = Path(cfg.get('ledger_dir', str(self.output_dir / 'wwvb')))
 
         try:
-            channel_info = self.control.ensure_channel(
+            request = dict(
                 frequency_hz=freq_hz,
                 preset='iq',
                 sample_rate=sr,
@@ -1948,6 +2018,7 @@ class CoreRecorderV2:
                 timeout=30.0,
                 lifetime=RADIOD_LIFETIME_FRAMES,
             )
+            channel_info = self.control.ensure_channel(**request)
             self._wwvb_channel_info = channel_info
             if channel_info is not None and getattr(channel_info, 'ssrc', 0):
                 self._lifetime_entries.append((self.control, channel_info.ssrc))
@@ -1975,6 +2046,7 @@ class CoreRecorderV2:
                 # archive-rollover stalls on the shared MultiStream.
                 resequence_buffer_size=256,
             )
+            self._watch_side_channel('WWVB', request)
             self._wwvb_stream.start()
 
             self._wwvb_decode_stop.clear()
@@ -2126,6 +2198,7 @@ class CoreRecorderV2:
         separate thread so an FFT in the demod path can never stall the
         RTP receive loop.
         """
+        self._side_channel_heard('WWVB')
         cfg = self._wwvb_config
         sample_rate = int(cfg.get('sample_rate', 24_000))
         # Six-minute symbols need WWVB_EXTENDED_WINDOW_S; the one-minute
@@ -6442,6 +6515,7 @@ class CoreRecorderV2:
 
     def _t6_on_samples(self, samples, quality):
         """Sample callback for the BPSK PPS stream — feeds the calibrator."""
+        self._side_channel_heard('T6')
         # T5 pairing arrival point (P2, audit G5b): record the RTP
         # counter observed "now" so the LB-142x integer second can be
         # paired against the substrate.  Single tuple assignment — safe
