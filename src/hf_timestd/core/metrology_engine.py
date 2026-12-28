@@ -1986,6 +1986,8 @@ class MetrologyEngine:
                                     f"{edge_result.ensemble_n_edges} edges, "
                                     f"conf={edge_result.confidence:.2f})")
             
+            self.edge_detector.release_audio()
+
             # Store edge results for caller to retrieve
             self._last_edge_results = edge_results
 
@@ -2151,12 +2153,14 @@ class MetrologyEngine:
         if signal_present and self.tick_filters:
             logger.debug(f"{self.channel_name}: Running tick phase extraction for "
                         f"{len(self.tick_filters)} stations (physics, not timing)")
+            band_cache: Dict[Any, Any] = {}  # this minute's IQ only
             for station_type, tick_filter in self.tick_filters.items():
                 try:
                     tick_analysis = tick_filter.process_minute(
                         iq_samples, minute_number,
                         buffer_timing=buffer_timing,
-                        minute_boundary=minute_boundary
+                        minute_boundary=minute_boundary,
+                        band_cache=band_cache,
                     )
                     if tick_analysis and tick_analysis.valid_windows > 0:
                         tick_results[station_type.value] = tick_analysis
@@ -2234,6 +2238,8 @@ class MetrologyEngine:
                 except Exception as e:
                     logger.warning(f"{self.channel_name}: {station_type.value} tick extraction failed: {e}")
             
+            del band_cache
+
             # Periodically update comparison metrics for API exposure (every 10 minutes)
             if self.comparison_tracker and self.minutes_processed % 10 == 0:
                 self.decoder_config.update_comparison_metrics(self.comparison_tracker)

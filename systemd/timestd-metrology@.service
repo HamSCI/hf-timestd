@@ -36,6 +36,12 @@ EnvironmentFile=/etc/hf-timestd/metrology-channels/%i.env
 # Limit glibc malloc arenas — prevents 1.5-2 GB VmData growth from numpy/scipy
 # fragmentation. Default is 8×ncpus arenas; 2 is sufficient for Python+GIL.
 Environment=MALLOC_ARENA_MAX=2
+# One BLAS thread per worker.  The matrices are small: more threads only spin,
+# and cost about a quarter more CPU for the same answers (KFS, 2026-12-28).
+Environment=OPENBLAS_NUM_THREADS=1
+# The workers ask IRI-2020 for the same points at the same second.  hamsci-dsp
+# shares each result between them here (tmpfs); an older one ignores this.
+Environment=HAMSCI_IRI_SHARE_DIR=/run/hf-timestd/iri-share
 
 ExecStart=/opt/git/sigmond/hf-timestd/venv/bin/python -m hf_timestd.core.metrology_service \
     --output-dir ${DATA_ROOT}/phase2/%i \

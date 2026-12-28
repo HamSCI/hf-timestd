@@ -603,7 +603,10 @@ class TickMatchedFilter:
             Real-valued AM-demodulated audio (DC-blocked)
         """
         # Magnitude extraction: sqrt(I² + Q²)
-        rf_envelope = np.abs(iq_samples)
+        return self._dc_block(np.abs(iq_samples))
+
+    @staticmethod
+    def _dc_block(rf_envelope: np.ndarray) -> np.ndarray:
         # DC block: remove the static carrier power, leaving AC audio
         audio = rf_envelope - np.mean(rf_envelope)
         return audio
@@ -693,6 +696,7 @@ class TickMatchedFilter:
         iq_unfiltered: np.ndarray = None,
         buffer_timing=None,
         minute_boundary: int = 0,
+        envelope_filtered: Optional[np.ndarray] = None,
     ) -> Optional[TickDetectionResult]:
         """
         Process a single window of IQ samples for timing and phase.
@@ -720,6 +724,7 @@ class TickMatchedFilter:
                           from the UTC second boundary. Without it, falls back to
                           buffer-relative offsets.
             minute_boundary: Unix timestamp of the minute boundary (integer seconds).
+            envelope_filtered: |iq_filtered|, when the caller already has it.
             
         Returns:
             TickDetectionResult or None if detection failed
@@ -737,7 +742,10 @@ class TickMatchedFilter:
         # AM demodulation bridge: IQ → audio envelope for timing
         # The bandpass filter isolates the tick frequency; AM demod then
         # extracts the pulse shape (on/off keying) that carries timing.
-        am_audio = self._am_demodulate(iq_for_corr)
+        if envelope_filtered is not None:
+            am_audio = self._dc_block(envelope_filtered)
+        else:
+            am_audio = self._am_demodulate(iq_for_corr)
         
         # Unfiltered IQ for phase extraction
         if iq_unfiltered is not None:
@@ -901,6 +909,7 @@ class TickMatchedFilter:
         iq_unfiltered: np.ndarray,
         buffer_timing=None,
         minute_boundary: int = 0,
+        envelope_filtered: Optional[np.ndarray] = None,
     ) -> Optional[TickDetectionResult]:
         """
         Detect the minute marker at second 0 (primary timing source).
@@ -929,7 +938,10 @@ class TickMatchedFilter:
         tick_len = len(am_template)
         
         # AM demodulation bridge: IQ → audio envelope for timing
-        am_audio = self._am_demodulate(iq_filtered)
+        if envelope_filtered is not None:
+            am_audio = self._dc_block(envelope_filtered)
+        else:
+            am_audio = self._am_demodulate(iq_filtered)
         
         # Find where second 0 falls in the buffer using the timing authority.
         # The marker tone arrives at sec0 + geometric_delay (HF skywave:
@@ -1020,7 +1032,8 @@ class TickMatchedFilter:
         minute_number: int = 0,
         min_snr_db: float = 8.0,
         buffer_timing=None,
-        minute_boundary: int = 0
+        minute_boundary: int = 0,
+        band_cache: Optional[dict] = None,
     ) -> MinuteTickAnalysis:
         """
         Process a full minute of IQ samples.
@@ -1041,6 +1054,9 @@ class TickMatchedFilter:
                           d_clock_ms will be None.
             minute_boundary: Unix timestamp of the minute boundary (integer seconds).
                             Required for D_clock computation.
+            band_cache: A dict the caller keeps for ONE minute's iq_samples,
+                            so stations on the same tone (WWV and BPM) share
+                            one bandpass.
             
         Returns:
             MinuteTickAnalysis with all window results
@@ -1050,7 +1066,15 @@ class TickMatchedFilter:
             logger.warning(f"Incomplete minute: {len(iq_samples)} < {expected_samples} samples")
         
         # Bandpass filter the full minute once (avoids per-window re-filtering)
-        iq_filtered = self._bandpass_iq(iq_samples)
+        # and take its magnitude once (the 5 s windows overlap five-fold).
+        key = None if self._bandpass_sos is None else self._bandpass_sos.tobytes()
+        if band_cache is not None and key in band_cache:
+            iq_filtered, envelope = band_cache[key]
+        else:
+            iq_filtered = self._bandpass_iq(iq_samples)
+            envelope = np.abs(iq_filtered)
+            if band_cache is not None:
+                band_cache[key] = (iq_filtered, envelope)
         
         window_results: List[TickDetectionResult] = []
         
@@ -1058,7 +1082,8 @@ class TickMatchedFilter:
         marker_result = self._detect_minute_marker(
             iq_filtered, iq_samples,
             buffer_timing=buffer_timing,
-            minute_boundary=minute_boundary
+            minute_boundary=minute_boundary,
+            envelope_filtered=envelope,
         )
         if marker_result is not None and marker_result.snr_db >= min_snr_db:
             window_results.append(marker_result)
@@ -1095,6 +1120,7 @@ class TickMatchedFilter:
                 iq_unfiltered=window_unfiltered,
                 buffer_timing=buffer_timing,
                 minute_boundary=minute_boundary,
+                envelope_filtered=envelope[start_sample:end_sample],
             )
             
             if result is not None and result.snr_db >= min_snr_db:
