@@ -4392,6 +4392,104 @@ class CoreRecorderV2:
                 "pause near this time.")
             self._t6_apply_authority_decision(authority.on_counter_step())
 
+    #: After a counter change, an offset larger than this comes from an
+    #: anchor still in the old counter.  The offset is radiod's clock error,
+    #: milliseconds in service; the two counters differ by the old one's age.
+    T6_OLD_COUNTER_OFFSET_NS = 30_000_000_000
+
+    def _t6_check_radiod_counter(self) -> None:
+        """Withdraw the T6 anchor when radiod starts a new RTP counter.
+
+        The anchor maps the OLD counter to UTC, so paired with the new
+        counter it gives an offset wrong by hours.  B2 2026-12-28: B1's
+        radiod restarted at 03:28:54Z, T6's samples stopped, and 6 s later
+        the status writer published -20,721 s as an AUTHORITATIVE T6 offset;
+        two recorders labelled their slots 5 h 45 min early.
+
+        ``_t6_check_counter_step`` cannot catch that: it runs on samples and
+        there were none.  So this reads radiod's pair, which the STATUS
+        listener refreshes with or without samples, and runs from the status
+        writer as well as the sample path.  It only withdraws; the sample
+        path drops the old lock (``_t6_drop_lock_on_new_counter``).
+
+        A step of radiod's own clock by more than the 2 s allowance looks
+        the same and costs one re-acquisition."""
+        from .counter_epoch_tracker import (
+            COUNTER_EPOCH_SKEW_ALLOWANCE_S, pair_step_s)
+        ci = getattr(self, '_t6_channel_info', None)
+        rate = getattr(ci, 'sample_rate', None)
+        pair = read_anchor_pair(ci)
+        if pair is None or not isinstance(rate, int) or rate <= 0:
+            return
+        prev = getattr(self, '_t6_last_pair', None)
+        self._t6_last_pair = pair
+        if prev is not None:
+            step_s = pair_step_s(prev, pair, rate)
+            if abs(step_s) > COUNTER_EPOCH_SKEW_ALLOWANCE_S:
+                self._t6_counter_changed = True
+                self._t6_lock_is_old_counter = True
+                self._t6_withdraw_old_counter_anchor(
+                    "radiod's (GPS_TIME, RTP_TIMESNAP) pair moved %+.3f s "
+                    "off its own line" % step_s)
+                return
+        if getattr(self, '_t6_counter_changed', False):
+            # An estimate folded before the change can land after it.
+            offset_ns = self._compute_rtp_to_utc_offset_ns()
+            if offset_ns is None:
+                return
+            if abs(offset_ns) > self.T6_OLD_COUNTER_OFFSET_NS:
+                self._t6_lock_is_old_counter = True
+                self._t6_withdraw_old_counter_anchor(
+                    "an anchor captured since puts the offset at %+.3f s"
+                    % (offset_ns / 1e9))
+            else:
+                self._t6_counter_changed = False
+
+    def _t6_withdraw_old_counter_anchor(self, why: str) -> None:
+        """Drop the anchor now: no DEGRADED dwell and no coast, which both
+        assume the counter the anchor was captured in."""
+        if getattr(self, '_t6_native_anchor', None) is None:
+            return
+        logger.critical(
+            "T6 ANCHOR WITHDRAWN: radiod started a new RTP counter (%s).  "
+            "The anchor names the old one, so no T6 offset is published "
+            "until T6 acquires on the new counter.", why)
+        authority = getattr(self, '_t6_authority', None)
+        if authority is not None:
+            self._t6_apply_authority_decision(authority.on_counter_step())
+        # Also an anchor the coarse cascade captured, or one held while the
+        # authority was still acquiring.
+        self._t6_native_anchor = None
+
+    def _t6_drop_lock_on_new_counter(self) -> None:
+        """Sample path only: forget a lock folded on the old counter, so the
+        cascade cannot disambiguate an old edge against the new pair."""
+        if not getattr(self, '_t6_lock_is_old_counter', False):
+            return
+        self._t6_lock_is_old_counter = False
+        self._t6_forget_lock("radiod started a new RTP counter")
+        self._t6_last_locked_wall = time.monotonic()
+
+    def _t6_forget_lock(self, reason: str) -> None:
+        """Reset the calibrator, authority, fine stage and disambiguation."""
+        self._t6_calibrator.reset()
+        if getattr(self, '_t6_authority', None) is not None:
+            self._t6_apply_authority_decision(
+                self._t6_authority.on_mf_unlock())
+        if getattr(self, '_t6_fine_stage', None) is not None:
+            self._t6_fine_stage.reset()
+            # Repudiate the tracked position too — reset() spares it.
+            self._t6_fine_stage.clear_own_offset()
+        self._t6_battery_forget_run(reason)
+        self._t6_last_chain_delay_ns = None
+        # Re-arm.  Leaving this True would re-fire the stuck reset every
+        # T6_STUCK_TIMEOUT_SEC for as long as the MF stays unlocked -- a
+        # persistent condition logging on a timer.  One reset per lock.
+        self._t6_mf_ever_locked = False
+        self._t6_disambiguation_ns = 0
+        self._t6_wrap_rejections = 0
+        self._t6_recent_raw.clear()
+
     def _t6_apply_authority_decision(self, decision) -> None:
         """Install/invalidate the T6 anchor per the authority decision.
         Every state transition is loud (expose-don't-correct)."""
@@ -6459,6 +6557,17 @@ class CoreRecorderV2:
 
         self._t6_watch_slips(samples, quality)
 
+        # Before the calibrator sees the batch: a lock from radiod's last
+        # RTP counter must not meet samples from the new one.
+        try:
+            self._t6_check_radiod_counter()
+            self._t6_drop_lock_on_new_counter()
+        except Exception as e:  # noqa: BLE001 — never stop the sample path
+            if not getattr(self, '_t6_counter_check_warned', False):
+                self._t6_counter_check_warned = True
+                logger.error("T6 radiod-counter check failed (logged once): "
+                             "%s", e, exc_info=True)
+
         result = self._t6_calibrator.process_samples(
             samples, resolve_batch_rtp(quality)
         )
@@ -6619,24 +6728,7 @@ class CoreRecorderV2:
                 f"Resetting calibrator + disambiguation; will re-acquire "
                 f"at current operating point."
             )
-            self._t6_calibrator.reset()
-            if getattr(self, '_t6_authority', None) is not None:
-                self._t6_apply_authority_decision(
-                    self._t6_authority.on_mf_unlock())
-            if getattr(self, '_t6_fine_stage', None) is not None:
-                self._t6_fine_stage.reset()
-                # Repudiate the tracked position too — reset() spares it.
-                self._t6_fine_stage.clear_own_offset()
-            self._t6_battery_forget_run("calibrator stuck unlocked")
-            self._t6_last_chain_delay_ns = None
-            # Re-arm.  Leaving this True would re-fire the whole reset
-            # every T6_STUCK_TIMEOUT_SEC for as long as the MF stays
-            # unlocked -- a persistent condition logging on a timer.
-            # One reset per lock, as before.
-            self._t6_mf_ever_locked = False
-            self._t6_disambiguation_ns = 0
-            self._t6_wrap_rejections = 0
-            self._t6_recent_raw.clear()
+            self._t6_forget_lock("calibrator stuck unlocked")
             self._t6_last_locked_wall = wall_now
 
         if result is not None and result.locked:
@@ -7519,6 +7611,9 @@ class CoreRecorderV2:
 
         """Write status to JSON file for web-ui monitoring."""
         try:
+            # Before anything reads the anchor: samples may have stopped
+            # with radiod, and this block feeds authority.json.
+            self._t6_check_radiod_counter()
             status = {
                 'service': 'core_recorder',
                 'version': '2.1-radiod_stream',

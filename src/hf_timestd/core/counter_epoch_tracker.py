@@ -89,6 +89,19 @@ def counter_map_run_mismatch_s(cmap, raw_gps_time_ns: int,
     return (d + wrap_s / 2.0) % wrap_s - wrap_s / 2.0
 
 
+def pair_step_s(prev, cur, sample_rate_hz: int) -> float:
+    """How far, in seconds, radiod's ``(GPS_TIME ns, RTP_TIMESNAP)`` pair
+    ``cur`` sits off the line ``prev`` drew for the same channel.
+
+    Milliseconds within one counter; the old counter's age across a radiod
+    restart or a re-created channel, because the RTP counter starts over.
+    Taken modulo the 32-bit wrap, as in ``counter_map_run_mismatch_s``."""
+    wrap_s = 2**32 / float(sample_rate_hz)
+    d = ((int(cur[0]) - int(prev[0])) / 1e9
+         - (int(cur[1]) - int(prev[1])) / float(sample_rate_hz))
+    return (d + wrap_s / 2.0) % wrap_s - wrap_s / 2.0
+
+
 def map_fits_raw_pair(cmap, raw_gps_time_ns, raw_rtp_timesnap) -> bool:
     """Do ``cmap`` and radiod's raw pair name one radiod run (within
     ``COUNTER_EPOCH_SKEW_ALLOWANCE_S``)?  False when either is missing."""
