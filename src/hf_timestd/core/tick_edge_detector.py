@@ -57,6 +57,7 @@ import logging
 import numpy as np
 from dataclasses import dataclass, field
 from typing import Optional, List, Dict, Tuple, Set
+from scipy.ndimage import maximum_filter1d
 from scipy.signal import butter, sosfiltfilt, correlate
 
 from .snr import peak_snr_db_envelope
@@ -246,6 +247,15 @@ STATION_TICK_CYCLES: Dict[str, int] = {
     'BPM': 10,
 }
 
+# The station whose tick tone competes with this one on a shared frequency.
+# WWV and BPM both send 1000 Hz, so the tone separates each of them from WWVH
+# and never from each other; only arrival time can do that.
+RIVAL_TICK_STATION: Dict[str, str] = {
+    'WWV': 'WWVH',
+    'WWVH': 'WWV',
+    'BPM': 'WWVH',
+}
+
 # Seconds with no tick (silent)
 STATION_SKIP_SECONDS: Dict[str, frozenset] = {
     'WWV': frozenset({29, 59}),
@@ -317,6 +327,16 @@ class TickEdgeDetector:
     # loose registration is still an honest sigma, but not yet tight
     # enough to vouch for sub-ms timing.
     ACQUIRED_ANCHOR_MAX_SIGMA_MS = 2.0
+
+    # A 5 ms burst is about 200 Hz wide, so the 1200 Hz template answers a
+    # 1000 Hz tick: not at the tick itself, where the two are orthogonal, but
+    # in two side lobes about 2.3 ms before and after it, 8-9 dB down.  On a
+    # shared channel those lobes stand far above the noise, and until 2026-12
+    # they were reported as WWVH.  An arrival may carry a station's name only
+    # where that station's own tone answers at least this strongly against
+    # the strongest answer of the rival tone within one tick length.  -4.5 dB
+    # sits midway between a side lobe (about -9 dB) and an equal answer.
+    MIN_TONE_ADVANTAGE_DB = -4.5
 
     # Bandpass filter: 800-1400 Hz (same as ntpd)
     # Wide enough to pass both 1000 and 1200 Hz with their sidebands,
@@ -403,6 +423,32 @@ class TickEdgeDetector:
                     psf = psf / psf_max
                 self._psf[station] = psf
     
+    def _own_tone_mask(self, filtered: np.ndarray, station: str,
+                       region_start: int, own_env: np.ndarray) -> np.ndarray:
+        """Where ``own_env`` can be this station's tick and not a side lobe
+        of the rival tone's (see MIN_TONE_ADVANTAGE_DB).
+
+        ``own_env[i]`` is this station's matched-filter envelope with the
+        template starting at ``filtered[region_start + i]``.  The rival's
+        envelope is taken one tick length further on each side, so a rival
+        tick just outside the search window still explains its own lobe.
+        """
+        rival_sin, rival_cos = self._templates[RIVAL_TICK_STATION[station]]
+        reach = len(rival_sin)
+        lo = max(0, region_start - reach)
+        hi = min(len(filtered),
+                 region_start + len(own_env) + reach + len(rival_sin) - 1)
+        wide = filtered[lo:hi]
+        rival_env = np.sqrt(correlate(wide, rival_sin, mode='valid')**2
+                            + correlate(wide, rival_cos, mode='valid')**2)
+        nearby = maximum_filter1d(rival_env, size=2 * reach + 1, mode='nearest')
+        first = region_start - lo
+        nearby = nearby[first:first + len(own_env)]
+        ratio = 10 ** (self.MIN_TONE_ADVANTAGE_DB / 20.0)
+        mask = np.zeros(len(own_env), dtype=bool)
+        mask[:len(nearby)] = own_env[:len(nearby)] >= ratio * nearby
+        return mask
+
     def _clean_deconvolve(
         self,
         corr_env: np.ndarray,
@@ -741,6 +787,14 @@ class TickEdgeDetector:
                 continue
             
             search_region = corr_env[sw_start:sw_end]
+            if not is_dedicated_channel:
+                # Shared channel: look only where this station's own tone
+                # answers.  A second with nowhere to look has no tick.
+                own_tone = self._own_tone_mask(
+                    filtered, station, region_start, corr_env)[sw_start:sw_end]
+                if not own_tone.any():
+                    continue
+                search_region = np.where(own_tone, search_region, 0.0)
             local_peak_idx = int(np.argmax(search_region))
             peak_idx = sw_start + local_peak_idx
             peak_val = corr_env[peak_idx]

@@ -1986,6 +1986,10 @@ class MetrologyEngine:
                                     f"{edge_result.ensemble_n_edges} edges, "
                                     f"conf={edge_result.confidence:.2f})")
             
+            if not is_dedicated:
+                measurements = self._drop_rows_off_the_shared_ruler(
+                    measurements, edge_results)
+
             # Store edge results for caller to retrieve
             self._last_edge_results = edge_results
 
@@ -2519,6 +2523,60 @@ class MetrologyEngine:
                         self._gap_warning_emitted[stn] = now
         
         return results
+
+    #: How far WWV's and WWVH's timing errors may differ in one minute.  Each
+    #: error is the arrival less that station's own predicted delay, on one
+    #: clock, so a clock fault moves both alike and cancels here; what is left
+    #: is the difference between two path predictions.  6 ms is the larger of
+    #: the two stations' minute-to-minute tolerances (HISTORY_TOLERANCE_MS).
+    SHARED_RULER_TOLERANCE_MS = 6.0
+
+    def _drop_rows_off_the_shared_ruler(self, measurements, edge_results):
+        """Withhold a WWV or WWVH row the other station's ticks contradict.
+
+        The station whose ticks scatter least this minute is the reference,
+        and between two equally steady ones (within 0.2 ms) the stronger.
+        Strength alone chose wrongly at KFS-OMNI: energy smeared over 5 ms
+        stood 0.7 dB above a WWVH steady to 0.7 ms.
+        If the other's timing error differs from it by more than
+        SHARED_RULER_TOLERANCE_MS, that arrival did not travel the path its
+        label claims.  AC0G-ND, 2026-12-27: WWV's audio tone resumes 30 ms
+        after each tick, its second harmonic is 1200 Hz, and the detector
+        read the step as WWVH 15 ms late.
+
+        This hides no clock fault: the reference row always stands, and a
+        fault shows in it whole.  With no trustworthy ticks from either
+        station there is no reference, and nothing is withheld.
+        """
+        refs = [r for st, r in edge_results.items()
+                if st in ('WWV', 'WWVH')
+                and r.n_detected >= self.edge_detector.ANCHOR_MIN_CONFIRMING_TICKS
+                and r.sigma_single_ms <= self.edge_detector.LABEL_ANCHOR_MAX_SIGMA_MS]
+        if not refs:
+            return measurements
+        ref = min(refs, key=lambda r: (max(0.2, r.sigma_single_ms),
+                                       -r.mean_edge_snr_db))
+        kept = []
+        for m in measurements:
+            off_ms = m['timing_error_ms'] - ref.ensemble_timing_error_ms
+            if (m['station'] in ('WWV', 'WWVH') and m['station'] != ref.station
+                    and abs(off_ms) > self.SHARED_RULER_TOLERANCE_MS):
+                logger.info(
+                    f"{self.channel_name}: {m['station']} row withheld: "
+                    f"{off_ms:+.1f} ms from where {ref.station}'s ticks say "
+                    f"it should be (limit {self.SHARED_RULER_TOLERANCE_MS:.0f} ms)")
+                continue
+            kept.append(m)
+        # The tick table and the phase products read edge_results; an
+        # ensemble the reference contradicts is not that station's either.
+        for st in ('WWV', 'WWVH'):
+            other = edge_results.get(st)
+            if (other is not None and other is not ref
+                    and abs(other.ensemble_timing_error_ms
+                            - ref.ensemble_timing_error_ms)
+                    > self.SHARED_RULER_TOLERANCE_MS):
+                del edge_results[st]
+        return kept
 
     def _log_arrival_gate(self, measurements, expected_delays_by_station,
                           buffer_timing=None, minute_boundary=None) -> Dict[int, float]:
