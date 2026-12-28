@@ -721,11 +721,10 @@ class WWVTestSignalDetector:
         # Normalize: corr_coef = correlation / (template_std * local_std * template_len)
         # But template is already centered, so we use template_energy instead
         normalized_corr = np.zeros(len(correlation))
-        for i in range(len(correlation)):
-            if local_std[i] > 1e-10:
-                # Pearson correlation coefficient
-                local_energy = local_std[i]**2 * template_len
-                normalized_corr[i] = correlation[i] / np.sqrt(template_energy * local_energy)
+        ok = local_std > 1e-10
+        # Pearson correlation coefficient
+        local_energy = local_std[ok]**2 * template_len
+        normalized_corr[ok] = correlation[ok] / np.sqrt(template_energy * local_energy)
         
         # Find peak correlation
         peak_idx = np.argmax(np.abs(normalized_corr))

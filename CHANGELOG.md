@@ -621,6 +621,15 @@ Runbook: `docs/HDF5-TO-SQLITE-MIGRATION.md`.
 - **stream_recorder_v2.py**: Removed obsolete `RobustManagedStream` wrapper class (~150 lines). ka9q-python 3.7.1 `ManagedStream` natively supports the `encoding` parameter, making the wrapper unnecessary. Cleaned stale "ManagedStream" references in comments/docstrings.
 - **core_recorder_v2.py**: Completed `_resolve_encoding()` map — was only 3 of 9 encodings (`F32`, `S16LE`, `OPUS`); now covers all ka9q-python encodings (`S16BE`, `S16LE`, `F32`, `F32LE`, `F32BE`, `F16`, `F16LE`, `F16BE`, `OPUS`). Removed stale `RobustManagedStream` import.
 
+### Changed — a metrology minute costs about a quarter less CPU
+
+Same rows out.  The fold-peak search measures all widths in one pass; the tick
+detectors filter each minute's audio once and share it between stations; the
+1500 Hz hour-tone envelope is computed only when the tick loop needs it.  The
+unit runs one BLAS thread per worker, and lets hamsci-dsp share IRI-2020
+results between the workers (`HAMSCI_IRI_SHARE_DIR`).  The BLAS setting moves
+last digits, by parts in 1e13.
+
 ## [7.0.0] - 2026-04-11
 
 Major release.  Two architectural changes — a Pattern A editable deploy

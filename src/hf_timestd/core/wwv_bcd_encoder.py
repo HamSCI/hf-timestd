@@ -330,8 +330,10 @@ class WWVBCDEncoder:
         Returns:
             Modulated signal (envelope × 100 Hz sine wave)
         """
-        t = np.arange(len(envelope)) / self.sample_rate
-        carrier_100hz = np.sin(2 * np.pi * 100 * t)
+        carrier_100hz = getattr(self, '_carrier_100hz', None)
+        if carrier_100hz is None or len(carrier_100hz) != len(envelope):
+            t = np.arange(len(envelope)) / self.sample_rate
+            carrier_100hz = self._carrier_100hz = np.sin(2 * np.pi * 100 * t)
         modulated = envelope * carrier_100hz
         
         return modulated
