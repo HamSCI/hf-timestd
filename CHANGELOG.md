@@ -4,6 +4,18 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed — a radiod restart withdraws the T6 anchor at once
+
+A T6 anchor maps one RTP counter to UTC, and radiod starts a new counter each
+time it starts.  The recorder checked for that only when samples arrived.  On
+B2, 2026-12-28, B1's radiod restarted, and the status writer paired the old
+anchor with the new counter and published an offset of -20,721 s as T6.  Two
+recorders labelled their slots 5 h 45 min early.  The status writer and the
+sample path now both compare radiod's (GPS_TIME, RTP_TIMESNAP) pair with the
+one before it.  A move of more than 2 s withdraws the anchor, and the station
+falls to its next tier until T6 acquires again.  A step of radiod's own clock
+by more than 2 s does the same.
+
 ### Changed — archive seams follow the RTP counter (v3.101)
 
 Each 10-minute chunk of the raw IQ archive now starts exactly
