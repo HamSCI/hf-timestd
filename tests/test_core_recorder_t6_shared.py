@@ -104,6 +104,12 @@ class TestT6DedicatedStream(unittest.TestCase):
         stream_instance.start.assert_called_once()
         self.assertIs(cr._t6_stream, stream_instance)
 
+    def test_a_restarted_radiod_is_asked_for_the_same_channel(self):
+        cr = _make_t6_core_recorder(use_shared=True)
+        self._start_with_mocked_radiodstream(cr)
+        self.assertEqual(cr._side_channels['T6']['request'],
+                         cr.control.ensure_channel.call_args.kwargs)
+
     def test_t6_callback_wired_into_radiod_stream(self):
         cr = _make_t6_core_recorder(use_shared=True)
         MockRS, _, _ = self._start_with_mocked_radiodstream(cr)

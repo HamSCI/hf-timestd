@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed — T6 and WWVB come back after a radiod restart
+
+A restarted radiod has forgotten every channel.  The archive channels asked for
+theirs again; T6 and WWVB did not, and returned only when the recorder itself
+restarted.  The recorder now asks again for either one after 15 s of silence.
+
 ### Fixed — a radiod restart no longer hangs the core recorder
 
 When a channel fell silent, its health monitor took the channel's lock and
