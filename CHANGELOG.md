@@ -4,6 +4,22 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added — T3 with and without WWVB, side by side on record
+
+Once a minute the recorder combines T3's channels twice, without WWVB and with
+it, and writes both answers beside T6's to
+`/var/lib/timestd/t3_shadow/wwvb-YYYYMMDD.jsonl`.  T3 still publishes the
+answer without WWVB.  `scripts/wwvb_t3_shadow_report.py` says, hour by hour,
+which came closer to GPS time.  On wherever WWVB decodes; `[wwvb] t3_shadow =
+false` turns it off.  See `docs/WWVB-INTEGRATION.md` section 12.
+
+### Fixed — the WWVB fusion switch says what it does
+
+`[wwvb] feed_fusion = true` promised to pool WWVB with WWV, WWVH and BPM.
+Fusion's channel discovery skipped WWVB's folder, so it never happened.  The
+switch writes WWVB's L1 rows, as before, and the documents now say so.  Fusion
+leaves WWVB out by a stated rule, no longer by the shape of its folder.
+
 ### Fixed — T6 and WWVB come back after a radiod restart
 
 A restarted radiod has forgotten every channel.  The archive channels asked for

@@ -73,7 +73,7 @@ are marked ★ — when two docs disagree, the canonical one wins.
 | [STATION_SETUP_GUIDE.md](STATION_SETUP_GUIDE.md) · PSWS_SETUP_GUIDE.md and NASA_EARTHDATA_SETUP.md → **[hamsci-physics](https://github.com/HamSCI/hamsci-physics/tree/main/docs)** | First-time site setup here; PSWS upload and NASA Earthdata setup moved with the science products. |
 | [commands/hf-timestd.md](commands/hf-timestd.md) | Real `hf-timestd` output from AC0G-B4, one section per read-only command, feeding the station Commands page. |
 | [PIPELINE_VERIFICATION.md](PIPELINE_VERIFICATION.md) | Pipeline verification procedure. |
-| [WWVB-INTEGRATION.md](WWVB-INTEGRATION.md) | WWVB 60 kHz source. Since v3.85 the config template turns WWVB decoding on (`[wwvb] enabled = true`); decoding names the date and time from the radio. The fusion feed stays off (`feed_fusion = false`) until a station's decodes pass validation. |
+| [WWVB-INTEGRATION.md](WWVB-INTEGRATION.md) | WWVB 60 kHz source. Since v3.85 the config template turns WWVB decoding on (`[wwvb] enabled = true`); decoding names the date and time from the radio. No timing answer uses WWVB yet; section 12 describes its trial beside T3. |
 | Web dashboard → **[station-web](https://github.com/mijahauan/station-web)** | The operator web UI left this repo in the 2026-09-06 split (Phase 5). It reads the same `/var/lib/timestd` products; run and document it there. |
 
 ## Subdirectories

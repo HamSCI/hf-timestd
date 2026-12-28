@@ -1092,6 +1092,14 @@ class MultiBroadcastFusion:
         channels = []
         if self.phase2_dir.exists():
             for subdir in self.phase2_dir.iterdir():
+                # WWVB stays out by rule, not by the shape of its folder.  Its
+                # rows may exist ([wwvb] feed_fusion), but it votes nowhere
+                # until the T3 shadow record (wwvb_t3_shadow.py) shows that it
+                # brings T3 closer to GPS time.
+                if subdir.name.startswith('WWVB'):
+                    logger.info(f"{subdir.name}: left out of fusion; its value "
+                                f"to T3 is on trial in the T3 shadow record")
+                    continue
                 if subdir.is_dir() and subdir.name != 'fusion':
                     # Check for HDF5 timing measurement files (new schema)
                     has_hdf5 = any(subdir.glob('*_timing_measurements_*.h5'))
