@@ -914,3 +914,52 @@ median error falls from 0.57 to 0.53 ms at SIGMA and from 0.50 to 0.46 at B4.  T
 fixed offset, which it does not.  The shadow record replaces the assumption.
 The gain is small because the delay model claims only 2 ms, so WWVB
 carries about a tenth of the weight.
+
+---
+
+## 13. The carrier's phase
+
+**What we want.**  WWVB's minute mark shows the path from Fort Collins to about
+10 us.  Its 60 kHz carrier shows changes in that path to a tenth of a
+microsecond.  The lower edge of the ionosphere comes down at sunrise and
+shortens the path; it rises again at night.  A solar flare should show as a
+sudden step by day.
+
+**How it works.**  `core/wwvb_phase.py` reads the decoder's own sample buffer,
+so nothing new runs in radiod or on the receive thread.
+
+1. Take the last part of each second, 850 to 990 ms, when WWVB always sends
+   full power.
+2. Square it.  WWVB turns its phase over by half a cycle to send its code, and
+   squaring removes that.
+3. Average 10 s, and count cycles from one average to the next.
+
+**The file.**  `<data_root>/wwvb_phase/phase-YYYYMMDD.jsonl`, one row every 10 s,
+kept 30 days (`[wwvb] phase_retention_days`).  `[wwvb] phase = false` turns it off.
+
+| Field | Meaning |
+|---|---|
+| `t` | UTC second at the middle of the 10 s, from the host clock; it labels the row only |
+| `cycles` | carrier phase in cycles of 16.667 us; a rising number means an earlier arrival |
+| `run` | the second this count began; never compare `cycles` between two runs |
+| `agree` | how well the ten seconds agree, 0 to 1; noise alone gives about 0.3 |
+| `weak` | `agree` below 0.6 |
+| `level_db` | strength of the carrier, against full scale |
+| `gpsdo` | what gpsdo-monitor said: `locked`, `holdover`, `unlocked`, or `absent` when nobody said |
+
+**What it can't say.**
+
+- The count starts from an arbitrary zero, so it shows change and never the
+  whole delay.
+- A new run begins when radiod or its channel restarts, when more than 60 s of
+  readings are missing, or when noise hides the count.  Two runs can't be joined.
+- Without a GPS-locked receiver the number shows the receiver's crystal, not the
+  path.  Read `gpsdo` first.
+
+**The first test.**  We replayed the six-hour recordings of 2026-12-26 from
+AC0G-B4 and AC0G-SIGMA, which hold a sunrise and a 34 dB fade.  Both gave 2157
+readings in one run and never differed by a half cycle; the phase moved about 16 us between
+12:48 and 17:28 UTC.  With noise added at one to four times the
+signal's median strength, the tracker ended runs in the fade.  Out of about
+17,000 readings, three sat on the wrong half cycle, all marked weak.  Sunset, night
+and a live station remain to be tried.

@@ -364,6 +364,9 @@ AGC_POLICY_GAIN_DB = 0.0
 #: Buffer long enough to hold a whole six-minute WWVB symbol when a decode pass
 #: runs up to 30 s after it ends.  About 13 MB at 4 kS/s.
 WWVB_EXTENDED_WINDOW_S = 400.0
+#: Samples missing for longer than this mean radiod restarted; its oscillator then
+#: starts at a new phase, and the WWVB phase count begins again.
+WWVB_PHASE_MAX_LOSS_S = 3.0
 
 
 class CoreRecorderV2:
@@ -1154,6 +1157,11 @@ class CoreRecorderV2:
         self._wwvb_t3_shadow = None
         self._wwvb_counter_map: Optional[CounterMap] = None
         self._wwvb_status_wired = False
+        # The 60 kHz carrier's phase, on record only (wwvb_phase.py).
+        self._wwvb_phase = None                 # WwvbPhaseTracker
+        self._wwvb_phase_record = None          # its daily files
+        self._wwvb_phase_gpsdo = None           # GpsdoProbe
+        self._wwvb_phase_broke = False          # stream restarted since last read
 
         self.ntp_status_lock = threading.Lock()
 
@@ -2043,6 +2051,12 @@ class CoreRecorderV2:
             except Exception as exc:
                 logger.warning(f"WWVB T3 shadow setup failed; no shadow rows: {exc}")
 
+            # The carrier's phase, on record.  Feeds nothing either.
+            try:
+                self._setup_wwvb_phase(sr)
+            except Exception as exc:
+                logger.warning(f"WWVB phase setup failed; no phase rows: {exc}")
+
             # Layer 4: optional L1 rows ([wwvb] feed_fusion, default off).
             # Best-effort; failure leaves WWVB ledger-only.
             if cfg.get('feed_fusion', False):
@@ -2168,6 +2182,39 @@ class CoreRecorderV2:
                 t6_authoritative=self._t6_anchor_is_authoritative())
         except Exception as exc:  # noqa: BLE001 — never disturb recording
             logger.debug(f"WWVB T3 shadow skipped a minute: {exc!r}")
+
+    def _setup_wwvb_phase(self, sample_rate: int) -> None:
+        """Build the record of WWVB's carrier phase ([wwvb] phase, on by
+        default).  Its own folder: disk trims empty ``wwvb/`` after a day or
+        two on a short disk, and the curve wants weeks."""
+        cfg = self._wwvb_config
+        if not cfg.get('phase', True):
+            logger.info("[wwvb] phase = false: no carrier-phase record")
+            return
+        from .gpsdo_probe import GpsdoProbe
+        from .t3_shadow_record import T3ShadowRecord
+        from .wwvb_phase import WwvbPhaseTracker
+        where = Path(cfg.get('phase_dir') or self.output_dir / 'wwvb_phase')
+        self._wwvb_phase_record = T3ShadowRecord(
+            'phase', where, int(cfg.get('phase_retention_days', 30)))
+        self._wwvb_phase_gpsdo = GpsdoProbe()
+        self._wwvb_phase = WwvbPhaseTracker(sample_rate)
+        logger.info(f"WWVB carrier phase on record in {where}")
+
+    def _note_wwvb_phase(self, iq, anchor_rtp, now, restarted: bool) -> None:
+        """Hand the decode loop's snapshot to the phase tracker.  Never raises."""
+        tracker = getattr(self, '_wwvb_phase', None)
+        if tracker is None:
+            return
+        try:
+            rows = tracker.process(iq, anchor_rtp, now.timestamp(), restarted)
+            if not rows:
+                return
+            gpsdo = self._wwvb_phase_gpsdo.discipline()[0]
+            for row in rows:
+                self._wwvb_phase_record.append({**row, "gpsdo": gpsdo})
+        except Exception as exc:  # noqa: BLE001 -- a record must not stop decoding
+            logger.debug(f"WWVB phase skipped a pass: {exc!r}")
 
     def _setup_wwvb_fusion_feed(self, channel_info, channel_name):
         """Wire the L1 metrology writer + RTP->UTC closure so accepted WWVB
@@ -2308,6 +2355,7 @@ class CoreRecorderV2:
                 # No RTP provenance this batch -> can't anchor; invalidate so
                 # the decode loop falls back to ledger-only (no Fusion timing).
                 self._wwvb_anchor_rtp = None
+                self._wwvb_phase_broke = True
             else:
                 rtp0 = int(rtp0) & 0xFFFFFFFF
                 # NOTE (fix round 1, task 9 review F1/F2): this stream is
@@ -2365,6 +2413,11 @@ class CoreRecorderV2:
                             f"{rtp0}; dropping {self._wwvb_buf_samples} buffered "
                             f"samples and re-anchoring"
                         )
+                        # A lost packet leaves the carrier's phase alone.  A
+                        # restarted radiod begins at a new one.
+                        lost = (rtp0 - expected) & 0xFFFFFFFF
+                        if lost > WWVB_PHASE_MAX_LOSS_S * sample_rate:
+                            self._wwvb_phase_broke = True
                         self._wwvb_buf.clear()
                         self._wwvb_buf_samples = 0
                         self._wwvb_anchor_rtp = rtp0
@@ -2424,6 +2477,10 @@ class CoreRecorderV2:
                 # (no RTP provenance / post-discontinuity).  Captured under the
                 # lock so it stays consistent with the concatenated samples.
                 anchor_rtp = self._wwvb_anchor_rtp
+                phase_broke = getattr(self, '_wwvb_phase_broke', False)
+                self._wwvb_phase_broke = False
+
+            self._note_wwvb_phase(long_iq, anchor_rtp, now, phase_broke)
 
             # A six-minute symbol stays in the buffer for a pass or two after
             # it ends; log it once.

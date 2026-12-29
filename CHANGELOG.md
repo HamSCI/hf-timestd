@@ -4,6 +4,14 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added — WWVB's carrier phase on record
+
+Every 10 s the recorder writes the phase of WWVB's 60 kHz carrier to
+`<data_root>/wwvb_phase/phase-YYYYMMDD.jsonl`.  Its changes show the path from
+Fort Collins growing and shrinking, to about 0.1 us.  It reads the WWVB decoder's
+buffer and feeds nothing.  On wherever WWVB decodes; `[wwvb] phase = false`
+turns it off.  See `docs/WWVB-INTEGRATION.md` section 13.
+
 ### Fixed — a minute without a detection no longer repeats the last one
 
 When no tone was detected, the metrology engine returned early and kept the

@@ -163,6 +163,12 @@ min_buffer_s = 65.0             # don't decode until the buffer holds >= this (s
 # Needs [station] latitude/longitude (or grid_square) for the delay.
 # t3_shadow = true
 
+# --- The carrier's phase (docs/WWVB-INTEGRATION.md section 13) ---
+# One reading every 10 s in <data_root>/wwvb_phase/phase-<day>.jsonl: how the
+# path from Fort Collins grows and shrinks.  Feeds nothing.  About 1.7 MB a day.
+# phase = true
+# phase_retention_days = 30
+
 # --- L1 rows ---
 # When true, each accepted minute also becomes an L1 metrology row under
 # <data_root>/phase2/WWVB_60, for displays and analysis.  No timing answer
