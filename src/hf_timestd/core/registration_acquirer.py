@@ -189,6 +189,33 @@ def fold_tick_train(
     return fold_envelope(env, sample_rate, sample0_utc_label, n_seconds)
 
 
+def _half_rise_steps(
+    dev: np.ndarray, idxs: np.ndarray, max_w: int
+) -> Tuple[np.ndarray, np.ndarray]:
+    """For each index: how many samples from it, going back and going
+    forward (circular, the index itself included, capped at ``max_w``),
+    stay above half its height.  A block of indices per compare: a broad
+    hump offers thousands of candidates, and walking each one sample by
+    sample in Python was the largest single cost of a metrology minute."""
+    n = len(dev)
+    ring = dev[np.arange(-max_w, n + max_w) % n]
+    windows = np.lib.stride_tricks.sliding_window_view(ring, max_w)
+    back = np.empty(len(idxs), dtype=np.int64)
+    fwd = np.empty(len(idxs), dtype=np.int64)
+    for a in range(0, len(idxs), 256):
+        ii = idxs[a : a + 256]
+        half = (dev[ii] / 2.0)[:, None]
+        for out, win in (
+            (back, windows[ii + 1][:, ::-1]),  # dev[i], dev[i-1], ...
+            (fwd, windows[ii + max_w]),  # dev[i], dev[i+1], ...
+        ):
+            stop = ~(win > half)
+            out[a : a + 256] = np.where(
+                stop.any(axis=1), stop.argmax(axis=1), max_w
+            )
+    return back, fwd
+
+
 def find_fold_peaks(
     profile: np.ndarray,
     sample_rate: int,
@@ -219,33 +246,30 @@ def find_fold_peaks(
     max_w = int(PEAK_MAX_WIDTH_MS * sample_rate / 1000)
     n = len(dev)
     order = np.argsort(dev)[::-1]
+    below = dev[order] < thr
+    if below.any():
+        order = order[: int(below.argmax())]
+    if order.size == 0:
+        return []
+    # Widths first, for every candidate at once.  A plateau is never a peak
+    # and never marks samples taken, so dropping it here changes nothing
+    # for the candidates after it.
+    steps_back, steps_fwd = _half_rise_steps(dev, order, max_w)
+    ticklike = (steps_back + steps_fwd) * 1000.0 / sample_rate <= PEAK_MAX_WIDTH_MS
     taken = np.zeros_like(dev, dtype=bool)
     peaks: List[FoldPeak] = []
-    for idx in order:
-        if dev[idx] < thr:
-            break
+    for idx, steps, steps2 in zip(
+        order[ticklike].tolist(),
+        steps_back[ticklike].tolist(),
+        steps_fwd[ticklike].tolist(),
+    ):
         # exclusion zone wraps circularly: position_s is defined mod 1 s,
         # so a peak near sample 0 and one near sample n-1 can be neighbors.
         if taken[(np.arange(idx - sep, idx + sep + 1)) % n].any():
             continue
-        half = dev[idx] / 2.0
-        # walk back to the half-rise point (circular within the second)
-        j = idx
-        steps = 0
-        while dev[j % len(dev)] > half and steps < max_w:
-            j -= 1
-            steps += 1
-        onset = (j + 1) % len(dev)
-        # width at half max
-        k = idx
-        steps2 = 0
-        while dev[k % len(dev)] > half and steps2 < max_w:
-            k += 1
-            steps2 += 1
-        width_samples = steps + steps2
+        onset = (idx - steps + 1) % n  # half-rise point, circular
+        width_samples = steps + steps2  # width at half max
         width_ms = width_samples * 1000.0 / sample_rate
-        if width_ms > PEAK_MAX_WIDTH_MS:
-            continue  # a plateau, not a tick
         # Taken zone is the MEASURED bump plus PEAK_MIN_SEPARATION_MS of
         # guard on each side (circular within the second, as the
         # acceptance check above already is) -- not a fixed ±max_w, which

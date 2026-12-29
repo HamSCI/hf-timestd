@@ -140,8 +140,8 @@ description = "WWV_25000"
 [wwvb]
 enabled = true                  # master switch for the WWVB consumer + decode loop.  On by
                                 # default since v3.85: decoding only names the date and time
-                                # from the radio (no clock trusted); it feeds nothing to fusion
-                                # until feed_fusion below.  AC0G-ND decodes at ~39 dB SNR.
+                                # from the radio (no clock trusted); it feeds nothing to the
+                                # station's timing.  AC0G-ND decodes at ~39 dB SNR.
 frequency_hz = 60000
 sample_rate = 4000              # NARROW ON PURPOSE -- do not widen.  WWVB is a
                                 # 1 bit/s code on a 60 kHz carrier; extra
@@ -157,16 +157,26 @@ decode_interval_s = 30.0        # how often the decode worker runs (s)
 min_buffer_s = 65.0             # don't decode until the buffer holds >= this (s)
 # ledger_dir = "/var/lib/timestd/wwvb"   # default: <data_root>/wwvb
 
-# --- Layer 4: Fusion source-pool feed (reaches the chrony-disciplining path) ---
-# Leave OFF until a nighttime live-tap run validates the decode chain on real
-# signal at this site.  When true, each accepted minute is written as an L1
-# metrology row under <data_root>/phase2/WWVB_60 and the timestd-fusion service
-# pools it with WWV/WWVH/BPM.  Requires [station] latitude/longitude (or
-# grid_square) so the propagation delay can be computed.
+# --- WWVB on trial beside T3 (docs/WWVB-INTEGRATION.md section 12) ---
+# Once a minute, T3's answer with WWVB and without it go on record in
+# /var/lib/timestd/t3_shadow/wwvb-*.jsonl.  T3 publishes the one without.
+# Needs [station] latitude/longitude (or grid_square) for the delay.
+# t3_shadow = true
+
+# --- The carrier's phase (docs/WWVB-INTEGRATION.md section 13) ---
+# One reading every 10 s in <data_root>/wwvb_phase/phase-<day>.jsonl: how the
+# path from Fort Collins grows and shrinks.  Feeds nothing.  About 1.7 MB a day.
+# phase = true
+# phase_retention_days = 30
+
+# --- L1 rows ---
+# When true, each accepted minute also becomes an L1 metrology row under
+# <data_root>/phase2/WWVB_60, for displays and analysis.  No timing answer
+# uses the rows: fusion leaves WWVB out by rule.  Needs the location too.
 feed_fusion = false
-# Optional GPS-learned propagation-delay override (ms) + 1-sigma (ms).  Until a
-# calibration pass supplies these, the nominal LF model is used and WWVB is
-# graded MARGINAL (appropriately down-weighted in the combiner).
+# Optional GPS-learned propagation-delay override (ms) + 1-sigma (ms), for the
+# L1 rows only; the T3 trial always uses the model.  Without it the rows use the
+# model too and carry the grade MARGINAL.
 # learned_delay_ms = 4.6
 # learned_sigma_ms = 0.8
 
@@ -351,6 +361,8 @@ admission = "auto"
 #                                  the host-clock verdict, and T3 state changes
 #   broadcasts-<channel>-<day>.jsonl  one row per measured broadcast per minute
 #                                  from metrology, plus channel state changes
+#   wwvb-<day>.jsonl               one row per timed WWVB minute from the
+#                                  recorder: T3 with WWVB and without it
 # Each minute row names the sign of every offset it holds in its own
 # `offset_signs` field (reading minus truth throughout).  T3 against T4 comes
 # from two judge residuals of one sign, read in the same row:

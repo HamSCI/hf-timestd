@@ -165,6 +165,15 @@ class WWVHDiscriminator:
         carrier_complex_amps = []
         noise_estimates = []
         
+        # The same for every tick
+        tick_window = np.hanning(tick_duration_samples)
+        freqs = rfftfreq(padded_length, 1/sample_rate)
+        wwv_freq_idx = np.argmin(np.abs(freqs - 1000.0))
+        wwvh_freq_idx = np.argmin(np.abs(freqs - 1200.0))
+        # Noise is measured in the 825-875 Hz guard band
+        noise_low_idx = np.argmin(np.abs(freqs - 825.0))
+        noise_high_idx = np.argmin(np.abs(freqs - 875.0))
+
         # Process seconds 1-58 (skip second 0 with 800ms marker, and 59 for safety margin)
         for second in range(1, 59):
             start_sample = second * samples_per_second
@@ -175,25 +184,18 @@ class WWVHDiscriminator:
             
             # Extract 5ms tick and apply Hann window
             tick_samples = audio_signal[start_sample:end_sample]
-            windowed_tick = tick_samples * np.hanning(len(tick_samples))
+            windowed_tick = tick_samples * tick_window
             
             # Zero-pad to 1 second for 1 Hz FFT resolution
             padded_tick = np.pad(windowed_tick, (0, padded_length - len(windowed_tick)), mode='constant')
             
             # FFT to extract complex amplitudes
             fft_result = rfft(padded_tick)
-            freqs = rfftfreq(padded_length, 1/sample_rate)
             
             # Extract complex values at WWV (1000 Hz) and WWVH (1200 Hz)
-            wwv_freq_idx = np.argmin(np.abs(freqs - 1000.0))
-            wwvh_freq_idx = np.argmin(np.abs(freqs - 1200.0))
-            
             wwv_complex = fft_result[wwv_freq_idx]
             wwvh_complex = fft_result[wwvh_freq_idx]
             
-            # Measure noise in 825-875 Hz guard band
-            noise_low_idx = np.argmin(np.abs(freqs - 825.0))
-            noise_high_idx = np.argmin(np.abs(freqs - 875.0))
             noise_bins = fft_result[noise_low_idx:noise_high_idx]
             
             if len(noise_bins) > 0:
@@ -522,15 +524,12 @@ class WWVHDiscriminator:
             bcd_low_norm = 50 / nyquist   # 50-150 Hz captures 100 Hz BCD
             bcd_high_norm = 150 / nyquist
             sos_bcd = scipy_signal.butter(4, [bcd_low_norm, bcd_high_norm], 'bandpass', output='sos')
-            bcd_100hz = scipy_signal.sosfilt(sos_bcd, iq_samples)
-            
             # Step 2: Use the bandpass-filtered 100 Hz signal directly for correlation
             # The 100 Hz carrier IS the BCD signal - correlate directly with template
-            # For complex IQ, take real part since template is real
-            if np.iscomplexobj(bcd_100hz):
-                bcd_signal = np.real(bcd_100hz)
-            else:
-                bcd_signal = bcd_100hz
+            # For complex IQ, take real part since template is real.  The filter
+            # is real, so filtering the real part alone gives the same samples.
+            bcd_signal = scipy_signal.sosfilt(
+                sos_bcd, np.real(iq_samples).astype(np.float64))
             
             # Normalize signal for correlation
             bcd_signal = bcd_signal - np.mean(bcd_signal)
@@ -789,7 +788,8 @@ class WWVHDiscriminator:
                             wwvh_amp = 0.0
                         
                         # Quality from correlation SNR
-                        noise_floor = np.median(correlation)
+                        if not (self.geo_predictor and frequency_mhz):
+                            noise_floor = np.median(correlation)
                         quality = (c_peak_early + c_peak_late) / (2 * noise_floor) if noise_floor > 0 else 0.0
                         
                         if not np.isfinite(quality):
@@ -906,7 +906,8 @@ class WWVHDiscriminator:
                     else:
                         continue
                     
-                    noise_floor = np.median(correlation)
+                    if not (self.geo_predictor and frequency_mhz):
+                        noise_floor = np.median(correlation)
                     quality = peak_height / noise_floor if noise_floor > 0 else 0.0
                     
                     # === MULTI-EVIDENCE CLASSIFICATION ===

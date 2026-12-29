@@ -1519,6 +1519,13 @@ class MetrologyEngine:
         # spec §5 feed-back); reset before the per-station loop below.
         self.edge_results_this_minute = []
 
+        # What the service writes for this minute.  Cleared here so that no
+        # return path leaves an earlier minute's results behind to be written
+        # again under this minute's time.
+        self._last_tick_results = None
+        self._decoder_comparison_data = None
+        self._last_rtp_attempts = None
+
         # Derive the minute boundary from the authoritative timing source
         # (M-M6).  `system_time` is the writer's start-of-buffer wall-clock
         # estimate from its OWN (possibly stale) GPS/RTP mapping; if a
@@ -1989,6 +1996,7 @@ class MetrologyEngine:
             if not is_dedicated:
                 measurements = self._drop_rows_off_the_shared_ruler(
                     measurements, edge_results)
+            self.edge_detector.release_audio()
 
             # Store edge results for caller to retrieve
             self._last_edge_results = edge_results
@@ -2023,6 +2031,8 @@ class MetrologyEngine:
         # The per-second correlator produces dicts; downstream needs ToneDetectionResult.
         if not measurements:
             logger.debug(f"{self.channel_name}: No signals detected at expected times")
+            # The rejected attempts are still evidence; see the end of this method.
+            self._last_rtp_attempts = all_attempts if all_attempts else None
             self._note_geometry_rejections({}, 0)
             return []
         
@@ -2155,12 +2165,14 @@ class MetrologyEngine:
         if signal_present and self.tick_filters:
             logger.debug(f"{self.channel_name}: Running tick phase extraction for "
                         f"{len(self.tick_filters)} stations (physics, not timing)")
+            band_cache: Dict[Any, Any] = {}  # this minute's IQ only
             for station_type, tick_filter in self.tick_filters.items():
                 try:
                     tick_analysis = tick_filter.process_minute(
                         iq_samples, minute_number,
                         buffer_timing=buffer_timing,
-                        minute_boundary=minute_boundary
+                        minute_boundary=minute_boundary,
+                        band_cache=band_cache,
                     )
                     if tick_analysis and tick_analysis.valid_windows > 0:
                         tick_results[station_type.value] = tick_analysis
@@ -2238,6 +2250,8 @@ class MetrologyEngine:
                 except Exception as e:
                     logger.warning(f"{self.channel_name}: {station_type.value} tick extraction failed: {e}")
             
+            del band_cache
+
             # Periodically update comparison metrics for API exposure (every 10 minutes)
             if self.comparison_tracker and self.minutes_processed % 10 == 0:
                 self.decoder_config.update_comparison_metrics(self.comparison_tracker)

@@ -360,9 +360,26 @@ class TickEdgeDetector:
         self._template_half_len: Dict[str, int] = {}
         self._psf: Dict[str, np.ndarray] = {}  # Template autocorrelation (PSF)
         
+        # The bandpass does not depend on the station, so every pass over one
+        # minute's audio shares it (see _bandpassed / release_audio).
+        self._bp_source: Optional[np.ndarray] = None
+        self._bp_result: Optional[np.ndarray] = None
+
         self._init_bandpass()
         self._init_templates()
     
+    def _bandpassed(self, audio_signal: np.ndarray) -> np.ndarray:
+        """The 800-1400 Hz band of this audio, filtered once per array."""
+        if self._bp_result is None or self._bp_source is not audio_signal:
+            self._bp_result = sosfiltfilt(self._bandpass_sos, audio_signal)
+            self._bp_source = audio_signal
+        return self._bp_result
+
+    def release_audio(self) -> None:
+        """Drop the kept arrays (~20 MB) once a minute's passes are done."""
+        self._bp_source = None
+        self._bp_result = None
+
     def _init_bandpass(self):
         """Initialize 800-1400 Hz bandpass filter (matches ntpd design)."""
         nyquist = self.sample_rate / 2
@@ -706,7 +723,7 @@ class TickEdgeDetector:
         
         # Bandpass filter to isolate tick frequency band
         try:
-            filtered = sosfiltfilt(self._bandpass_sos, audio_signal)
+            filtered = self._bandpassed(audio_signal)
         except Exception as e:
             logger.debug(f"Tick edge bandpass failed for {station}: {e}")
             return None

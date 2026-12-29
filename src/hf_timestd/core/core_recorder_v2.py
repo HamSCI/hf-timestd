@@ -364,6 +364,9 @@ AGC_POLICY_GAIN_DB = 0.0
 #: Buffer long enough to hold a whole six-minute WWVB symbol when a decode pass
 #: runs up to 30 s after it ends.  About 13 MB at 4 kS/s.
 WWVB_EXTENDED_WINDOW_S = 400.0
+#: Samples missing for longer than this mean radiod restarted; its oscillator then
+#: starts at a new phase, and the WWVB phase count begins again.
+WWVB_PHASE_MAX_LOSS_S = 3.0
 
 
 class CoreRecorderV2:
@@ -1150,6 +1153,15 @@ class CoreRecorderV2:
         self._wwvb_decode_stop = threading.Event()
         self._wwvb_first_sample_logged = False
         self._wwvb_ledger = None  # created lazily in _start_wwvb_stream
+        # T3 with and without WWVB, on record only (wwvb_t3_shadow.py).
+        self._wwvb_t3_shadow = None
+        self._wwvb_counter_map: Optional[CounterMap] = None
+        self._wwvb_status_wired = False
+        # The 60 kHz carrier's phase, on record only (wwvb_phase.py).
+        self._wwvb_phase = None                 # WwvbPhaseTracker
+        self._wwvb_phase_record = None          # its daily files
+        self._wwvb_phase_gpsdo = None           # GpsdoProbe
+        self._wwvb_phase_broke = False          # stream restarted since last read
 
         self.ntp_status_lock = threading.Lock()
 
@@ -1369,6 +1381,7 @@ class CoreRecorderV2:
             while self.running:
                 time.sleep(1)
                 now = time.time()
+                self._revive_side_channels()
 
                 # Update NTP status (every 10 seconds)
                 if now - last_status_time >= 10:
@@ -1451,6 +1464,8 @@ class CoreRecorderV2:
             items = list(self.recorders.items())
             if self._t6_channel_info is not None:
                 items.append(("T6", None))
+            if getattr(self, "_wwvb_t3_shadow", None) is not None:
+                items.append(("WWVB", None))
             n = len(items)
             if not n:
                 return
@@ -1476,6 +1491,11 @@ class CoreRecorderV2:
             logger.exception("counter map refresh failed")
 
     def _refresh_one_counter_map(self, desc, rec, time_left_s: float) -> None:
+        if desc == "WWVB" and rec is None:
+            ci = self._wwvb_channel_info
+            self._wwvb_counter_map = self._counter_probe.refresh(
+                "WWVB", ci.ssrc, ci.sample_rate, time_left_s=time_left_s)
+            return
         if rec is None:
             ci = self._t6_channel_info
             self._t6_counter_map = self._counter_probe.refresh(
@@ -1807,6 +1827,73 @@ class CoreRecorderV2:
             logger.error(f"Failed to initialize channels: {e}", exc_info=True)
             return False
 
+    #: Silence after which T6's or WWVB's channel is asked for again.
+    SIDE_CHANNEL_SILENCE_S = 15.0
+    #: At least this long between two requests for one channel.
+    SIDE_CHANNEL_RETRY_S = 30.0
+
+    def _watch_side_channel(self, name: str, request: dict) -> None:
+        """Remember how to ask radiod for ``name``'s channel again."""
+        watch = getattr(self, '_side_channels', None)
+        if watch is None:
+            watch = self._side_channels = {}
+        watch[name] = {'request': request, 'last': time.monotonic(),
+                       'tried': None, 'attempts': 0, 'thread': None}
+
+    def _side_channel_heard(self, name: str) -> None:
+        """A batch arrived on ``name``.  Hot path; never raises."""
+        w = (getattr(self, '_side_channels', None) or {}).get(name)
+        if w is None:
+            return
+        w['last'] = time.monotonic()
+        if w['attempts']:
+            logger.info("%s: samples again after %d channel request(s)",
+                        name, w['attempts'])
+            w['attempts'] = 0
+
+    def _revive_side_channels(self) -> None:
+        """Ask radiod again for a T6 or WWVB channel that went silent.
+
+        A restarted radiod has forgotten both.  The archive channels have a
+        health monitor each; these two had none, and came back only because
+        the recorder itself hung and was killed (AC0G-B2 2026-12-28).
+
+        The stream's socket still listens on the same group for the same
+        SSRC, and the STATUS listener refreshes the ChannelInfo in place, so
+        the request is all that is missing.  It runs on its own thread:
+        ensure_channel waits up to 30 s for a radiod that is down."""
+        now = time.monotonic()
+        for name, w in (getattr(self, '_side_channels', None) or {}).items():
+            if now - w['last'] < self.SIDE_CHANNEL_SILENCE_S:
+                continue
+            if w['thread'] is not None and w['thread'].is_alive():
+                continue
+            if (w['tried'] is not None
+                    and now - w['tried'] < self.SIDE_CHANNEL_RETRY_S):
+                continue
+            w['tried'] = now
+            w['attempts'] += 1
+            # Once as it starts, then about every 10 min while it lasts.
+            loud = w['attempts'] % 20 == 1
+            if loud:
+                logger.warning(
+                    "%s: no samples for %.0f s; asking radiod for its channel "
+                    "again (request %d; radiod may have restarted)",
+                    name, now - w['last'], w['attempts'])
+            w['thread'] = threading.Thread(
+                target=self._request_side_channel,
+                args=(name, w['request'], loud),
+                name=f"Revive-{name}", daemon=True)
+            w['thread'].start()
+
+    def _request_side_channel(self, name: str, request: dict,
+                              loud: bool) -> None:
+        try:
+            self.control.ensure_channel(**request)
+        except Exception as exc:  # noqa: BLE001 -- the next tick retries
+            if loud:
+                logger.warning("%s: channel request failed: %s", name, exc)
+
     def _start_t6_stream(self):
         """Provision the BPSK PPS channel (no archive) on a dedicated
         RadiodStream, isolated from the archive channels.
@@ -1860,7 +1947,7 @@ class CoreRecorderV2:
 
         # Dedicated RadiodStream + per-channel UDP socket.
         try:
-            channel_info = self.control.ensure_channel(
+            request = dict(
                 frequency_hz=freq_hz,
                 preset='iq',
                 sample_rate=sr,
@@ -1875,6 +1962,7 @@ class CoreRecorderV2:
                 # Self-destruct timer; CoreRecorderV2 keeps it refreshed.
                 lifetime=RADIOD_LIFETIME_FRAMES,
             )
+            channel_info = self.control.ensure_channel(**request)
             self._t6_channel_info = channel_info
             if channel_info is not None and getattr(channel_info, 'ssrc', 0):
                 self._lifetime_entries.append((self.control, channel_info.ssrc))
@@ -1911,6 +1999,7 @@ class CoreRecorderV2:
                 # without affecting steady-state latency.
                 resequence_buffer_size=256,
             )
+            self._watch_side_channel('T6', request)
             self._t6_stream.start()
             logger.info(f"T6 BPSK PPS stream started: {desc} at {freq_hz/1e6:.6f} MHz")
         except Exception as e:
@@ -1938,7 +2027,7 @@ class CoreRecorderV2:
         ledger_dir = Path(cfg.get('ledger_dir', str(self.output_dir / 'wwvb')))
 
         try:
-            channel_info = self.control.ensure_channel(
+            request = dict(
                 frequency_hz=freq_hz,
                 preset='iq',
                 sample_rate=sr,
@@ -1948,15 +2037,28 @@ class CoreRecorderV2:
                 timeout=30.0,
                 lifetime=RADIOD_LIFETIME_FRAMES,
             )
+            channel_info = self.control.ensure_channel(**request)
             self._wwvb_channel_info = channel_info
             if channel_info is not None and getattr(channel_info, 'ssrc', 0):
                 self._lifetime_entries.append((self.control, channel_info.ssrc))
 
             self._wwvb_ledger = WwvbLedger(ledger_dir)
 
-            # Layer 4: optional Fusion source-pool feed (default off — gated
-            # on [wwvb] feed_fusion because it reaches the chrony-disciplining
-            # path).  Best-effort; failure leaves WWVB ledger-only.
+            # T3 with and without WWVB, side by side on record.  Feeds
+            # nothing, so it runs wherever WWVB decodes.
+            try:
+                self._setup_wwvb_t3_shadow(channel_info)
+            except Exception as exc:
+                logger.warning(f"WWVB T3 shadow setup failed; no shadow rows: {exc}")
+
+            # The carrier's phase, on record.  Feeds nothing either.
+            try:
+                self._setup_wwvb_phase(sr)
+            except Exception as exc:
+                logger.warning(f"WWVB phase setup failed; no phase rows: {exc}")
+
+            # Layer 4: optional L1 rows ([wwvb] feed_fusion, default off).
+            # Best-effort; failure leaves WWVB ledger-only.
             if cfg.get('feed_fusion', False):
                 try:
                     self._setup_wwvb_fusion_feed(channel_info, desc)
@@ -1975,6 +2077,7 @@ class CoreRecorderV2:
                 # archive-rollover stalls on the shared MultiStream.
                 resequence_buffer_size=256,
             )
+            self._watch_side_channel('WWVB', request)
             self._wwvb_stream.start()
 
             self._wwvb_decode_stop.clear()
@@ -1996,14 +2099,132 @@ class CoreRecorderV2:
                 self._wwvb_ledger.close()
                 self._wwvb_ledger = None
 
+    def _wwvb_receiver_location(self):
+        """``(lat, lon)`` for the WWVB path, or None when unknown.
+        Explicit lat/lon wins, else the Maidenhead grid."""
+        from hamsci_dsp.geometry import grid_to_latlon
+        lat = self.station_config.get('latitude')
+        lon = self.station_config.get('longitude')
+        if not lat or not lon:  # None or 0.0 placeholder
+            grid = (self.station_config.get('grid_square') or '').strip()
+            if len(grid) >= 4:
+                lat, lon = grid_to_latlon(grid)
+        return (float(lat), float(lon)) if lat and lon else None
+
+    def _wire_wwvb_status(self, channel_info) -> None:
+        """Keep the WWVB channel's GPS_TIME / RTP_TIMESNAP pair fresh, and
+        restart-aware, through radiod's STATUS listener, as T6 does.  The
+        shadow and the L1 feed both need it; the first caller wires it."""
+        if getattr(self, '_wwvb_status_wired', False):
+            return
+        control = getattr(self, 'control', None)
+        start_fn = getattr(control, 'start_status_listener', None) if control else None
+        if start_fn is None or not getattr(channel_info, 'ssrc', 0):
+            return
+        try:
+            start_fn().register_channel(channel_info)
+            self._wwvb_status_wired = True
+            logger.info(
+                f"WWVB channel SSRC {channel_info.ssrc:08x} wired to radiod "
+                f"STATUS listener — gps_time/rtp_timesnap refresh per broadcast"
+            )
+        except Exception as exc:
+            logger.warning(f"WWVB STATUS-listener wiring failed: {exc}")
+
+    def _setup_wwvb_t3_shadow(self, channel_info) -> None:
+        """Build the with-and-without-WWVB record of T3 ([wwvb] t3_shadow,
+        default on; [timing.t3_shadow] names the directory and retention,
+        and its enabled = false turns this off too)."""
+        timing = self.config.get('timing') or {}
+        t3s = timing.get('t3_shadow') if isinstance(timing.get('t3_shadow'), dict) else {}
+        for table, value in (('wwvb', self._wwvb_config.get('t3_shadow', True)),
+                             ('timing.t3_shadow', t3s.get('enabled', True))):
+            if value is False or str(value).strip().lower() == 'false':
+                logger.info(f"[{table}] turns the WWVB T3 shadow off")
+                return
+        where = self._wwvb_receiver_location()
+        if where is None:
+            logger.warning(
+                "WWVB T3 shadow needs the receiver location (set [station] "
+                "latitude/longitude or grid_square); no shadow rows")
+            return
+        from .registration_store import RegistrationStore
+        from .t3_shadow_record import T3ShadowRecord
+        from .wwvb_t3_shadow import STREAM, WwvbT3Shadow
+        self._wire_wwvb_status(channel_info)
+        self._wwvb_t3_shadow = WwvbT3Shadow(
+            T3ShadowRecord(
+                STREAM, Path(t3s.get('directory') or T3ShadowRecord.DEFAULT_DIR),
+                int(t3s.get('retention_days', 14))),
+            RegistrationStore(), *where)
+        logger.info("WWVB T3 shadow on: T3 with and without WWVB, on record "
+                    "only; T3 publishes the answer without it")
+
+    def _note_wwvb_t3_shadow(self, frame, anchor_rtp, sample_rate: float) -> None:
+        """Hand one accepted WWVB minute to the shadow.  Never raises."""
+        shadow = getattr(self, '_wwvb_t3_shadow', None)
+        if shadow is None:
+            return
+        try:
+            from .counter_epoch_tracker import map_fits_raw_pair
+            gps, snap = read_anchor_pair(self._wwvb_channel_info) or (None, None)
+            cmap = getattr(self, '_wwvb_counter_map', None)
+            # The map refreshes once a minute, the raw pair follows radiod at
+            # once: a map that does not fit it belongs to an ended run.
+            if not map_fits_raw_pair(cmap, gps, snap):
+                return
+            anchor = getattr(self, '_t6_native_anchor', None)
+            shadow.observe(
+                frame, anchor_rtp=anchor_rtp, sample_rate=sample_rate,
+                wwvb_map=cmap, t6_anchor=anchor,
+                t6_map=self._t6_map_for_anchor(
+                    anchor, getattr(self, '_t6_counter_map', None)),
+                t6_authoritative=self._t6_anchor_is_authoritative())
+        except Exception as exc:  # noqa: BLE001 — never disturb recording
+            logger.debug(f"WWVB T3 shadow skipped a minute: {exc!r}")
+
+    def _setup_wwvb_phase(self, sample_rate: int) -> None:
+        """Build the record of WWVB's carrier phase ([wwvb] phase, on by
+        default).  Its own folder: disk trims empty ``wwvb/`` after a day or
+        two on a short disk, and the curve wants weeks."""
+        cfg = self._wwvb_config
+        if not cfg.get('phase', True):
+            logger.info("[wwvb] phase = false: no carrier-phase record")
+            return
+        from .gpsdo_probe import GpsdoProbe
+        from .t3_shadow_record import T3ShadowRecord
+        from .wwvb_phase import WwvbPhaseTracker
+        where = Path(cfg.get('phase_dir') or self.output_dir / 'wwvb_phase')
+        self._wwvb_phase_record = T3ShadowRecord(
+            'phase', where, int(cfg.get('phase_retention_days', 30)))
+        self._wwvb_phase_gpsdo = GpsdoProbe()
+        self._wwvb_phase = WwvbPhaseTracker(sample_rate)
+        logger.info(f"WWVB carrier phase on record in {where}")
+
+    def _note_wwvb_phase(self, iq, anchor_rtp, now, restarted: bool) -> None:
+        """Hand the decode loop's snapshot to the phase tracker.  Never raises."""
+        tracker = getattr(self, '_wwvb_phase', None)
+        if tracker is None:
+            return
+        try:
+            rows = tracker.process(iq, anchor_rtp, now.timestamp(), restarted)
+            if not rows:
+                return
+            gpsdo = self._wwvb_phase_gpsdo.discipline()[0]
+            for row in rows:
+                self._wwvb_phase_record.append({**row, "gpsdo": gpsdo})
+        except Exception as exc:  # noqa: BLE001 -- a record must not stop decoding
+            logger.debug(f"WWVB phase skipped a pass: {exc!r}")
+
     def _setup_wwvb_fusion_feed(self, channel_info, channel_name):
         """Wire the L1 metrology writer + RTP->UTC closure so accepted WWVB
-        minutes can join the Fusion source pool (Layer 4).
+        minutes reach the station's L1 rows (Layer 4).
 
         Writes ``L1_metrology_measurements`` rows into the phase2 channel
-        directory (``<data_root>/phase2/<channel_name>``) so the central
-        ``timestd-fusion`` service discovers WWVB_60 as a source alongside the
-        HF channels.  ``raw_toa_ms`` carries the WWVB ``timing_error_ms``
+        directory (``<data_root>/phase2/<channel_name>``), where displays and
+        analysis read them.  ``timestd-fusion`` leaves WWVB out by rule
+        (``_discover_channels``) until the T3 shadow shows it helps.
+        ``raw_toa_ms`` carries the WWVB ``timing_error_ms``
         (D_clock); see ``wwvb_fusion.build_l1_row`` for the timing convention.
 
         Raises on misconfiguration; the caller treats any failure as
@@ -2016,24 +2237,16 @@ class CoreRecorderV2:
         # exception here as "stay ledger-only", so a relative import made feed_fusion
         # impossible to enable while logging only a warning (AC0G-B4, 2026-08-19).
         from hf_timestd.data_product_registry import DataProductRegistry
-        from hamsci_dsp.geometry import grid_to_latlon
 
-        # Receiver location: explicit lat/lon wins, else Maidenhead grid.
-        lat = self.station_config.get('latitude')
-        lon = self.station_config.get('longitude')
-        if not lat or not lon:  # None or 0.0 placeholder
-            grid = (self.station_config.get('grid_square') or '').strip()
-            if len(grid) >= 4:
-                lat, lon = grid_to_latlon(grid)
-        if not lat or not lon:
+        where = self._wwvb_receiver_location()
+        if where is None:
             logger.warning(
                 "WWVB feed_fusion enabled but receiver location unknown "
                 "(set [station] latitude/longitude or grid_square); staying "
                 "ledger-only"
             )
             return
-        self._wwvb_rx_lat = float(lat)
-        self._wwvb_rx_lon = float(lon)
+        self._wwvb_rx_lat, self._wwvb_rx_lon = where
 
         # radiod's clock is independent of this host (radiod may run on another
         # machine) but its RTP timeline is GPSDO-disciplined.  Keep the
@@ -2042,17 +2255,7 @@ class CoreRecorderV2:
         # The listener picks up a new snapshot whenever radiod restarts or
         # re-snaps, which is what keeps the RTP->UTC mapping in the correct
         # counter space across a discontinuity.
-        control = getattr(self, 'control', None)
-        start_fn = getattr(control, 'start_status_listener', None) if control else None
-        if start_fn is not None and getattr(channel_info, 'ssrc', 0):
-            try:
-                start_fn().register_channel(channel_info)
-                logger.info(
-                    f"WWVB channel SSRC {channel_info.ssrc:08x} wired to radiod "
-                    f"STATUS listener — gps_time/rtp_timesnap refresh per broadcast"
-                )
-            except Exception as exc:
-                logger.warning(f"WWVB STATUS-listener wiring failed: {exc}")
+        self._wire_wwvb_status(channel_info)
 
         # RTP -> receiver UTC seconds via radiod's GPSDO snapshot, NOT the host
         # wall clock.  Per ARCHITECTURE.md §2 / ARCHITECTURE-FIRST-PRINCIPLES
@@ -2126,6 +2329,7 @@ class CoreRecorderV2:
         separate thread so an FFT in the demod path can never stall the
         RTP receive loop.
         """
+        self._side_channel_heard('WWVB')
         cfg = self._wwvb_config
         sample_rate = int(cfg.get('sample_rate', 24_000))
         # Six-minute symbols need WWVB_EXTENDED_WINDOW_S; the one-minute
@@ -2151,6 +2355,7 @@ class CoreRecorderV2:
                 # No RTP provenance this batch -> can't anchor; invalidate so
                 # the decode loop falls back to ledger-only (no Fusion timing).
                 self._wwvb_anchor_rtp = None
+                self._wwvb_phase_broke = True
             else:
                 rtp0 = int(rtp0) & 0xFFFFFFFF
                 # NOTE (fix round 1, task 9 review F1/F2): this stream is
@@ -2208,6 +2413,11 @@ class CoreRecorderV2:
                             f"{rtp0}; dropping {self._wwvb_buf_samples} buffered "
                             f"samples and re-anchoring"
                         )
+                        # A lost packet leaves the carrier's phase alone.  A
+                        # restarted radiod begins at a new one.
+                        lost = (rtp0 - expected) & 0xFFFFFFFF
+                        if lost > WWVB_PHASE_MAX_LOSS_S * sample_rate:
+                            self._wwvb_phase_broke = True
                         self._wwvb_buf.clear()
                         self._wwvb_buf_samples = 0
                         self._wwvb_anchor_rtp = rtp0
@@ -2267,6 +2477,10 @@ class CoreRecorderV2:
                 # (no RTP provenance / post-discontinuity).  Captured under the
                 # lock so it stays consistent with the concatenated samples.
                 anchor_rtp = self._wwvb_anchor_rtp
+                phase_broke = getattr(self, '_wwvb_phase_broke', False)
+                self._wwvb_phase_broke = False
+
+            self._note_wwvb_phase(long_iq, anchor_rtp, now, phase_broke)
 
             # A six-minute symbol stays in the buffer for a pass or two after
             # it ends; log it once.
@@ -2373,7 +2587,11 @@ class CoreRecorderV2:
                         edges_used=f.seconds_used,
                     )
 
-            # --- Layer 4: feed accepted minutes into the Fusion source pool ---
+            # T3 with and without this minute, on record only.
+            for f in accepted:
+                self._note_wwvb_t3_shadow(f, anchor_rtp, sample_rate)
+
+            # --- Layer 4: accepted minutes become L1 rows ---
             # Each accepted frame becomes an L1 metrology row whose raw_toa_ms
             # carries timing_error_ms (D_clock).  Gated: writer is None unless
             # [wwvb] feed_fusion is enabled and the feed wired up successfully.
@@ -4392,6 +4610,104 @@ class CoreRecorderV2:
                 "pause near this time.")
             self._t6_apply_authority_decision(authority.on_counter_step())
 
+    #: After a counter change, an offset larger than this comes from an
+    #: anchor still in the old counter.  The offset is radiod's clock error,
+    #: milliseconds in service; the two counters differ by the old one's age.
+    T6_OLD_COUNTER_OFFSET_NS = 30_000_000_000
+
+    def _t6_check_radiod_counter(self) -> None:
+        """Withdraw the T6 anchor when radiod starts a new RTP counter.
+
+        The anchor maps the OLD counter to UTC, so paired with the new
+        counter it gives an offset wrong by hours.  B2 2026-12-28: B1's
+        radiod restarted at 03:28:54Z, T6's samples stopped, and 6 s later
+        the status writer published -20,721 s as an AUTHORITATIVE T6 offset;
+        two recorders labelled their slots 5 h 45 min early.
+
+        ``_t6_check_counter_step`` cannot catch that: it runs on samples and
+        there were none.  So this reads radiod's pair, which the STATUS
+        listener refreshes with or without samples, and runs from the status
+        writer as well as the sample path.  It only withdraws; the sample
+        path drops the old lock (``_t6_drop_lock_on_new_counter``).
+
+        A step of radiod's own clock by more than the 2 s allowance looks
+        the same and costs one re-acquisition."""
+        from .counter_epoch_tracker import (
+            COUNTER_EPOCH_SKEW_ALLOWANCE_S, pair_step_s)
+        ci = getattr(self, '_t6_channel_info', None)
+        rate = getattr(ci, 'sample_rate', None)
+        pair = read_anchor_pair(ci)
+        if pair is None or not isinstance(rate, int) or rate <= 0:
+            return
+        prev = getattr(self, '_t6_last_pair', None)
+        self._t6_last_pair = pair
+        if prev is not None:
+            step_s = pair_step_s(prev, pair, rate)
+            if abs(step_s) > COUNTER_EPOCH_SKEW_ALLOWANCE_S:
+                self._t6_counter_changed = True
+                self._t6_lock_is_old_counter = True
+                self._t6_withdraw_old_counter_anchor(
+                    "radiod's (GPS_TIME, RTP_TIMESNAP) pair moved %+.3f s "
+                    "off its own line" % step_s)
+                return
+        if getattr(self, '_t6_counter_changed', False):
+            # An estimate folded before the change can land after it.
+            offset_ns = self._compute_rtp_to_utc_offset_ns()
+            if offset_ns is None:
+                return
+            if abs(offset_ns) > self.T6_OLD_COUNTER_OFFSET_NS:
+                self._t6_lock_is_old_counter = True
+                self._t6_withdraw_old_counter_anchor(
+                    "an anchor captured since puts the offset at %+.3f s"
+                    % (offset_ns / 1e9))
+            else:
+                self._t6_counter_changed = False
+
+    def _t6_withdraw_old_counter_anchor(self, why: str) -> None:
+        """Drop the anchor now: no DEGRADED dwell and no coast, which both
+        assume the counter the anchor was captured in."""
+        if getattr(self, '_t6_native_anchor', None) is None:
+            return
+        logger.critical(
+            "T6 ANCHOR WITHDRAWN: radiod started a new RTP counter (%s).  "
+            "The anchor names the old one, so no T6 offset is published "
+            "until T6 acquires on the new counter.", why)
+        authority = getattr(self, '_t6_authority', None)
+        if authority is not None:
+            self._t6_apply_authority_decision(authority.on_counter_step())
+        # Also an anchor the coarse cascade captured, or one held while the
+        # authority was still acquiring.
+        self._t6_native_anchor = None
+
+    def _t6_drop_lock_on_new_counter(self) -> None:
+        """Sample path only: forget a lock folded on the old counter, so the
+        cascade cannot disambiguate an old edge against the new pair."""
+        if not getattr(self, '_t6_lock_is_old_counter', False):
+            return
+        self._t6_lock_is_old_counter = False
+        self._t6_forget_lock("radiod started a new RTP counter")
+        self._t6_last_locked_wall = time.monotonic()
+
+    def _t6_forget_lock(self, reason: str) -> None:
+        """Reset the calibrator, authority, fine stage and disambiguation."""
+        self._t6_calibrator.reset()
+        if getattr(self, '_t6_authority', None) is not None:
+            self._t6_apply_authority_decision(
+                self._t6_authority.on_mf_unlock())
+        if getattr(self, '_t6_fine_stage', None) is not None:
+            self._t6_fine_stage.reset()
+            # Repudiate the tracked position too — reset() spares it.
+            self._t6_fine_stage.clear_own_offset()
+        self._t6_battery_forget_run(reason)
+        self._t6_last_chain_delay_ns = None
+        # Re-arm.  Leaving this True would re-fire the stuck reset every
+        # T6_STUCK_TIMEOUT_SEC for as long as the MF stays unlocked -- a
+        # persistent condition logging on a timer.  One reset per lock.
+        self._t6_mf_ever_locked = False
+        self._t6_disambiguation_ns = 0
+        self._t6_wrap_rejections = 0
+        self._t6_recent_raw.clear()
+
     def _t6_apply_authority_decision(self, decision) -> None:
         """Install/invalidate the T6 anchor per the authority decision.
         Every state transition is loud (expose-don't-correct)."""
@@ -6344,6 +6660,7 @@ class CoreRecorderV2:
 
     def _t6_on_samples(self, samples, quality):
         """Sample callback for the BPSK PPS stream — feeds the calibrator."""
+        self._side_channel_heard('T6')
         # T5 pairing arrival point (P2, audit G5b): record the RTP
         # counter observed "now" so the LB-142x integer second can be
         # paired against the substrate.  Single tuple assignment — safe
@@ -6458,6 +6775,17 @@ class CoreRecorderV2:
             self._t6_input_bad = bad_now
 
         self._t6_watch_slips(samples, quality)
+
+        # Before the calibrator sees the batch: a lock from radiod's last
+        # RTP counter must not meet samples from the new one.
+        try:
+            self._t6_check_radiod_counter()
+            self._t6_drop_lock_on_new_counter()
+        except Exception as e:  # noqa: BLE001 — never stop the sample path
+            if not getattr(self, '_t6_counter_check_warned', False):
+                self._t6_counter_check_warned = True
+                logger.error("T6 radiod-counter check failed (logged once): "
+                             "%s", e, exc_info=True)
 
         result = self._t6_calibrator.process_samples(
             samples, resolve_batch_rtp(quality)
@@ -6619,24 +6947,7 @@ class CoreRecorderV2:
                 f"Resetting calibrator + disambiguation; will re-acquire "
                 f"at current operating point."
             )
-            self._t6_calibrator.reset()
-            if getattr(self, '_t6_authority', None) is not None:
-                self._t6_apply_authority_decision(
-                    self._t6_authority.on_mf_unlock())
-            if getattr(self, '_t6_fine_stage', None) is not None:
-                self._t6_fine_stage.reset()
-                # Repudiate the tracked position too — reset() spares it.
-                self._t6_fine_stage.clear_own_offset()
-            self._t6_battery_forget_run("calibrator stuck unlocked")
-            self._t6_last_chain_delay_ns = None
-            # Re-arm.  Leaving this True would re-fire the whole reset
-            # every T6_STUCK_TIMEOUT_SEC for as long as the MF stays
-            # unlocked -- a persistent condition logging on a timer.
-            # One reset per lock, as before.
-            self._t6_mf_ever_locked = False
-            self._t6_disambiguation_ns = 0
-            self._t6_wrap_rejections = 0
-            self._t6_recent_raw.clear()
+            self._t6_forget_lock("calibrator stuck unlocked")
             self._t6_last_locked_wall = wall_now
 
         if result is not None and result.locked:
@@ -7519,6 +7830,9 @@ class CoreRecorderV2:
 
         """Write status to JSON file for web-ui monitoring."""
         try:
+            # Before anything reads the anchor: samples may have stopped
+            # with radiod, and this block feeds authority.json.
+            self._t6_check_radiod_counter()
             status = {
                 'service': 'core_recorder',
                 'version': '2.1-radiod_stream',

@@ -25,6 +25,65 @@ Three changes:
 
 WWVH rows stored before this change stay in the database and remain mislabeled.
 
+### Added — WWVB's carrier phase on record
+
+Every 10 s the recorder writes the phase of WWVB's 60 kHz carrier to
+`<data_root>/wwvb_phase/phase-YYYYMMDD.jsonl`.  Its changes show the path from
+Fort Collins growing and shrinking, to about 0.1 us.  It reads the WWVB decoder's
+buffer and feeds nothing.  On wherever WWVB decodes; `[wwvb] phase = false`
+turns it off.  See `docs/WWVB-INTEGRATION.md` section 13.
+
+### Fixed — a minute without a detection no longer repeats the last one
+
+When no tone was detected, the metrology engine returned early and kept the
+results of the last minute that had one.  The service wrote them again under the
+new minute's time: rows in `L2_detection_attempts`, `L2_tick_phase` and the
+tone-correlator rows of `L1_all_arrivals`.  Such a minute now writes its own
+rejected attempts and no tick-phase rows.  In older data, a detection-attempt
+row whose `utc_second` lies outside its own minute is a repeat.
+
+### Added — T3 with and without WWVB, side by side on record
+
+Once a minute the recorder combines T3's channels twice, without WWVB and with
+it, and writes both answers beside T6's to
+`/var/lib/timestd/t3_shadow/wwvb-YYYYMMDD.jsonl`.  T3 still publishes the
+answer without WWVB.  `scripts/wwvb_t3_shadow_report.py` says, hour by hour,
+which came closer to GPS time.  On wherever WWVB decodes; `[wwvb] t3_shadow =
+false` turns it off.  See `docs/WWVB-INTEGRATION.md` section 12.
+
+### Fixed — the WWVB fusion switch says what it does
+
+`[wwvb] feed_fusion = true` promised to pool WWVB with WWV, WWVH and BPM.
+Fusion's channel discovery skipped WWVB's folder, so it never happened.  The
+switch writes WWVB's L1 rows, as before, and the documents now say so.  Fusion
+leaves WWVB out by a stated rule, no longer by the shape of its folder.
+
+### Fixed — T6 and WWVB come back after a radiod restart
+
+A restarted radiod has forgotten every channel.  The archive channels asked for
+theirs again; T6 and WWVB did not, and returned only when the recorder itself
+restarted.  The recorder now asks again for either one after 15 s of silence.
+
+### Fixed — a radiod restart no longer hangs the core recorder
+
+When a channel fell silent, its health monitor took the channel's lock and
+stopped the old stream.  Stopping delivers the stream's last batch, and that
+delivery waited for the same lock on the same thread.  The status writer then
+waited behind it until systemd's watchdog killed the recorder 3 minutes later.
+The lock is now re-entrant.
+
+### Fixed — a radiod restart withdraws the T6 anchor at once
+
+A T6 anchor maps one RTP counter to UTC, and radiod starts a new counter each
+time it starts.  The recorder checked for that only when samples arrived.  On
+B2, 2026-12-28, B1's radiod restarted, and the status writer paired the old
+anchor with the new counter and published an offset of -20,721 s as T6.  Two
+recorders labelled their slots 5 h 45 min early.  The status writer and the
+sample path now both compare radiod's (GPS_TIME, RTP_TIMESNAP) pair with the
+one before it.  A move of more than 2 s withdraws the anchor, and the station
+falls to its next tier until T6 acquires again.  A step of radiod's own clock
+by more than 2 s does the same.
+
 ### Changed — archive seams follow the RTP counter (v3.101)
 
 Each 10-minute chunk of the raw IQ archive now starts exactly
@@ -599,6 +658,15 @@ Runbook: `docs/HDF5-TO-SQLITE-MIGRATION.md`.
 - **pyproject.toml / constraints.txt**: Bumped `ka9q-python` from `>=3.3.0` / `==3.4.2` to `>=3.7.1` / `==3.7.1`. Required for multi-encoding `_parse_samples()` dispatch and `ManagedStream` encoding passthrough on init/restore.
 - **stream_recorder_v2.py**: Removed obsolete `RobustManagedStream` wrapper class (~150 lines). ka9q-python 3.7.1 `ManagedStream` natively supports the `encoding` parameter, making the wrapper unnecessary. Cleaned stale "ManagedStream" references in comments/docstrings.
 - **core_recorder_v2.py**: Completed `_resolve_encoding()` map — was only 3 of 9 encodings (`F32`, `S16LE`, `OPUS`); now covers all ka9q-python encodings (`S16BE`, `S16LE`, `F32`, `F32LE`, `F32BE`, `F16`, `F16LE`, `F16BE`, `OPUS`). Removed stale `RobustManagedStream` import.
+
+### Changed — a metrology minute costs about a quarter less CPU
+
+Same rows out.  The fold-peak search measures all widths in one pass; the tick
+detectors filter each minute's audio once and share it between stations; the
+1500 Hz hour-tone envelope is computed only when the tick loop needs it.  The
+unit runs one BLAS thread per worker, and lets hamsci-dsp share IRI-2020
+results between the workers (`HAMSCI_IRI_SHARE_DIR`).  The BLAS setting moves
+last digits, by parts in 1e13.
 
 ## [7.0.0] - 2026-04-11
 

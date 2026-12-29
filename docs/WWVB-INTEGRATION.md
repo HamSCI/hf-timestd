@@ -1,10 +1,9 @@
 # WWVB integration: closing the daytime/nighttime coverage gap
 
-**Status (2026-12-26):** The recorder receives, decodes and logs WWVB.
+**Status (2026-12-28):** The recorder receives, decodes and logs WWVB.
 Six hours of reception at two stations, measured against GPS, back the
-decoder (§8).  Fusion can take WWVB (§11), but the setting that allows it,
-`[wwvb] feed_fusion`, stands off by default.  An uncalibrated WWVB carries
-the grade MARGINAL, so fusion gives it little weight.
+decoder (§8).  No timing answer uses WWVB yet.  It is on trial beside T3: the
+recorder works out T3 with and without it, and keeps both (§12).
 
 **Companion documents:**
 - `METROLOGY.md` §4.5–§4.6 — timing-authority hierarchy and why
@@ -558,12 +557,9 @@ fit, so refusing them costs no timing.
 
 **What this tells us operationally:**
 
-- **Fusion-source availability window.**  WWVB joins the Fusion
-  pool only during the hours it's decodable.  The window where
-  WWVB *can't* contribute is exactly when HF (WWV/WWVH/BPM via
-  high-band F-layer hops) is strongest — by design, the two are
-  complementary.  We should see that the union has ≥ 3 sources
-  24/7, which is the CHU-replacement criterion.
+- **When WWVB could help T3.**  Only in the minutes it gives a time.
+  The shadow record (§12) counts them hour by hour, beside the minutes
+  when HF gives T3 nothing.
 - **Antenna assessment.**  If WWVB never decodes even at deep
   night, the HF antenna chain isn't passing 60 kHz adequately,
   and a tuned loop would be the upgrade path.  If it decodes
@@ -588,13 +584,12 @@ In rough dependency order:
 3. **Propagation-delay calibration.**  ⏳ **PARTIAL.**  The nominal LF
    delay model (`wwvb_propagation.py`) and a GPS-learned override hook
    (`learned_delay_ms` / `learned_sigma_ms`) landed with §11; what's
-   still TODO is the *learning pass* itself — using GPS-disciplined
-   wallclock as ground truth to estimate the per-decoded-minute sky-wave
-   delay (slowly-varying / diurnal, a temporal model not a fixed
-   constant).  Until it runs, WWVB is graded MARGINAL.  §8 measured about
-   70 us between night and day at EM38ww.
+   still TODO is to separate the receiver's own delay from the path's.  T3
+   must stand without GPS, so it cannot use a delay that GPS taught; it
+   could use a receiver constant measured once and stated.  §8 measured
+   about 70 us between night and day at EM38ww.
 
-4. **Layer 4: Fusion ingestion writer.**  ✅ **DONE (2026-06-15,
+4. **Layer 4: L1 row writer.**  ✅ **DONE (2026-06-15,
    gated off) — see §11.**  The decoded frame is turned into an L1
    `metrology_measurements` row (not L2 `broadcast_measurements`: the
    central `timestd-fusion` service reads per-channel **L1** rows, where
@@ -664,11 +659,16 @@ In rough dependency order:
 
 ## 11. Layer 4 — Fusion ingestion, as built (2026-06-15)
 
-Layer 4 turns each accepted WWVB minute into a measurement the central
-Fusion combiner pools with WWV / WWVH / CHU / BPM.  It is **implemented
-and unit-tested but gated OFF** behind `[wwvb] feed_fusion`; nothing
-reaches chrony until a live-validation run (and ideally a calibration
-pass) clears it.
+Layer 4 turns each accepted WWVB minute into an L1 row, behind
+`[wwvb] feed_fusion` (off by default).  Displays and analysis read the rows.
+**No timing answer uses them.**  The D_clock fusion leaves WWVB out by rule,
+and T3 does not come from that fusion at all; §12 says where T3 comes from
+and how WWVB is on trial there.
+
+Until 2026-12-28 this section said that fusion discovers the rows by itself.
+It never did: discovery accepts a folder with a `clock_offset/` directory, and
+WWVB's has none.  At AC0G-ND, with the switch on, WWVB entered none of 2,345
+fusion answers in a day.
 
 ### 11.1 The correction to the original §2 plan
 
@@ -689,7 +689,7 @@ rows."  Tracing the real combiner showed otherwise:
   must **write L1 rows** to the substrate the central service reads.
 
 So Layer 4 writes an **L1 `metrology_measurements` row per accepted
-minute** into `<data_root>/phase2/WWVB_60/`, and fusion auto-discovers it.
+minute** into `<data_root>/phase2/WWVB_60/`.
 
 ### 11.2 The timing convention (must match the HF workers)
 
@@ -761,11 +761,8 @@ calibration absorbs — which is why an **uncalibrated** WWVB source is graded
 1. Set `[station] latitude/longitude` (or `grid_square`).
 2. Run a nighttime `scripts/wwvb_live_tap.py` session; confirm `frames≥1`
    with `par_err=0` on real signal.
-3. While GPS+PPS (T6) is healthy, set `feed_fusion = true` and compare the
-   WWVB L1 `raw_toa_ms` against the GPS-disciplined reference — the median
-   residual *is* the propagation-delay calibration.  Feed it back as
-   `learned_delay_ms` / `learned_sigma_ms`.
-4. Only then trust WWVB to back up the chrony feed when GPS+PPS fail.
+3. Set `feed_fusion = true` for the L1 rows.  It changes no timing answer.
+4. Read the T3 shadow report (§12) before asking for more than that.
 
 ### 11.5 Receiver-position accuracy and the path-length budget
 
@@ -833,10 +830,7 @@ ruler; wall clock is a derived product, never a source"* (FIRST-PRINCIPLES
   `buffer_timing.sample0_utc` and the HF metrology workers use.  An earlier
   draft of this layer used the host-clock-derived `rtp_to_wallclock`; that
   was a first-principles violation and has been corrected.
-- **WWVB joins T3; it is not a new tier or substrate.**  It is one more
-  *producer of annotation* into the L1 `metrology_measurements` stream
-  (FIRST-PRINCIPLES §3); the central `timestd-fusion` service is the
-  *consumer* that fuses it into the T3 product.
+- **WWVB is a candidate for T3; it is not a new tier or substrate.**  §12.
 
 **The radiod-discontinuity threat.**  Because radiod owns the clock
 independently, a radiod restart, network drop, or SSRC reset is a *timing
@@ -860,3 +854,112 @@ restarts: `buffer_timing` explicitly notes `start_system_time` (host clock)
 "can be wrong by seconds or more after a radiod restart" and uses only the
 RTP/GPS mapping — and the T6 path keeps Layer-3 recapture as its
 restart-recovery net.
+
+---
+
+## 12. WWVB on trial beside T3
+
+**The question.**  Does WWVB bring T3 closer to UTC on a station with no GPS?
+
+**Where T3 comes from.**  Each HF channel finds the UTC of one sample in its
+own RTP counter from the ticks it receives.  `registration_store` combines the
+channels, and that combined registration is T3.  A decoded WWVB minute gives the same kind
+of fact: this sample left Fort Collins on the minute, and arrived one
+propagation delay later.  So WWVB can sit in that combination as one more
+channel.
+
+**What runs.**  Once a minute the recorder runs T3's own combination twice over
+the same channels, without WWVB and with it (`core/wwvb_t3_shadow.py`).  It
+writes both answers to `/var/lib/timestd/t3_shadow/wwvb-YYYYMMDD.jsonl`,
+beside T6's where T6 stands.  T3 publishes the answer without WWVB, as before.
+Nothing in the timing path reads the new file.
+
+It runs wherever WWVB decodes and the station knows its location, whatever
+`feed_fusion` says.  `[wwvb] t3_shadow = false` turns it off.
+
+**What keeps the trial fair.**
+
+- WWVB faces T3's own rules: two agreeing minutes before it counts, and no
+  vote if it lands more than 3 ms from the median.
+- No clock enters.  The counters of WWVB, T3 and T6 meet on radiod's
+  input-sample index.
+- The delay comes from the model, never from `learned_delay_ms`.  GPS would
+  have taught that number, and T3 has to stand without GPS.
+- WWVB's steady offset stays in view.  The row shows it as
+  `wwvb_minus_t6_ms`; nothing subtracts it.
+
+**Reading it.**
+
+```
+python scripts/wwvb_t3_shadow_report.py --dir <copy of t3_shadow>
+```
+
+Copy the directory off the station and run it elsewhere, as for the other
+T3 shadow records.
+
+For each UTC hour, the report gives the error of both answers against GPS time,
+on the same minutes.  It counts apart the minutes when HF gave T3 nothing and WWVB alone
+had an answer.  Where T6 is absent it takes T3's error from the `minutes` record,
+against T5 or T4.
+
+**What decides it.**  WWVB joins T3 if the answer with it comes closer to GPS
+time over several whole days, at more than one distance from Fort Collins, with
+sunrise and sunset in the record.  Each row keeps every channel's own value and
+sigma, so another weight can be tried on the same record.
+
+**A first estimate.**  The six-hour recording of §8 puts WWVB's mark about
+0.15 ms from the modelled delay at EM38ww.  Put that fixed offset into the T3
+minutes of 2026-12-28 (00:00-15:22 UTC, 923 minutes at each station) and the
+median error falls from 0.57 to 0.53 ms at SIGMA and from 0.50 to 0.46 at B4.  This assumes that WWVB gave a time in every minute at one
+fixed offset, which it does not.  The shadow record replaces the assumption.
+The gain is small because the delay model claims only 2 ms, so WWVB
+carries about a tenth of the weight.
+
+---
+
+## 13. The carrier's phase
+
+**What we want.**  WWVB's minute mark shows the path from Fort Collins to about
+10 us.  Its 60 kHz carrier shows changes in that path to a tenth of a
+microsecond.  The lower edge of the ionosphere comes down at sunrise and
+shortens the path; it rises again at night.  A solar flare should show as a
+sudden step by day.
+
+**How it works.**  `core/wwvb_phase.py` reads the decoder's own sample buffer,
+so nothing new runs in radiod or on the receive thread.
+
+1. Take the last part of each second, 850 to 990 ms, when WWVB always sends
+   full power.
+2. Square it.  WWVB turns its phase over by half a cycle to send its code, and
+   squaring removes that.
+3. Average 10 s, and count cycles from one average to the next.
+
+**The file.**  `<data_root>/wwvb_phase/phase-YYYYMMDD.jsonl`, one row every 10 s,
+kept 30 days (`[wwvb] phase_retention_days`).  `[wwvb] phase = false` turns it off.
+
+| Field | Meaning |
+|---|---|
+| `t` | UTC second at the middle of the 10 s, from the host clock; it labels the row only |
+| `cycles` | carrier phase in cycles of 16.667 us; a rising number means an earlier arrival |
+| `run` | the second this count began; never compare `cycles` between two runs |
+| `agree` | how well the ten seconds agree, 0 to 1; noise alone gives about 0.3 |
+| `weak` | `agree` below 0.6 |
+| `level_db` | strength of the carrier, against full scale |
+| `gpsdo` | what gpsdo-monitor said: `locked`, `holdover`, `unlocked`, or `absent` when nobody said |
+
+**What it can't say.**
+
+- The count starts from an arbitrary zero, so it shows change and never the
+  whole delay.
+- A new run begins when radiod or its channel restarts, when more than 60 s of
+  readings are missing, or when noise hides the count.  Two runs can't be joined.
+- Without a GPS-locked receiver the number shows the receiver's crystal, not the
+  path.  Read `gpsdo` first.
+
+**The first test.**  We replayed the six-hour recordings of 2026-12-26 from
+AC0G-B4 and AC0G-SIGMA, which hold a sunrise and a 34 dB fade.  Both gave 2157
+readings in one run and never differed by a half cycle; the phase moved about 16 us between
+12:48 and 17:28 UTC.  With noise added at one to four times the
+signal's median strength, the tracker ended runs in the fade.  Out of about
+17,000 readings, three sat on the wrong half cycle, all marked weak.  Sunset, night
+and a live station remain to be tried.

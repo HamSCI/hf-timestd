@@ -146,6 +146,7 @@ REVISION HISTORY
 
 import math
 import logging
+from functools import lru_cache
 from hf_timestd.core.station_position import grid_for_log, km_for_log
 from typing import Optional, Tuple, Dict, List
 from datetime import datetime, timedelta
@@ -265,6 +266,7 @@ class WWVGeographicPredictor:
         return lat, lon
     
     @staticmethod
+    @lru_cache(maxsize=64)  # pure, and asked ~100 times a minute for 2 paths
     def _haversine_distance(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
         """
         Delegates to hamsci_dsp.geometry.great_circle_km (geodesic WGS-84).

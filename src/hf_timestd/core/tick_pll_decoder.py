@@ -185,8 +185,10 @@ tick should arrive. Once locked, it uses a narrow gating window (±20ms) to
         filt_tick = filtfilt(self.b_tick, self.a_tick, audio)
         env_tick = np.abs(hilbert(filt_tick))
         
-        filt_hour = filtfilt(self.b_hour, self.a_hour, audio)
-        env_hour = np.abs(hilbert(filt_hour))
+        # The 1500 Hz hour-tone envelope is read only while hunting and when
+        # an expected tick is missing, so it is computed there.
+        def env_hour() -> np.ndarray:
+            return np.abs(hilbert(filtfilt(self.b_hour, self.a_hour, audio)))
         
         # Dynamic threshold based on noise floor
         noise_floor = np.median(env_tick)
@@ -216,7 +218,7 @@ tick should arrive. Once locked, it uses a narrow gating window (±20ms) to
         self,
         audio: np.ndarray,
         env_tick: np.ndarray,
-        env_hour: np.ndarray,
+        env_hour,  # callable -> np.ndarray
         threshold: float,
         buffer_start: int
     ) -> Optional[PLLTickResult]:
@@ -232,7 +234,7 @@ tick should arrive. Once locked, it uses a narrow gating window (±20ms) to
             is_minute = self._check_minute_marker(env_tick, peak_idx)
             
             # Check for hour marker (1500 Hz)
-            is_hour = self._check_hour_marker(env_hour, peak_idx)
+            is_hour = self._check_hour_marker(env_hour(), peak_idx)
             
             # Initialize flywheel
             self.next_expected_tick = abs_peak + self.samples_per_period
@@ -262,7 +264,7 @@ tick should arrive. Once locked, it uses a narrow gating window (±20ms) to
         self,
         audio: np.ndarray,
         env_tick: np.ndarray,
-        env_hour: np.ndarray,
+        env_hour,  # callable -> np.ndarray
         threshold: float,
         buffer_start: int
     ) -> Optional[PLLTickResult]:
@@ -281,7 +283,6 @@ tick should arrive. Once locked, it uses a narrow gating window (±20ms) to
         
         # Extract window
         window_tick = env_tick[win_start:win_end]
-        window_hour = env_hour[win_start:win_end]
         
         # Find peak in window
         peak_rel_idx = np.argmax(window_tick)
@@ -323,6 +324,8 @@ tick should arrive. Once locked, it uses a narrow gating window (±20ms) to
         
         else:
             # No tick found - check for hour marker
+            env_hour = env_hour()
+            window_hour = env_hour[win_start:win_end]
             hour_peak_idx = np.argmax(window_hour)
             if window_hour[hour_peak_idx] > np.median(env_hour) * 5.0:
                 # Hour marker detected
