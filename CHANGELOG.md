@@ -4,6 +4,27 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed — WWV reported as WWVH on the shared frequencies
+
+On every station we checked that hears WWV well, most WWVH rows were WWV's own tick.  They
+arrived about 2.6 ms after WWV, where the paths differ by 19 ms, and rose and fell with it.  A tick
+lasts 5 ms, so its tone spreads over about 200 Hz, and the detector's 1200 Hz template answers
+WWV's 1000 Hz tick in two side lobes, 8 to 9 dB down.  The search for WWVH reached back to them.
+
+Three changes:
+
+- The tick detector looks for a station only where that station's own tone answers
+  (`TickEdgeDetector.MIN_TONE_ADVANTAGE_DB`).  In simulation it now also finds a true WWVH 20 dB
+  below WWV, where it used to report the side lobe.
+- WWV and WWVH are timed on one clock, so their timing errors must agree.  The engine withholds a
+  row that differs by more than 6 ms from the station with the steadier ticks
+  (`SHARED_RULER_TOLERANCE_MS`).  A clock fault moves both alike, so this check hides none.
+- Fusion had learned the false difference as a WWVH "hardware offset", 16 ms at AC0G-ND and 20 ms
+  at AC0G-B4.  On its first start it drops the stored WWVH offsets and filters, once, and learns
+  them again.
+
+WWVH rows stored before this change stay in the database and remain mislabeled.
+
 ### Added — WWVB's carrier phase on record
 
 Every 10 s the recorder writes the phase of WWVB's 60 kHz carrier to

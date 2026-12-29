@@ -1242,10 +1242,28 @@ class MultiBroadcastFusion:
                 # ignored. Per-broadcast Kalman state is restored separately by
                 # _load_broadcast_kalman_states().
 
+                # Offsets learned before the tick detector compared the two
+                # tones hold WWV's side lobe under WWVH's name: 16 ms at
+                # AC0G-ND and 20 ms at AC0G-B4, the difference between the
+                # two paths and no delay of any receiver.  A true WWVH row
+                # would now be moved by that much, and the converged rate
+                # (0.01 ms a step) would take days to forget it.  Drop them
+                # once and learn afresh.
+                discard_wwvh = not data.get(TICK_TONE_CHECK_KEY)
+                if discard_wwvh:
+                    self._forget_wwvh_filters()
+
                 # Load validated calibration
                 for broadcast_key, cal_data in data.items():
                     # Skip metadata keys (Kalman state, etc.)
                     if broadcast_key.startswith('_'):
+                        continue
+                    if discard_wwvh and broadcast_key.startswith('WWVH_'):
+                        logger.warning(
+                            f"Calibration {broadcast_key} "
+                            f"({cal_data['offset_ms']:+.1f} ms) dropped: learned "
+                            f"before the tick tone check, so it may describe "
+                            f"WWV.  It will be learned again.")
                         continue
                     
                     # Parse station and frequency from key (e.g., "WWV_10.00")
@@ -1297,6 +1315,23 @@ class MultiBroadcastFusion:
             logger.info("No calibration file found, starting fresh bootstrap")
             self._init_default_calibration()
     
+    def _forget_wwvh_filters(self) -> None:
+        """Drop the WWVH per-broadcast filters, in memory and on disk.
+
+        They tracked the same side lobe as the offsets dropped beside them.
+        Called after ``_load_broadcast_kalman_states``.
+        """
+        for key in [k for k in self.broadcast_kalmans
+                    if k.split(':', 1)[-1].startswith('WWVH_')]:
+            del self.broadcast_kalmans[key]
+        for feed in ('l1', 'l2'):
+            for state in (self.broadcast_kalman_state_dir / feed).glob(
+                    'WWVH_*_kalman_state.json'):
+                try:
+                    state.unlink()
+                except OSError as e:
+                    logger.warning(f"Could not remove {state}: {e}")
+
     def _init_default_calibration(self):
         """
         Initialize with zero calibration (Issue 4.3 fix).
@@ -1708,6 +1743,7 @@ class MultiBroadcastFusion:
                 'hardware_offset_ms': cal.hardware_offset_ms,
                 'hardware_converged': cal.hardware_converged
             }
+        data[TICK_TONE_CHECK_KEY] = True
         
         # Increment 2 (2026-05-18): the L3 Kalman was removed, so there is no
         # fused-filter state to persist. The fused D_clock is the WLS weighted
@@ -4795,6 +4831,11 @@ CALIBRATION_REFUSAL_LOG_CHANGE_MS = 10.0
 # step: a target wandering at the edge cannot flip the broadcast in and
 # out of the vote every cycle.
 CALIBRATION_REFUSAL_CLEAR_MARGIN_MS = 5.0
+
+#: Set in broadcast_calibration.json once every WWVH offset in it was learned
+#: from ticks whose tone was checked against WWV's
+#: (TickEdgeDetector.MIN_TONE_ADVANTAGE_DB).  A file without it is older.
+TICK_TONE_CHECK_KEY = '_tick_tone_check'
 
 # Repair (after a refusal clears) ends once this many rows have been
 # appended to the history since the clear -- the 30-row window the target
