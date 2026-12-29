@@ -145,19 +145,30 @@ SystemMaxFileSize=200M
 sudo systemctl restart systemd-journald
 ```
 
-### 2.7 Log verbosity at runtime
+### 2.7 Log verbosity
 
-Every timestd service honours `HF_TIMESTD_LOG_LEVEL` (or the generic
-`CLIENT_LOG_LEVEL`) from `/etc/hf-timestd/environment`, and re-reads it
-on `SIGHUP` (contract §11). To bump fusion to `DEBUG`:
+Each service takes its log level once, when it starts.  Each reads it from a
+different place:
+
+| Service | Where its level is set |
+|---|---|
+| `timestd-core-recorder` | `level` under `[logging]` in `/etc/hf-timestd/timestd-config.toml` |
+| `timestd-metrology@*` | `TIMESTD_LOG_LEVEL` in `/etc/hf-timestd/environment` |
+| `timestd-fusion`, `timestd-l2-calibration` | `--log-level INFO`, fixed in the unit file |
+
+To see DEBUG from metrology:
 
 ```bash
-# Edit the environment file, set HF_TIMESTD_LOG_LEVEL=DEBUG
-sudo $EDITOR /etc/hf-timestd/environment
-sudo systemctl kill -s HUP timestd-fusion.service
+sudoedit /etc/hf-timestd/environment       # TIMESTD_LOG_LEVEL=DEBUG
+sudo systemctl restart 'timestd-metrology@*'
 ```
 
-No restart required; the process re-reads and adjusts.
+The restart interrupts that service's measurements.  Set the level back to
+`INFO` and restart again when you finish.
+
+**Don't send these services SIGHUP.**  None of them handles it, so
+`systemctl kill -s HUP` stops the service instead of changing its level.
+`smd admin log hf-timestd --level …` doesn't change these levels either.
 
 ---
 
@@ -555,7 +566,6 @@ journalctl --disk-usage
 
 # Service control
 sudo systemctl restart timestd-fusion
-sudo systemctl kill -s HUP timestd-fusion     # re-read log level
 sudo hf-timestd profile set fusion
 
 # Data freshness
