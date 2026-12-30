@@ -169,11 +169,12 @@ min_buffer_s = 65.0             # don't decode until the buffer holds >= this (s
 # phase = true
 # phase_retention_days = 30
 
-# --- L1 rows ---
-# When true, each accepted minute also becomes an L1 metrology row under
+# --- Arrival times (L1 rows) ---
+# Each accepted minute also becomes an L1 metrology row under
 # <data_root>/phase2/WWVB_60, for displays and analysis.  No timing answer
 # uses the rows: fusion leaves WWVB out by rule.  Needs the location too.
-feed_fusion = false
+# This replaces feed_fusion, which the recorder no longer reads.
+# arrival_rows = true
 # Optional GPS-learned propagation-delay override (ms) + 1-sigma (ms), for the
 # L1 rows only; the T3 trial always uses the model.  Without it the rows use the
 # model too and carry the grade MARGINAL.

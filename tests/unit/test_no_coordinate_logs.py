@@ -77,7 +77,7 @@ def test_wwvb_feed_line_names_the_grid_not_the_coordinates():
     from hf_timestd.core import core_recorder_v2
     src = inspect.getsource(core_recorder_v2)
     assert "rx=({self._wwvb_rx_lat" not in src
-    assert "WWVB feed_fusion ENABLED" in src
+    assert "WWVB arrival rows on" in src
 
 
 def test_metrology_script_echoes_no_coordinate():

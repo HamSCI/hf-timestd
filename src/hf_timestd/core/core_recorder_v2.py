@@ -1140,7 +1140,7 @@ class CoreRecorderV2:
         # the first packet, or after an RTP discontinuity clears the buffer.
         self._wwvb_anchor_rtp: Optional[int] = None
         # Layer 4 (Fusion source-pool feed) — populated by
-        # _setup_wwvb_fusion_feed only when [wwvb] feed_fusion is enabled;
+        # _setup_wwvb_fusion_feed unless [wwvb] arrival_rows = false;
         # None / defaults keep WWVB ledger-only and out of the chrony path.
         self._wwvb_l1_writer = None
         self._wwvb_rtp_to_utc_s = None
@@ -2057,14 +2057,15 @@ class CoreRecorderV2:
             except Exception as exc:
                 logger.warning(f"WWVB phase setup failed; no phase rows: {exc}")
 
-            # Layer 4: optional L1 rows ([wwvb] feed_fusion, default off).
+            # Layer 4: L1 rows, on unless [wwvb] arrival_rows = false.
             # Best-effort; failure leaves WWVB ledger-only.
-            if cfg.get('feed_fusion', False):
+            from .wwvb_fusion import arrival_rows_wanted
+            if arrival_rows_wanted(cfg):
                 try:
                     self._setup_wwvb_fusion_feed(channel_info, desc)
                 except Exception as exc:
                     logger.warning(
-                        f"WWVB feed_fusion setup failed; staying ledger-only: "
+                        f"WWVB arrival rows: setup failed; staying ledger-only: "
                         f"{exc}"
                     )
 
@@ -2234,14 +2235,14 @@ class CoreRecorderV2:
         from hf_timestd.io import make_data_product_writer
         # Absolute, not relative: this module lives at hf_timestd/data_product_registry.py,
         # so `from .` would resolve to hf_timestd.core.* and raise. The caller treats any
-        # exception here as "stay ledger-only", so a relative import made feed_fusion
+        # exception here as "stay ledger-only", so a relative import made these rows
         # impossible to enable while logging only a warning (AC0G-B4, 2026-08-19).
         from hf_timestd.data_product_registry import DataProductRegistry
 
         where = self._wwvb_receiver_location()
         if where is None:
             logger.warning(
-                "WWVB feed_fusion enabled but receiver location unknown "
+                "WWVB arrival rows: receiver location unknown "
                 "(set [station] latitude/longitude or grid_square); staying "
                 "ledger-only"
             )
@@ -2316,7 +2317,7 @@ class CoreRecorderV2:
         self._wwvb_learned_delay_ms = self._wwvb_config.get('learned_delay_ms')
         self._wwvb_learned_sigma_ms = self._wwvb_config.get('learned_sigma_ms')
         logger.info(
-            f"WWVB feed_fusion ENABLED: writer={writer_output_dir} "
+            f"WWVB arrival rows on: writer={writer_output_dir} "
             f"rx={grid_for_log(self._wwvb_rx_lat, self._wwvb_rx_lon)} "
             f"learned_delay_ms={self._wwvb_learned_delay_ms}"
         )
@@ -2533,8 +2534,8 @@ class CoreRecorderV2:
             # decoded minute must be near the time this receiver thinks it is.
             # Cheap, and decisive against the failure above.  The ±500 ms gate
             # in build_l1_row cannot serve here: it needs an RTP
-            # anchor, so it only runs when feed_fusion is on, which left the
-            # default ledger-only configuration undefended.
+            # anchor, so it only runs when the L1 rows are on, which left a
+            # ledger-only configuration undefended.
             accepted, implausible = [], []
             for _f in parity_ok:
                 target = (
@@ -2593,8 +2594,8 @@ class CoreRecorderV2:
 
             # --- Layer 4: accepted minutes become L1 rows ---
             # Each accepted frame becomes an L1 metrology row whose raw_toa_ms
-            # carries timing_error_ms (D_clock).  Gated: writer is None unless
-            # [wwvb] feed_fusion is enabled and the feed wired up successfully.
+            # carries timing_error_ms (D_clock).  Gated: writer is None when
+            # [wwvb] arrival_rows = false or its setup failed.
             if self._wwvb_l1_writer is not None and accepted:
                 for f in accepted:
                     # A WWVB minute frame spans 60 one-second symbols starting

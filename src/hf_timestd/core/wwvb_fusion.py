@@ -72,6 +72,16 @@ WWVB_MAX_PLAUSIBLE_MINUTE_SKEW_S = 300.0
 WWVB_GOOD_SNR_DB = 10.0
 
 
+def arrival_rows_wanted(wwvb_config: dict) -> bool:
+    """Whether each accepted minute becomes an L1 row.  On by default.
+
+    Reads ``[wwvb] arrival_rows`` alone.  The old switch, ``feed_fusion``, is
+    retired and ignored: the template wrote ``false`` into every station's
+    config, so that value records no one's choice.
+    """
+    return bool(wwvb_config.get('arrival_rows', True))
+
+
 def estimate_snr_db(per_second_iq) -> float:
     """Rough coherent-SNR proxy (dB) from a run of per-second mean-IQ symbols.
 

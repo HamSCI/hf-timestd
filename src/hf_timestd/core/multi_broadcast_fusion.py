@@ -1093,7 +1093,7 @@ class MultiBroadcastFusion:
         if self.phase2_dir.exists():
             for subdir in self.phase2_dir.iterdir():
                 # WWVB stays out by rule, not by the shape of its folder.  Its
-                # rows may exist ([wwvb] feed_fusion), but it votes nowhere
+                # rows exist ([wwvb] arrival_rows), but it votes nowhere
                 # until the T3 shadow record (wwvb_t3_shadow.py) shows that it
                 # brings T3 closer to GPS time.
                 if subdir.name.startswith('WWVB'):
