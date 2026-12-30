@@ -589,12 +589,12 @@ In rough dependency order:
    could use a receiver constant measured once and stated.  §8 measured
    about 70 us between night and day at EM38ww.
 
-4. **Layer 4: L1 row writer.**  ✅ **DONE (2026-06-15,
-   gated off) — see §11.**  The decoded frame is turned into an L1
+4. **Layer 4: L1 row writer.**  ✅ **DONE (2026-06-15;
+   on by default since 2026-12-30) — see §11.**  The decoded frame is turned into an L1
    `metrology_measurements` row (not L2 `broadcast_measurements`: the
    central `timestd-fusion` service reads per-channel **L1** rows, where
-   `raw_toa_ms` actually carries `timing_error_ms`; see §11).  Gated on
-   `[wwvb] feed_fusion`.
+   `raw_toa_ms` actually carries `timing_error_ms`; see §11).  `[wwvb]
+   arrival_rows = false` turns it off.
 
 5. **In-process consumer in core-recorder.**  ✅ **DONE.**
    `_start_wwvb_stream()` / `_wwvb_on_samples()` / `_wwvb_decode_loop()`
@@ -659,8 +659,8 @@ In rough dependency order:
 
 ## 11. Layer 4 — Fusion ingestion, as built (2026-06-15)
 
-Layer 4 turns each accepted WWVB minute into an L1 row, behind
-`[wwvb] feed_fusion` (off by default).  Displays and analysis read the rows.
+Layer 4 turns each accepted WWVB minute into an L1 row, unless the station sets
+`[wwvb] arrival_rows = false`.  Displays and analysis read the rows.
 **No timing answer uses them.**  The D_clock fusion leaves WWVB out by rule,
 and T3 does not come from that fusion at all; §12 says where T3 comes from
 and how WWVB is on trial there.
@@ -753,15 +753,17 @@ calibration absorbs — which is why an **uncalibrated** WWVB source is graded
    (keeping `gps_time`/`rtp_timesnap` fresh and restart-aware), builds the
    GPSDO-snapshot rtp→utc closure (§11.6) and the L1
    `make_data_product_writer`, and the decode loop writes one row per
-   accepted minute.  All behind `[wwvb] feed_fusion` (default false);
+   accepted minute.  `[wwvb] arrival_rows = false` turns it off;
    any setup failure leaves WWVB ledger-only.
 
-### 11.4 Enabling it (the validation gate)
+### 11.4 Checking it on a station
 
 1. Set `[station] latitude/longitude` (or `grid_square`).
 2. Run a nighttime `scripts/wwvb_live_tap.py` session; confirm `frames≥1`
    with `par_err=0` on real signal.
-3. Set `feed_fusion = true` for the L1 rows.  It changes no timing answer.
+3. Look for L1 rows on channel `WWVB_60`.  They change no timing answer.  Until
+   2026-12-30 they needed `[wwvb] feed_fusion = true`.  The recorder no longer reads that
+   setting, so a `false` left in a station's config does nothing.
 4. Read the T3 shadow report (§12) before asking for more than that.
 
 ### 11.5 Receiver-position accuracy and the path-length budget
@@ -875,7 +877,7 @@ beside T6's where T6 stands.  T3 publishes the answer without WWVB, as before.
 Nothing in the timing path reads the new file.
 
 It runs wherever WWVB decodes and the station knows its location, whatever
-`feed_fusion` says.  `[wwvb] t3_shadow = false` turns it off.
+`arrival_rows` says.  `[wwvb] t3_shadow = false` turns it off.
 
 **What keeps the trial fair.**
 

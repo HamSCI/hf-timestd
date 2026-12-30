@@ -4,6 +4,16 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Changed — WWVB's arrival times go on record by default
+
+Wherever WWVB decodes and the station knows its location, each accepted minute now becomes an L1 row
+on channel `WWVB_60`, about one row a minute.  station-web draws its arrival chart from them.  No
+timing answer uses them.  `[wwvb] arrival_rows = false` turns them off.
+
+This replaces `[wwvb] feed_fusion`, which the recorder no longer reads.  The template wrote
+`feed_fusion = false` into every station's config, so a new default for that name would have changed
+nothing in the field.
+
 ### Fixed — WWV reported as WWVH on the shared frequencies
 
 On every station we checked that hears WWV well, most WWVH rows were WWV's own tick.  They
