@@ -492,3 +492,37 @@ def test_keepalive_sawtooth_stays_near_zero(tmp_path):
                 offsets.append(v.offset_ns)
     assert len(offsets) > 600
     assert max(abs(o) for o in offsets) < TOL_NS
+
+
+# ── a pair that aged inside ensure_channel ───────────────────────────
+
+def test_pair_that_aged_before_handover_judges_zero(tmp_path, monkeypatch):
+    """ka9q-python 3.34.0 reads the pair, checks the channel's settings for
+    about 0.3 s, then returns.  The recorder took the pair as received at the
+    hand-over, and the judge moved every label by 0.3 s (AC0G-B4 and SIGMA,
+    2026-12-31).  The age ka9q-python recorded must count."""
+    clock = FakeClock()
+    monkeypatch.setattr("ka9q.discovery.time.monotonic", clock.mono)
+    judge = make_judge(clock, tmp_path)
+    judge.tick()
+    rec = make_recorder(clock, judge)
+    wire(rec)
+    gps, snap = honest_pair(clock)
+    ci = make_ci(gps, snap).mark_anchor_received()
+    clock.advance(0.32)                        # the settings check
+    rec.channel_info = ci                      # ensure_channel returns
+    rec._seed_timing_from_channel_info()
+    judge.tick()
+    assert abs(judged_offset_ns(judge, snap)) < TOL_NS
+
+
+def test_receipt_falls_back_to_now_without_an_age():
+    """A channel that says nothing about its pair's arrival: as before."""
+    clock = FakeClock()
+    receipts = PairReceipts(mono_fn=clock.mono)
+    pair = honest_pair(clock)
+    receipts.note(make_ci(*pair))
+    clock.advance(2.0)
+    assert receipts.age_s(pair) == pytest.approx(2.0)
+    receipts.note(types.SimpleNamespace(gps_time=pair[0], rtp_timesnap=pair[1]))
+    assert receipts.age_s(pair) == 0.0
