@@ -4,6 +4,16 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed — sample labels 0.3 s late after a start with ka9q-python 3.34.0
+
+The recorder took radiod's time pair as received at the moment `ensure_channel()` returned.  From
+3.34.0 that call checks the channel's settings after it reads the pair, so the pair came back about
+0.3 s old.  The Offset Judge read that age as an error in radiod's clock and moved every label by it,
+and the metrology then refused nearly every arrival.  AC0G-B4 and SIGMA ran this way from 2026-12-31
+20:18Z and 20:28Z to 2027-01-01 20:56Z and 20:58Z.
+
+The recorder now counts the pair's age from the arrival time ka9q-python records (3.32 and later).
+
 ### Changed — WWVB's arrival times go on record by default
 
 Wherever WWVB decodes and the station knows its location, each accepted minute now becomes an L1 row

@@ -74,16 +74,32 @@ def read_legacy_pair(ci: Any) -> Optional[Tuple[int, int]]:
         return None
 
 
+def _recorded_age_s(ci: Any, pair: Tuple[int, int]) -> float:
+    """Seconds since ``pair`` reached this host, by ``ci``'s own record;
+    0.0 when ``ci`` keeps none or its record names another pair.  Never
+    raises."""
+    try:
+        got, age = ci.get_anchor_with_age()
+        if age is None or tuple(got) != pair:
+            return 0.0
+        return max(0.0, float(age))
+    except Exception:  # noqa: BLE001 - contract: never raises
+        return 0.0
+
+
 class PairReceipts:
     """When the current radiod anchor pair reached this host.
 
     The Offset Judge reads radiod's clock as ``gps_unix + (mono_now -
     mono_at_pair)``, so it must know how long ago each pair arrived: a
     pair taken as fresh reads its own age as radiod's offset (course-check
-    G1, Firebat 2026-12-15: a 0-30 s sawtooth).  ka9q-python records no
-    receipt time, so the recorder stamps one here, on the monotonic clock:
-    when ``ensure_channel`` hands it a ChannelInfo, and from the STATUS
-    listener's per-SSRC callback each time the listener refreshes the pair.
+    G1, Firebat 2026-12-15: a 0-30 s sawtooth).  The recorder stamps one
+    here, on the monotonic clock: when ``ensure_channel`` hands it a
+    ChannelInfo, and from the STATUS listener's per-SSRC callback each time
+    the listener refreshes the pair.  A pair can already be old at the
+    hand-over: ka9q-python 3.34.0 checked the channel's settings after
+    reading it, and 0.3 s went into every label (AC0G-B4, 2026-12-31).  So
+    the age ka9q-python records (3.32 and later) counts from the start.
 
     Holds the newest stamp only.  ``age_s`` answers for that pair alone;
     any other pair has no known receipt.
@@ -94,10 +110,11 @@ class PairReceipts:
         self._last: Optional[Tuple[Tuple[int, int], float]] = None
 
     def note(self, ci: Any) -> None:
-        """Stamp ``ci``'s current pair as received now.  Never raises."""
+        """Stamp ``ci``'s current pair with the time it reached this host:
+        now, less the age ``ci`` records.  Never raises."""
         pair = read_anchor_pair(ci)
         if pair is not None:
-            self._last = (pair, self._mono())
+            self._last = (pair, self._mono() - _recorded_age_s(ci, pair))
 
     def age_s(self, pair: Optional[Tuple[int, int]]) -> Optional[float]:
         """Seconds since ``pair`` was received, or None when unknown."""
